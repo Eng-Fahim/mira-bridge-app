@@ -44,6 +44,7 @@ import java.util.Date
 import java.util.LinkedHashMap
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToLong
 
 class MiraReceiptFragment : DialogFragment() {
 
@@ -161,7 +162,7 @@ class MiraReceiptFragment : DialogFragment() {
     }
 
     // ═══════════════════════════════════════════════════════
-    // Safe JSON & Formatting Helpers
+    // Safe JSON, Bidi Isolation & Tafqeet Helpers
     // ═══════════════════════════════════════════════════════
 
     private fun safeString(obj: JSONObject?, key: String?, defaultValue: String): String {
@@ -214,9 +215,63 @@ class MiraReceiptFragment : DialogFragment() {
         }
     }
 
+    private fun ltrSpan(text: String, extraClass: String = ""): String {
+        val cls = if (extraClass.isBlank()) "ltr-num" else "ltr-num $extraClass"
+        return "<span class='$cls' dir='ltr'>${escapeHtml(text)}</span>"
+    }
+
     private fun formatMoney(amount: Double, currencyCode: String? = null): String {
         val formatted = String.format(Locale.US, "%,.2f", amount)
         return if (!currencyCode.isNullOrBlank()) "$formatted $currencyCode" else formatted
+    }
+
+    private fun formatMoneyHtml(amount: Double, currencyCode: String? = null): String {
+        val formatted = String.format(Locale.US, "%,.2f", amount)
+        val curPart = if (!currencyCode.isNullOrBlank()) " <span class='ltr-code' dir='ltr'>${escapeHtml(currencyCode)}</span>" else ""
+        return "<span class='ltr-num' dir='ltr'>$formatted</span>$curPart"
+    }
+
+    private fun tafqeetArabicFull(amount: Double, currencyCode: String, currencyNameAr: String): String {
+        val cleanAmt = if (amount.isFinite() && amount > 0.0) amount else 0.0
+        val wholePart = cleanAmt.toLong()
+        val fracPart = ((cleanAmt - wholePart) * 100.0).roundToLong().coerceIn(0L, 99L)
+
+        val majorUnit = when {
+            currencyNameAr.isNotBlank() && currencyNameAr != currencyCode -> currencyNameAr
+            currencyCode.equals("YER", true) -> "ريال يمني"
+            currencyCode.equals("SAR", true) -> "ريال سعودي"
+            currencyCode.equals("USD", true) -> "دولار أمريكي"
+            currencyCode.equals("AED", true) -> "درهم إماراتي"
+            else -> currencyCode
+        }
+        val minorUnit = if (currencyCode.equals("USD", true)) "سنتاً" else "فلساً"
+
+        val baseWords = try {
+            if (wholePart > 0L) {
+                ArabicNumberToWords.convert(wholePart.toDouble(), majorUnit)
+            } else {
+                ""
+            }
+        } catch (_: Exception) {
+            if (wholePart > 0L) "$wholePart $majorUnit" else ""
+        }
+
+        val fracWords = if (fracPart > 0L) {
+            try {
+                ArabicNumberToWords.convert(fracPart.toDouble(), minorUnit)
+            } catch (_: Exception) {
+                "$fracPart $minorUnit"
+            }
+        } else {
+            ""
+        }
+
+        return when {
+            baseWords.isNotBlank() && fracWords.isNotBlank() -> "$baseWords و$fracWords فقط لا غير"
+            baseWords.isNotBlank() -> "$baseWords فقط لا غير"
+            fracWords.isNotBlank() -> "$fracWords فقط لا غير"
+            else -> "صفر $majorUnit فقط لا غير"
+        }
     }
 
     private fun escapeHtml(input: String?): String {
@@ -631,7 +686,7 @@ class MiraReceiptFragment : DialogFragment() {
                 .append("<th>").append(if (isArabic) "العملة" else "Currency").append("</th>")
                 .append("<th>").append(if (isArabic) "المبلغ المدفوع" else "Paid Amount").append("</th>")
                 .append("<th>").append(if (isArabic) "طريقة الدفع / المرجع" else "Method / Ref").append("</th>")
-                .append("<th>").append(if (isArabic) "المعادل ($baseCurrency)" else "Equivalent ($baseCurrency)").append("</th>")
+                .append("<th>").append(if (isArabic) "المعادل (" else "Equivalent (").append(ltrSpan(baseCurrency)).append(")</th>")
                 .append("</tr></thead><tbody>")
 
             var totalInBase = 0.0
@@ -652,23 +707,23 @@ class MiraReceiptFragment : DialogFragment() {
 
                 val icon = getCurrencyIcon(currency)
                 val rateInfo = if (!baseCurrency.equals(currency, ignoreCase = true) && rate > 1.0) {
-                    "<br><span class='sub-note'>(1 $currency = ${String.format(Locale.US, "%,.2f", rate)} $baseCurrency)</span>"
+                    "<br><span class='sub-note'>(<span class='ltr-num' dir='ltr'>1 ${escapeHtml(currency)} = ${String.format(Locale.US, "%,.2f", rate)} ${escapeHtml(baseCurrency)}</span>)</span>"
                 } else {
                     ""
                 }
                 val refInfo = if (ref != "—") {
-                    "<br><span class='ref-tag'>#${escapeHtml(ref)}</span>"
+                    "<br><span class='ref-tag' dir='ltr'>#${escapeHtml(ref)}</span>"
                 } else {
                     ""
                 }
 
                 sb.append("<tr>")
-                    .append("<td class='nowrap' style='font-weight:bold;'>").append(icon).append(" ").append(escapeHtml(currency)).append("</td>")
+                    .append("<td class='nowrap' style='font-weight:bold;'>").append(icon).append(" ").append(ltrSpan(currency)).append("</td>")
                     .append("<td class='nowrap' style='font-weight:bold; color:#0d1b2a;'>")
-                    .append(String.format(Locale.US, "%,.2f", amount)).append(rateInfo).append("</td>")
+                    .append(ltrSpan(String.format(Locale.US, "%,.2f", amount))).append(rateInfo).append("</td>")
                     .append("<td>").append(escapeHtml(methodText)).append(refInfo).append("</td>")
                     .append("<td class='nowrap' style='font-weight:bold; color:#c59b27;'>")
-                    .append(String.format(Locale.US, "%,.2f", baseAmount)).append("</td>")
+                    .append(ltrSpan(String.format(Locale.US, "%,.2f", baseAmount))).append("</td>")
                     .append("</tr>")
             }
 
@@ -678,7 +733,7 @@ class MiraReceiptFragment : DialogFragment() {
                     .append(if (isArabic) "إجمالي المدفوعات:" else "Total Paid:")
                     .append("</td>")
                     .append("<td class='nowrap' style='font-weight:bold; color:#0d1b2a;'>")
-                    .append(String.format(Locale.US, "%,.2f", totalInBase)).append(" $baseCurrency</td>")
+                    .append(formatMoneyHtml(totalInBase, baseCurrency)).append("</td>")
                     .append("</tr>")
             }
 
@@ -711,7 +766,7 @@ class MiraReceiptFragment : DialogFragment() {
                 .append("<th>").append(if (isArabic) "العيار" else "Karat").append("</th>")
                 .append("<th>").append(if (isArabic) "الوزن الصافي (g)" else "Net Wt (g)").append("</th>")
                 .append("<th>").append(if (isArabic) "سعر الجرام" else "Rate/g").append("</th>")
-                .append("<th>").append(if (isArabic) "القيمة ($baseCurrency)" else "Value ($baseCurrency)").append("</th>")
+                .append("<th>").append(if (isArabic) "القيمة (" else "Value (").append(ltrSpan(baseCurrency)).append(")</th>")
                 .append("</tr></thead><tbody>")
 
             var totalWeight = 0.0
@@ -745,32 +800,32 @@ class MiraReceiptFragment : DialogFragment() {
                 totalWeight += netWt
                 totalValue += value
 
-                val valueCell = if (value > 0) "${String.format(Locale.US, "%,.0f", value)} $baseCurrency" else "—"
-                val rateCell = if (ratePerGram > 0) String.format(Locale.US, "%,.0f", ratePerGram) else "—"
+                val valueCell = if (value > 0) formatMoneyHtml(value, baseCurrency) else "—"
+                val rateCell = if (ratePerGram > 0) ltrSpan(String.format(Locale.US, "%,.2f", ratePerGram)) else "—"
                 val wtNote = if (stoneWt > 0.001) {
-                    "<br><span class='sub-note'>(${if (isArabic) "قائم" else "Gross"}: ${String.format(Locale.US, "%.3f", grossWt)}g)</span>"
+                    "<br><span class='sub-note'>(${if (isArabic) "قائم" else "Gross"}: ${ltrSpan("${String.format(Locale.US, "%.3f", grossWt)}g")})</span>"
                 } else {
                     ""
                 }
 
                 sb.append("<tr>")
-                    .append("<td>").append(i + 1).append("</td>")
+                    .append("<td>").append(ltrSpan((i + 1).toString())).append("</td>")
                     .append("<td>").append(escapeHtml(desc)).append("</td>")
-                    .append("<td class='nowrap'><span class='karat-badge'>").append(escapeHtml(karat)).append("</span></td>")
-                    .append("<td class='nowrap'><b>").append(String.format(Locale.US, "%.3f", netWt)).append("</b> g").append(wtNote).append("</td>")
+                    .append("<td class='nowrap'><span class='karat-badge'>").append(ltrSpan(karat)).append("</span></td>")
+                    .append("<td class='nowrap'><b>").append(ltrSpan(String.format(Locale.US, "%.3f", netWt))).append("</b> g").append(wtNote).append("</td>")
                     .append("<td class='nowrap'>").append(rateCell).append("</td>")
                     .append("<td class='nowrap' style='font-weight:bold; color:#b45309;'>").append(valueCell).append("</td>")
                     .append("</tr>")
             }
 
             val displayTotal = if (totalValue > 0) totalValue else fallbackTotal
-            val totalCell = if (displayTotal > 0) "${String.format(Locale.US, "%,.0f", displayTotal)} $baseCurrency" else "—"
+            val totalCell = if (displayTotal > 0) formatMoneyHtml(displayTotal, baseCurrency) else "—"
 
             sb.append("<tr class='trade-in-total-row'>")
                 .append("<td colspan='3' style='text-align:right; font-weight:bold;'>")
                 .append(if (isArabic) "إجمالي الذهب المُستلم:" else "Total Trade-In:")
                 .append("</td>")
-                .append("<td class='nowrap' style='font-weight:bold;'>").append(String.format(Locale.US, "%.3f", totalWeight)).append(" g</td>")
+                .append("<td class='nowrap' style='font-weight:bold;'>").append(ltrSpan(String.format(Locale.US, "%.3f", totalWeight))).append(" g</td>")
                 .append("<td>—</td>")
                 .append("<td class='nowrap' style='font-weight:bold; color:#b45309;'>").append(totalCell).append("</td>")
                 .append("</tr></tbody></table></div>")
@@ -823,12 +878,12 @@ class MiraReceiptFragment : DialogFragment() {
                 val curr = safeString(r, "currency", baseCurrency)
 
                 sb.append("<tr>")
-                    .append("<td class='nowrap' style='font-weight:bold;'>").append(escapeHtml(refNum)).append("</td>")
-                    .append("<td>").append(escapeHtml(refDate)).append("</td>")
+                    .append("<td class='nowrap' style='font-weight:bold;'>").append(ltrSpan(refNum)).append("</td>")
+                    .append("<td>").append(ltrSpan(refDate)).append("</td>")
                     .append("<td>").append(escapeHtml(reason)).append("</td>")
                     .append("<td>").append(escapeHtml(method)).append("</td>")
                     .append("<td class='nowrap' style='font-weight:bold; color:#c53030;'>")
-                    .append(String.format(Locale.US, "%,.2f", amount)).append(" ").append(escapeHtml(curr))
+                    .append(formatMoneyHtml(amount, curr))
                     .append("</td>")
                     .append("</tr>")
             }
@@ -896,64 +951,88 @@ class MiraReceiptFragment : DialogFragment() {
                 )
             )
 
-            if (cashPaidYer <= 0 && tradeInYer <= 0 && creditUsedYer <= 0) return ""
+            val explicitDueYer = safeDouble(
+                t, "remaining_due_local",
+                safeDouble(
+                    t, "amount_due_local",
+                    safeDouble(
+                        t, "balance_due_local",
+                        paymentObj?.let {
+                            safeDouble(it, "remaining_due_local", safeDouble(it, "amount_due_local", -1.0))
+                        } ?: -1.0
+                    )
+                )
+            )
+
+            val totalSettledYer = cashPaidYer + tradeInYer + creditUsedYer
+            if (totalSettledYer <= 0 && explicitDueYer <= 0) return ""
 
             val factor = if (isDisplayUsd) (1.0 / safeRate) else 1.0
             val cashDisplay = cashPaidYer * factor
             val tradeInDisplay = tradeInYer * factor
             val creditDisplay = creditUsedYer * factor
-            val diffDisplay = (cashPaidYer + tradeInYer + creditUsedYer - finalYer) * factor
+            val settledDisplay = totalSettledYer * factor
+            val diffDisplay = if (explicitDueYer >= 0.0) {
+                -(explicitDueYer * factor)
+            } else {
+                (totalSettledYer - finalYer) * factor
+            }
             val tolerance = if (isDisplayUsd) 0.02 else 1.0
 
             val sb = StringBuilder()
             sb.append("<div class='payment-summary'>")
                 .append("<div class='payment-summary-title'>📊 ")
-                .append(if (isArabic) "ملخص السداد والتسوية" else "Payment & Settlement Summary")
+                .append(if (isArabic) "ملخص السداد والذمم والتسوية" else "Payment, Receivables & Settlement Summary")
                 .append("</div>")
                 .append("<table class='payment-summary-table'>")
                 .append("<tr><td class='label'>")
                 .append(if (isArabic) "صافي قيمة الفاتورة:" else "Net Invoice Total:")
                 .append("</td><td class='value nowrap'>")
-                .append(String.format(Locale.US, "%,.2f", finalInvoiceAmount)).append(" $displayCurrency</td></tr>")
+                .append(formatMoneyHtml(finalInvoiceAmount, displayCurrency)).append("</td></tr>")
 
             if (cashDisplay > 0) {
                 sb.append("<tr><td class='label'>💵 ")
                     .append(if (isArabic) "المسدد نقداً / إلكترونياً:" else "Cash / Electronic Paid:")
                     .append("</td><td class='value nowrap'>")
-                    .append(String.format(Locale.US, "%,.2f", cashDisplay)).append(" $displayCurrency</td></tr>")
+                    .append(formatMoneyHtml(cashDisplay, displayCurrency)).append("</td></tr>")
             }
 
             if (tradeInDisplay > 0) {
                 sb.append("<tr><td class='label'>🥇 ")
                     .append(if (isArabic) "قيمة الذهب المُستلم:" else "Gold Trade-In Value:")
                     .append("</td><td class='value nowrap'>")
-                    .append(String.format(Locale.US, "%,.2f", tradeInDisplay)).append(" $displayCurrency</td></tr>")
+                    .append(formatMoneyHtml(tradeInDisplay, displayCurrency)).append("</td></tr>")
             }
 
             if (creditDisplay > 0) {
                 sb.append("<tr><td class='label'>💳 ")
                     .append(if (isArabic) "خصم من رصيد العميل الدائن:" else "Applied Customer Credit:")
                     .append("</td><td class='value nowrap'>")
-                    .append(String.format(Locale.US, "%,.2f", creditDisplay)).append(" $displayCurrency</td></tr>")
+                    .append(formatMoneyHtml(creditDisplay, displayCurrency)).append("</td></tr>")
             }
+
+            sb.append("<tr><td class='label'>✅ ")
+                .append(if (isArabic) "إجمالي المسدد فعلياً:" else "Total Paid / Settled:")
+                .append("</td><td class='value nowrap' style='color:#047857;'>")
+                .append(formatMoneyHtml(settledDisplay, displayCurrency)).append("</td></tr>")
 
             when {
                 abs(diffDisplay) < tolerance -> {
                     sb.append("<tr class='payment-summary-equal'><td colspan='2' style='text-align:center;'>")
-                        .append(if (isArabic) "✅ الفاتورة مسددة بالكامل" else "✅ Paid in Full")
+                        .append(if (isArabic) "✅ الفاتورة مسددة بالكامل (لا توجد ذمم متبقية)" else "✅ Paid in Full (No Balance Due)")
                         .append("</td></tr>")
                 }
                 diffDisplay > 0 -> {
                     sb.append("<tr class='payment-summary-credit'><td class='label'>")
                         .append(if (isArabic) "💰 فائض / رصيد دائن للعميل:" else "💰 Customer Credit Balance:")
                         .append("</td><td class='value nowrap'>+")
-                        .append(String.format(Locale.US, "%,.2f", diffDisplay)).append(" $displayCurrency</td></tr>")
+                        .append(formatMoneyHtml(diffDisplay, displayCurrency)).append("</td></tr>")
                 }
                 else -> {
                     sb.append("<tr class='payment-summary-short'><td class='label'>")
-                        .append(if (isArabic) "⚠️ المتبقي (ذمم على العميل):" else "⚠️ Remaining Balance Due:")
+                        .append(if (isArabic) "⏳ المتبقي بالذمم (آجل على العميل):" else "⏳ Remaining Receivable Due:")
                         .append("</td><td class='value nowrap'>")
-                        .append(String.format(Locale.US, "%,.2f", abs(diffDisplay))).append(" $displayCurrency</td></tr>")
+                        .append(formatMoneyHtml(abs(diffDisplay), displayCurrency)).append("</td></tr>")
                 }
             }
 
@@ -986,6 +1065,7 @@ class MiraReceiptFragment : DialogFragment() {
             .append("* { box-sizing: border-box; }")
             .append("body { font-family: 'Segoe UI', Tahoma, sans-serif; padding: 10px; margin: 0 auto; max-width: 100%; background: #fff; color: #1a1a1a; font-size: 10.5px; line-height: 1.4; }")
             .append(".nowrap { white-space: nowrap; }")
+            .append(".ltr-num, .ltr-code { display: inline-block; direction: ltr; unicode-bidi: isolate; }")
             .append(".sub-note { font-size: 8px; color: #64748b; }")
             .append(".ref-tag { font-size: 8px; font-family: monospace; color: #2b6cb0; }")
             .append(".header { display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #0d1b2a; padding-bottom: 8px; margin-bottom: 8px; }")
@@ -1176,10 +1256,10 @@ class MiraReceiptFragment : DialogFragment() {
                 .append("<div class='org-meta'>📍 ")
                 .append(escapeHtml(address.ifEmpty { if (isArabic) "صنعاء - اليمن" else "Sana'a - Yemen" }))
             if (phone.isNotEmpty()) {
-                h.append(" | 📞 ").append(escapeHtml(phone))
+                h.append(" | 📞 ").append(ltrSpan(phone))
             }
             if (taxNumber != "—") {
-                h.append(" | 🏛️ ").append(if (isArabic) "الرقم الضريبي: " else "Tax ID: ").append(escapeHtml(taxNumber))
+                h.append(" | 🏛️ ").append(if (isArabic) "الرقم الضريبي: " else "Tax ID: ").append(ltrSpan(taxNumber))
             }
             h.append("</div></div></div>")
 
@@ -1194,7 +1274,7 @@ class MiraReceiptFragment : DialogFragment() {
                 .append("<div class='invoice-title'>").append(titleText).append("</div>")
                 .append("<div class='invoice-type'>")
                 .append(if (isArabic) "رقم السند: " else "INV #: ")
-                .append(escapeHtml(saleNumber))
+                .append(ltrSpan(saleNumber))
                 .append("</div></div>")
 
             if (isPartiallyRefunded) {
@@ -1219,16 +1299,16 @@ class MiraReceiptFragment : DialogFragment() {
                 .append("<td class='label'>").append(if (isArabic) "اسم العميل:" else "Customer:").append("</td>")
                 .append("<td class='value'>").append(escapeHtml(customer))
             if (customerId.isNotEmpty() && customerId != "0" && customerId != "null") {
-                h.append(" <span class='ref-tag'>(#").append(escapeHtml(customerId)).append(")</span>")
+                h.append(" <span class='ref-tag' dir='ltr'>(#").append(escapeHtml(customerId)).append(")</span>")
             }
             h.append("</td>")
                 .append("<td class='label'>").append(if (isArabic) "التاريخ:" else "Date:").append("</td>")
-                .append("<td class='value'>").append(escapeHtml(dateStr)).append("</td>")
+                .append("<td class='value'>").append(ltrSpan(dateStr)).append("</td>")
                 .append("</tr>")
 
                 .append("<tr>")
                 .append("<td class='label'>").append(if (isArabic) "هاتف العميل:" else "Phone:").append("</td>")
-                .append("<td class='value'>").append(if (customerPhone.isEmpty()) "—" else escapeHtml(customerPhone)).append("</td>")
+                .append("<td class='value'>").append(if (customerPhone.isEmpty()) "—" else ltrSpan(customerPhone)).append("</td>")
                 .append("<td class='label'>").append(if (isArabic) "البائع:" else "Seller:").append("</td>")
                 .append("<td class='value'>").append(escapeHtml(sellerName)).append("</td>")
                 .append("</tr>")
@@ -1242,7 +1322,7 @@ class MiraReceiptFragment : DialogFragment() {
 
                 .append("<tr>")
                 .append("<td class='label'>").append(if (isArabic) "سعر الصرف:" else "FX Rate:").append("</td>")
-                .append("<td class='value nowrap'>1 USD = ").append(String.format(Locale.US, "%,.2f", exchangeRate)).append(" ").append(escapeHtml(currency)).append("</td>")
+                .append("<td class='value nowrap'>").append(ltrSpan("1 USD = ${String.format(Locale.US, "%,.2f", exchangeRate)} $currency")).append("</td>")
             when {
                 goldSpot21k > 0 || goldSpot24k > 0 -> {
                     val spotLabel = if (goldSpot21k > 0) {
@@ -1251,11 +1331,11 @@ class MiraReceiptFragment : DialogFragment() {
                         "24K: ${String.format(Locale.US, "%,.2f", goldSpot24k)}"
                     }
                     h.append("<td class='label'>").append(if (isArabic) "تسعيرة الذهب:" else "Gold Rate:").append("</td>")
-                        .append("<td class='value nowrap'>").append(spotLabel).append("</td>")
+                        .append("<td class='value nowrap'>").append(ltrSpan(spotLabel)).append("</td>")
                 }
                 origSaleNumber != "—" -> {
                     h.append("<td class='label'>").append(if (isArabic) "الفاتورة الأصلية:" else "Original Inv:").append("</td>")
-                        .append("<td class='value'>").append(escapeHtml(origSaleNumber)).append("</td>")
+                        .append("<td class='value'>").append(ltrSpan(origSaleNumber)).append("</td>")
                 }
                 else -> h.append("<td colspan='2'></td>")
             }
@@ -1265,7 +1345,7 @@ class MiraReceiptFragment : DialogFragment() {
                 h.append("<tr>")
                 if (customerEmail.isNotEmpty()) {
                     h.append("<td class='label'>").append(if (isArabic) "البريد:" else "Email:").append("</td>")
-                        .append("<td class='value'>").append(escapeHtml(customerEmail)).append("</td>")
+                        .append("<td class='value'>").append(ltrSpan(customerEmail)).append("</td>")
                 } else {
                     h.append("<td colspan='2'></td>")
                 }
@@ -1350,13 +1430,13 @@ class MiraReceiptFragment : DialogFragment() {
 
                     val rowClass = if (isItemRefunded) "class='returned-row'" else ""
                     val weightNote = when {
-                        stoneWeight > 0.001 -> "<br><span class='sub-note'>(${if (isArabic) "فصوص" else "Stone"}: ${String.format(Locale.US, "%.3f", stoneWeight)}g)</span>"
-                        grossWeight > netWeight + 0.001 -> "<br><span class='sub-note'>(${if (isArabic) "قائم" else "Gross"}: ${String.format(Locale.US, "%.3f", grossWeight)}g)</span>"
+                        stoneWeight > 0.001 -> "<br><span class='sub-note'>(${if (isArabic) "فصوص" else "Stone"}: ${ltrSpan("${String.format(Locale.US, "%.3f", stoneWeight)}g")})</span>"
+                        grossWeight > netWeight + 0.001 -> "<br><span class='sub-note'>(${if (isArabic) "قائم" else "Gross"}: ${ltrSpan("${String.format(Locale.US, "%.3f", grossWeight)}g")})</span>"
                         else -> ""
                     }
 
                     h.append("<tr ").append(rowClass).append(">")
-                        .append("<td>").append(i + 1).append("</td>")
+                        .append("<td>").append(ltrSpan((i + 1).toString())).append("</td>")
                         .append("<td style='text-align:").append(alignStart).append("; font-weight:bold;'>")
                         .append(escapeHtml(title))
                     if (category != "—") {
@@ -1368,24 +1448,24 @@ class MiraReceiptFragment : DialogFragment() {
                             .append(if (isArabic) "مرتجع" else "Returned").append(")</span>")
                     }
                     h.append("</td>")
-                        .append("<td><span class='serial-box'>").append(escapeHtml(serial)).append("</span></td>")
-                        .append("<td class='nowrap'><span class='karat-badge'>").append(escapeHtml(karat)).append("</span></td>")
-                        .append("<td class='nowrap'><b>").append(String.format(Locale.US, "%.3f", netWeight)).append("</b> g").append(weightNote).append("</td>")
-                        .append("<td class='nowrap'>").append(if (laborFee > 0) formatMoney(laborFee, "$") else "—").append("</td>")
-                        .append("<td class='nowrap' style='font-weight:bold; color:#0d1b2a;'>").append(formatMoney(itemPriceUSD, "$")).append("</td>")
+                        .append("<td><span class='serial-box' dir='ltr'>").append(escapeHtml(serial)).append("</span></td>")
+                        .append("<td class='nowrap'><span class='karat-badge'>").append(ltrSpan(karat)).append("</span></td>")
+                        .append("<td class='nowrap'><b>").append(ltrSpan(String.format(Locale.US, "%.3f", netWeight))).append("</b> g").append(weightNote).append("</td>")
+                        .append("<td class='nowrap'>").append(if (laborFee > 0) formatMoneyHtml(laborFee, "$") else "—").append("</td>")
+                        .append("<td class='nowrap' style='font-weight:bold; color:#0d1b2a;'>").append(formatMoneyHtml(itemPriceUSD, "$")).append("</td>")
                         .append("</tr>")
                 }
                 h.append("</tbody></table>")
 
                 if (weightByKarat.isNotEmpty()) {
                     val karatSummary = weightByKarat.entries.joinToString(" &nbsp;|&nbsp; ") { (k, w) ->
-                        "<b>${escapeHtml(k)}:</b> ${String.format(Locale.US, "%.3f", w)} g"
+                        "<b>${ltrSpan(k)}:</b> ${ltrSpan(String.format(Locale.US, "%.3f", w))} g"
                     }
                     h.append("<div class='karat-strip'>")
                         .append(if (isArabic) "⚖️ ملخص الأوزان النشطة: " else "⚖️ Active Weights: ")
                         .append(karatSummary)
                         .append(" &nbsp;|&nbsp; <b>")
-                        .append(if (isArabic) "العدد: " else "Pieces: ").append(activePiecesCount)
+                        .append(if (isArabic) "العدد: " else "Pieces: ").append(ltrSpan(activePiecesCount.toString()))
                         .append("</b></div>")
                 }
             }
@@ -1465,21 +1545,21 @@ class MiraReceiptFragment : DialogFragment() {
                 .append("1. ").append(if (isArabic) "المجوهرات المباعة مضمونة من عيوب التصنيع لمدة عام كامل." else "Jewelry guaranteed against manufacturing defects for 1 year.").append("<br>")
                 .append("2. ").append(if (isArabic) "عند الاستبدال أو الإرجاع يجب إحضار أصل هذا السند والبطاقة الذكية." else "Original receipt and smart tag required for exchange or return.").append("<br>")
                 .append("3. ").append(if (isArabic) "إجمالي الوزن الصافي النشط: " else "Total Active Net Weight: ")
-                .append("<b>").append(String.format(Locale.US, "%.3f g", totalWeightSum)).append("</b>")
+                .append("<b>").append(ltrSpan(String.format(Locale.US, "%.3f g", totalWeightSum))).append("</b>")
                 .append("</div>")
 
             h.append("<div class='totals-box'><table class='totals-table'>")
                 .append("<tr><td class='label'>")
                 .append(if (isArabic) "الإجمالي قبل الخصم:" else "Subtotal:")
                 .append("</td><td class='value nowrap' style='text-align:").append(alignEnd).append(";'>")
-                .append(formatMoney(subtotalUSD, "USD"))
+                .append(formatMoneyHtml(subtotalUSD, "USD"))
                 .append("</td></tr>")
 
             if (discountUSD > 0) {
                 h.append("<tr><td class='label'>")
                     .append(if (isArabic) "الخصم الممنوح:" else "Discount:")
                     .append("</td><td class='value nowrap' style='text-align:").append(alignEnd).append("; color:#e53e3e;'>- ")
-                    .append(formatMoney(discountUSD, "USD"))
+                    .append(formatMoneyHtml(discountUSD, "USD"))
                     .append("</td></tr>")
             }
 
@@ -1487,7 +1567,7 @@ class MiraReceiptFragment : DialogFragment() {
                 h.append("<tr><td class='label'>")
                     .append(if (isArabic) "الضريبة:" else "Tax / VAT:")
                     .append("</td><td class='value nowrap' style='text-align:").append(alignEnd).append(";'>")
-                    .append(formatMoney(taxUSD, "USD"))
+                    .append(formatMoneyHtml(taxUSD, "USD"))
                     .append("</td></tr>")
             }
 
@@ -1495,7 +1575,7 @@ class MiraReceiptFragment : DialogFragment() {
                 h.append("<tr><td class='label'>")
                     .append(if (isArabic) "الصافي بالدولار:" else "Net (USD):")
                     .append("</td><td class='value nowrap' style='text-align:").append(alignEnd).append(";'>")
-                    .append(formatMoney(finalUSD, "USD"))
+                    .append(formatMoneyHtml(finalUSD, "USD"))
                     .append("</td></tr>")
             }
 
@@ -1513,9 +1593,9 @@ class MiraReceiptFragment : DialogFragment() {
             h.append("<tr class='grand-total'><td class='label' style='color:#0d1b2a;'>")
                 .append(if (isArabic) "💰 الصافي المستحق:" else "💰 Net Total:")
                 .append("</td><td class='value nowrap' style='text-align:").append(alignEnd).append("; color:#0d1b2a;'>")
-                .append(displayAmount)
+                .append(ltrSpan(displayAmount))
                 .append(" <span style='font-size:10.5px; color:#c59b27;'>")
-                .append(escapeHtml(displayCurrencyLabel))
+                .append(ltrSpan(displayCurrencyLabel))
                 .append("</span></td></tr>")
                 .append("</table></div></div>")
 
@@ -1545,12 +1625,12 @@ class MiraReceiptFragment : DialogFragment() {
                     .append(if (isArabic) "رصيد دائن للعميل" else "Customer Store Credit")
                     .append("</div>")
                     .append("<div style='text-align:center; font-size:18px; font-weight:900; color:#1e3a8a; padding:5px; background:#fff; border-radius:6px;'>+")
-                    .append(String.format(Locale.US, "%,.2f", creditCreated)).append(" ").append(escapeHtml(currency))
+                    .append(formatMoneyHtml(creditCreated, currency))
                     .append("</div>")
 
                 if (creditId > 0L) {
                     h.append("<div style='text-align:center; font-size:9px; color:#3b82f6; font-family:monospace; margin-top:4px;'>")
-                        .append(if (isArabic) "رقم قيد الرصيد: " else "Credit ID: ").append(creditId)
+                        .append(if (isArabic) "رقم قيد الرصيد: " else "Credit ID: ").append(ltrSpan(creditId.toString()))
                         .append("</div>")
                 }
 
@@ -1566,7 +1646,11 @@ class MiraReceiptFragment : DialogFragment() {
                         currency.equals("SAR", ignoreCase = true) ||
                         currency.equals("AED", ignoreCase = true)
                     val amountForWords = if (isLocal && finalLocal > 0) finalLocal else finalUSD
-                    val amountInWords = ArabicNumberToWords.convert(amountForWords, currencyName)
+                    val amountInWords = if (isArabic) {
+                        tafqeetArabicFull(amountForWords, displayCurrencyLabel, currencyName)
+                    } else {
+                        ArabicNumberToWords.convert(amountForWords, currencyName)
+                    }
 
                     h.append("<div class='tafqeet-box'>")
                         .append("<b>").append(if (isArabic) "فقط وقدره كتابةً: " else "Amount in Words: ").append("</b>")
