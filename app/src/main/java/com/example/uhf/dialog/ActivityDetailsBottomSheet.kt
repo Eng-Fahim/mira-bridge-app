@@ -358,8 +358,14 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
                     )
 
                     if (isFullyRefunded || isPartiallyRefunded) {
-                        val reason = activity.optString("refund_reason", "").trim()
-                        val refundedAt = activity.optString("refunded_at", "").trim()
+                        val rawReason = if (activity.isNull("refund_reason")) "" else activity.optString("refund_reason", "").trim()
+                        val reason = if (rawReason.isEmpty() || rawReason.equals("null", ignoreCase = true)) {
+                            if (isArabic) "استرجاع فاتورة عبر نقطة البيع" else "POS Invoice Refund"
+                        } else {
+                            rawReason
+                        }
+                        val rawRefundedAt = if (activity.isNull("refunded_at")) "" else activity.optString("refunded_at", "").trim()
+                        val refundedAt = if (rawRefundedAt.equals("null", ignoreCase = true)) "" else rawRefundedAt
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(14.dp),
