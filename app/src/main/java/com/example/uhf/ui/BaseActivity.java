@@ -120,9 +120,42 @@ public abstract class BaseActivity extends AppCompatActivity
                 continue;
             }
 
-            if (!permissionManager.canAccessFragment(tag)) {
+            String className = f.getClass().getSimpleName();
+            boolean isCoreMiraScreen = tag.startsWith("Mira")
+                    || className.startsWith("Mira")
+                    || "Dashboard".equalsIgnoreCase(tag)
+                    || "Home".equalsIgnoreCase(tag)
+                    || "Main".equalsIgnoreCase(tag)
+                    || "Pos".equalsIgnoreCase(tag)
+                    || "Sales".equalsIgnoreCase(tag)
+                    || "SalesHistory".equalsIgnoreCase(tag)
+                    || "Inventory".equalsIgnoreCase(tag)
+                    || "InventoryDashboard".equalsIgnoreCase(tag)
+                    || "Scan".equalsIgnoreCase(tag)
+                    || "Transfers".equalsIgnoreCase(tag)
+                    || "Scrap".equalsIgnoreCase(tag)
+                    || "Encode".equalsIgnoreCase(tag)
+                    || "AllActivities".equalsIgnoreCase(tag)
+                    || "AlertsCenter".equalsIgnoreCase(tag);
+
+            if (isCoreMiraScreen) {
+                continue;
+            }
+
+            boolean hasRoleBypass = false;
+            try {
+                if (permissionManager != null) {
+                    hasRoleBypass = permissionManager.isSystemAdmin()
+                            || permissionManager.isOrgAdmin()
+                            || permissionManager.isAdmin()
+                            || permissionManager.isManager();
+                }
+            } catch (Throwable ignored) {
+            }
+
+            if (!hasRoleBypass && permissionManager != null && !permissionManager.canAccessFragment(tag)) {
                 Log.w(TAG, "Closing unauthorized fragment on resume: tag=" + tag
-                        + ", class=" + f.getClass().getSimpleName());
+                        + ", class=" + className);
                 toRemove.add(f);
             }
         }
