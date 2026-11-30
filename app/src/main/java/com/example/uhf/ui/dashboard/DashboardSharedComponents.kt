@@ -426,16 +426,30 @@ internal fun RecentActivitySection(
 //  بطاقة العملية الموحدة الراقية (مشتركة بين الرئيسية وشاشة عرض الكل)
 // ═══════════════════════════════════════════════════════════════════
 
+private fun JSONObject.cleanStr(vararg keys: String, fallback: String = ""): String {
+    for (k in keys) {
+        if (!has(k) || isNull(k)) continue
+        val v = optString(k, "").trim()
+        if (v.isNotEmpty() && !v.equals("null", ignoreCase = true) && !v.equals("none", ignoreCase = true)) {
+            return v
+        }
+    }
+    return fallback
+}
+
 private data class UnifiedCardModel(
     val refCode: String,
-    val categoryLabel: String,
-    val categoryColor: Color,
-    val hasTradeIn: Boolean,
+    val typeBadgeLabel: String,
+    val typeBadgeColor: Color,
+    val secondaryBadgeLabel: String,
+    val secondaryBadgeColor: Color,
     val statusLabel: String,
     val statusColor: Color,
     val statusIcon: ImageVector,
     val primaryParty: String,
     val partyIcon: ImageVector,
+    val subtitleNote: String,
+    val subtitleColor: Color,
     val formattedDate: String,
     val countOrWeightText: String,
     val countIcon: ImageVector,
@@ -457,71 +471,38 @@ fun UnifiedOperationCard(
             .fillMaxWidth()
             .clickable { onClick() },
         shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = colors.backgroundTop.copy(alpha = 0.65f)),
-        border = BorderStroke(1.dp, model.statusColor.copy(alpha = 0.30f))
+        colors = CardDefaults.cardColors(containerColor = colors.backgroundTop.copy(alpha = 0.72f)),
+        border = BorderStroke(1.dp, model.statusColor.copy(alpha = 0.32f))
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(9.dp)
         ) {
-            // الصف الأول: رقم الفاتورة/المرجع + شارة الدفع/النوع + شارة الحالة
+            // الصف الأول: الرقم المرجعي + حالة العملية
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = colors.goldPrimary.copy(alpha = 0.16f),
                     modifier = Modifier.weight(1f, fill = false)
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = colors.goldPrimary.copy(alpha = 0.16f)
-                    ) {
-                        Text(
-                            text = model.refCode,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = colors.goldPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = model.categoryColor.copy(alpha = 0.15f)
-                    ) {
-                        Text(
-                            text = model.categoryLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = model.categoryColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-
-                    if (model.hasTradeIn) {
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = Color(0xFFD97706).copy(alpha = 0.16f)
-                        ) {
-                            Text(
-                                text = "🥇",
-                                style = MaterialTheme.typography.labelSmall,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                            )
-                        }
-                    }
+                    Text(
+                        text = model.refCode,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = colors.goldPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                    )
                 }
 
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.width(8.dp))
 
                 Surface(
                     shape = RoundedCornerShape(50),
@@ -529,7 +510,7 @@ fun UnifiedOperationCard(
                     border = BorderStroke(1.dp, model.statusColor.copy(alpha = 0.42f))
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
@@ -542,14 +523,52 @@ fun UnifiedOperationCard(
                         Text(
                             text = model.statusLabel,
                             style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = model.statusColor
+                            fontWeight = FontWeight.ExtraBold,
+                            color = model.statusColor,
+                            maxLines = 1
                         )
                     }
                 }
             }
 
-            // الصف الثاني: اسم العميل/الموظف + التاريخ والوقت المنسق
+            // الصف الثاني: شارة نوع العملية + طريقة الدفع / العيار دون أي اقتطاع
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = model.typeBadgeColor.copy(alpha = 0.16f)
+                ) {
+                    Text(
+                        text = model.typeBadgeLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = model.typeBadgeColor,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+
+                if (model.secondaryBadgeLabel.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = model.secondaryBadgeColor.copy(alpha = 0.15f)
+                    ) {
+                        Text(
+                            text = model.secondaryBadgeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = model.secondaryBadgeColor,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+            }
+
+            // الصف الثالث: الطرف الأساسي (العميل / القطعة) + التاريخ والوقت
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -562,7 +581,7 @@ fun UnifiedOperationCard(
                     Icon(
                         imageVector = model.partyIcon,
                         contentDescription = null,
-                        tint = colors.textSecondary,
+                        tint = colors.goldPrimary.copy(alpha = 0.85f),
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
@@ -583,7 +602,7 @@ fun UnifiedOperationCard(
                         imageVector = Icons.Rounded.CalendarToday,
                         contentDescription = null,
                         tint = colors.textSecondary,
-                        modifier = Modifier.size(13.dp)
+                        modifier = Modifier.size(12.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
@@ -594,9 +613,28 @@ fun UnifiedOperationCard(
                 }
             }
 
+            // شريط الملاحظة أو سبب الإرجاع أو رمز شريحة EPC
+            if (model.subtitleNote.isNotEmpty()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                    color = model.subtitleColor.copy(alpha = 0.10f)
+                ) {
+                    Text(
+                        text = model.subtitleNote,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = model.subtitleColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
             HorizontalDivider(color = colors.textSecondary.copy(alpha = 0.12f))
 
-            // الصف الثالث: عدد القطع/الوزن + المبلغ بالعملتين + سهم التفاصيل
+            // الصف الرابع: الوزن/القطع + المبلغ بالعملتين + سهم التفاصيل
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -607,7 +645,7 @@ fun UnifiedOperationCard(
                         imageVector = model.countIcon,
                         contentDescription = null,
                         tint = Color(0xFF06B6D4),
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(15.dp)
                     )
                     Spacer(modifier = Modifier.width(5.dp))
                     Text(
@@ -645,27 +683,82 @@ fun UnifiedOperationCard(
 }
 
 private fun buildUnifiedCardModel(item: JSONObject, isArabic: Boolean): UnifiedCardModel {
-    val saleNumber = item.optString("sale_number",
-        item.optString("invoice_number",
-            item.optString("sale_id", "")
-        )
-    ).trim()
-
-    val isSaleOrRefund = saleNumber.isNotEmpty() ||
-        item.optString("type", "").lowercase(Locale.ROOT) in setOf("sale", "refund")
-
-    val rawDate = item.optString("created_at",
-        item.optString("timestamp", item.optString("date", ""))
-    )
+    val opType = item.cleanStr("type", "action", fallback = "sale").lowercase(Locale.ROOT)
+    val saleNumber = item.cleanStr("sale_number", "invoice_number")
+    val rawDate = item.cleanStr("created_at", "timestamp", "date")
     val formattedDate = formatCleanOperationDate(rawDate, isArabic)
 
-    if (isSaleOrRefund) {
-        val refCode = if (saleNumber.isNotEmpty()) "#$saleNumber" else "#${item.optString("id", "—")}"
-        val customerName = item.optString("customer_name",
-            item.optString("client_name", if (isArabic) "عميل نقدي" else "Cash Customer")
-        ).ifBlank { if (isArabic) "عميل نقدي" else "Cash Customer" }
+    // 1. عمليات تكويد وربط شرائح UHF RFID
+    if (opType.contains("rfid") || opType.contains("encod")) {
+        val serial = item.cleanStr("serial_number", "reference", fallback = "MIRA-ID")
+        val title = item.cleanStr(
+            if (isArabic) "title_ar" else "title_en",
+            "title",
+            "item_title",
+            fallback = if (isArabic) "قطعة مجوهرات" else "Jewelry Item"
+        )
+        val karat = item.cleanStr("gold_karat", "karat", fallback = "21K")
+        val epc = item.cleanStr("rfid_epc", "epc")
+        val operator = item.cleanStr("user", "username")
+        val weight = item.optDouble("weight", item.optDouble("total_weight", 0.0))
 
-        val rawCurrency = item.optString("currency", item.optString("currency_code", ""))
+        val rate = item.optDouble("exchange_rate", 0.0)
+        val usdVal = item.optDouble("final_amount_usd", 0.0)
+        val localVal = item.optDouble("final_amount", item.optDouble("amount", 0.0))
+
+        val amountText = when {
+            localVal > 0 && usdVal > 0 ->
+                String.format(Locale.US, "YER %,.0f ($%,.2f)", localVal, usdVal)
+            localVal > 0 ->
+                String.format(Locale.US, "YER %,.0f", localVal)
+            usdVal > 0 ->
+                String.format(Locale.US, "$%,.2f", usdVal)
+            else -> if (isArabic) "مفعّل بالمخزون" else "Active in Stock"
+        }
+
+        val epcNote = buildString {
+            if (epc.isNotEmpty()) {
+                val shortEpc = if (epc.length > 14) "${epc.take(6)}...${epc.takeLast(6)}" else epc
+                append("RFID: $shortEpc")
+            }
+            if (operator.isNotEmpty()) {
+                if (isNotEmpty()) append(" • ")
+                append(if (isArabic) "بواسطة: $operator" else "By: $operator")
+            }
+        }
+
+        return UnifiedCardModel(
+            refCode = "#$serial",
+            typeBadgeLabel = if (isArabic) "تكويد RFID" else "RFID Encoding",
+            typeBadgeColor = Color(0xFF06B6D4),
+            secondaryBadgeLabel = karat,
+            secondaryBadgeColor = Color(0xFFD4AF37),
+            statusLabel = if (isArabic) "مفعّل بالمخزون" else "Encoded",
+            statusColor = Color(0xFF10B981),
+            statusIcon = Icons.Rounded.Contactless,
+            primaryParty = title,
+            partyIcon = Icons.Rounded.Diamond,
+            subtitleNote = epcNote,
+            subtitleColor = Color(0xFF06B6D4),
+            formattedDate = formattedDate,
+            countOrWeightText = if (weight > 0) String.format(Locale.US, "%.2f g", weight) else (if (isArabic) "1 قطعة" else "1 pc"),
+            countIcon = Icons.Rounded.Scale,
+            amountDisplayText = amountText
+        )
+    }
+
+    // 2. المبيعات والمرتجعات
+    val isSaleOrRefund = saleNumber.isNotEmpty() || opType in setOf("sale", "refund")
+    if (isSaleOrRefund) {
+        val cleanId = item.cleanStr("sale_id", "id", fallback = "0")
+        val refCode = if (saleNumber.isNotEmpty()) "#$saleNumber" else "#INV-$cleanId"
+        val customerName = item.cleanStr(
+            "customer_name",
+            "client_name",
+            fallback = if (isArabic) "عميل نقدي" else "Cash Customer"
+        )
+
+        val rawCurrency = item.cleanStr("currency", "currency_code")
         val isMixCurrency = rawCurrency.equals("MIX", ignoreCase = true)
         val currency = if (rawCurrency.isBlank() || isMixCurrency) "YER" else rawCurrency.uppercase(Locale.US)
 
@@ -696,7 +789,7 @@ private fun buildUnifiedCardModel(item: JSONObject, isArabic: Boolean): UnifiedC
             item.optDouble("trade_in_total", 0.0) > 0.0
 
         val paymentsArr = item.optJSONArray("payments")
-        val payMethodRaw = item.optString("payment_method", item.optString("pay_type", "CASH"))
+        val payMethodRaw = item.cleanStr("payment_method", "pay_type", fallback = "CASH")
         val isMixed = isMixCurrency ||
             (paymentsArr != null && paymentsArr.length() > 1) ||
             (hasTradeIn && paymentsArr != null && paymentsArr.length() > 0) ||
@@ -704,7 +797,8 @@ private fun buildUnifiedCardModel(item: JSONObject, isArabic: Boolean): UnifiedC
 
         val (payLabel, payColor) = resolveUnifiedPaymentBadge(payMethodRaw, currency, isMixed, hasTradeIn, isArabic)
 
-        val refundStatus = item.optString("refund_status", item.optString("status", "completed")).lowercase(Locale.ROOT)
+        val refundStatus = item.cleanStr("refund_status", "status", fallback = "completed").lowercase(Locale.ROOT)
+        val isRefund = refundStatus in setOf("refunded", "fully_refunded", "partially_refunded") || opType == "refund"
         val (statusText, statusColor, statusIcon) = when (refundStatus) {
             "refunded", "fully_refunded" -> Triple(
                 if (isArabic) "مرتجع كلي" else "Refunded",
@@ -723,6 +817,16 @@ private fun buildUnifiedCardModel(item: JSONObject, isArabic: Boolean): UnifiedC
             )
         }
 
+        val refundReason = item.cleanStr("refund_reason")
+        val subtitleNote = if (isRefund) {
+            val reasonText = refundReason.ifEmpty {
+                if (isArabic) "استرجاع فاتورة عبر نقطة البيع" else "POS Invoice Refund"
+            }
+            if (isArabic) "سبب الإرجاع: $reasonText" else "Refund Reason: $reasonText"
+        } else {
+            ""
+        }
+
         val itemsArr = item.optJSONArray("items")
             ?: item.optJSONArray("sold_items")
             ?: item.optJSONArray("products")
@@ -730,7 +834,11 @@ private fun buildUnifiedCardModel(item: JSONObject, isArabic: Boolean): UnifiedC
             "item_count",
             item.optInt("total_items", item.optInt("count", itemsArr?.length() ?: 0))
         )
-        val countText = "$parsedCount " + (if (isArabic) "قطع" else "pcs")
+        val countText = if (parsedCount > 0) {
+            "$parsedCount " + (if (isArabic) "قطع" else "pcs")
+        } else {
+            if (isArabic) "سند مالي / فاتورة" else "Invoice / Voucher"
+        }
 
         val amountDisplay = if (currency == "USD" || resolvedLocal <= 0) {
             String.format(Locale.US, "$%,.2f", resolvedUsd)
@@ -742,14 +850,17 @@ private fun buildUnifiedCardModel(item: JSONObject, isArabic: Boolean): UnifiedC
 
         return UnifiedCardModel(
             refCode = refCode,
-            categoryLabel = payLabel,
-            categoryColor = payColor,
-            hasTradeIn = hasTradeIn && isMixed,
+            typeBadgeLabel = if (isRefund) (if (isArabic) "مرتجع بيع" else "Refund") else (if (isArabic) "فاتورة بيع" else "Sale"),
+            typeBadgeColor = if (isRefund) Color(0xFFEF4444) else Color(0xFFD4AF37),
+            secondaryBadgeLabel = payLabel,
+            secondaryBadgeColor = payColor,
             statusLabel = statusText,
             statusColor = statusColor,
             statusIcon = statusIcon,
             primaryParty = customerName,
             partyIcon = Icons.Rounded.Person,
+            subtitleNote = subtitleNote,
+            subtitleColor = Color(0xFFEF4444),
             formattedDate = formattedDate,
             countOrWeightText = countText,
             countIcon = Icons.Rounded.Inventory2,
@@ -757,20 +868,22 @@ private fun buildUnifiedCardModel(item: JSONObject, isArabic: Boolean): UnifiedC
         )
     }
 
-    // العمليات التشغيلية الأخرى (كسر ذهب، تحويلات فروع، جرد، RFID)
-    val opType = item.optString("type", item.optString("action", "system")).lowercase(Locale.ROOT)
-    val idStr = item.optString("id", "").ifBlank { item.optString("reference_id", "OP") }
+    // 3. العمليات التشغيلية الأخرى (كسر ذهب، تحويلات فروع، جرد)
+    val idStr = item.cleanStr("reference", "scrap_number", "id", fallback = "OP")
     val (catLabel, catColor, catIcon) = when {
         opType.contains("scrap") -> Triple(if (isArabic) "شراء كسر 🥇" else "Scrap Buy", Color(0xFFD97706), Icons.Rounded.Scale)
         opType.contains("transfer") -> Triple(if (isArabic) "تحويل فروع" else "Transfer", Color(0xFFA855F7), Icons.Rounded.SwapHoriz)
         opType.contains("inventory") -> Triple(if (isArabic) "جرد مخزون" else "Inventory", Color(0xFF06B6D4), Icons.Rounded.Inventory2)
-        opType.contains("rfid") -> Triple("RFID", Color(0xFF3B82F6), Icons.Rounded.Contactless)
         else -> Triple(if (isArabic) "عملية نظام" else "System Op", Color(0xFF6366F1), Icons.Rounded.SettingsSuggest)
     }
 
-    val titleOrParty = (if (isArabic) item.optString("title_ar", item.optString("title", ""))
-    else item.optString("title_en", item.optString("title", "")))
-        .ifBlank { item.optString("user", item.optString("username", catLabel)) }
+    val titleOrParty = item.cleanStr(
+        if (isArabic) "title_ar" else "title_en",
+        "title",
+        "customer_name",
+        "user",
+        fallback = catLabel
+    )
 
     val weight = item.optDouble("weight", item.optDouble("total_weight", 0.0))
     val count = item.optInt("item_count", item.optInt("count", 0))
@@ -781,20 +894,23 @@ private fun buildUnifiedCardModel(item: JSONObject, isArabic: Boolean): UnifiedC
     }
 
     val amt = item.optDouble("amount", 0.0)
-    val curr = item.optString("currency", "USD").ifBlank { "USD" }
-    val rightAmt = if (amt > 0) String.format(Locale.US, "%,.2f %s", amt, curr)
+    val curr = item.cleanStr("currency", fallback = "YER")
+    val rightAmt = if (amt > 0) String.format(Locale.US, "%,.0f %s", amt, curr)
     else (if (isArabic) "عرض التفاصيل" else "View Details")
 
     return UnifiedCardModel(
         refCode = "#$idStr",
-        categoryLabel = catLabel,
-        categoryColor = catColor,
-        hasTradeIn = false,
+        typeBadgeLabel = catLabel,
+        typeBadgeColor = catColor,
+        secondaryBadgeLabel = "",
+        secondaryBadgeColor = catColor,
         statusLabel = if (isArabic) "مكتمل" else "Completed",
         statusColor = Color(0xFF10B981),
         statusIcon = Icons.Rounded.CheckCircle,
         primaryParty = titleOrParty,
         partyIcon = Icons.Rounded.Badge,
+        subtitleNote = "",
+        subtitleColor = catColor,
         formattedDate = formattedDate,
         countOrWeightText = leftStat,
         countIcon = catIcon,
@@ -812,7 +928,7 @@ private fun resolveUnifiedPaymentBadge(
     val m = paymentMethod.uppercase(Locale.ROOT).trim()
     return when {
         isMixed || m in setOf("MIX", "MIXED", "SPLIT") ->
-            (if (isArabic) "متعدد 💰" else "Mixed 💰") to Color(0xFF8B5CF6)
+            (if (isArabic) "دفع متعدد 💰" else "Mixed 💰") to Color(0xFF8B5CF6)
         hasTradeIn && (m == "CASH" || m == "TRADE_IN") ->
             (if (isArabic) "دفع بالذهب 🥇" else "Gold Trade-In 🥇") to Color(0xFFD97706)
         m == "CARD" || m == "POS_MADA" || m == "VISA_MASTER" || m.startsWith("POS_") ->
@@ -831,7 +947,7 @@ private fun resolveUnifiedPaymentBadge(
 }
 
 private fun formatCleanOperationDate(rawDate: String, isArabic: Boolean): String {
-    if (rawDate.isBlank()) return "—"
+    if (rawDate.isBlank() || rawDate.equals("null", ignoreCase = true)) return "—"
     val patterns = listOf(
         "yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'",
         "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
