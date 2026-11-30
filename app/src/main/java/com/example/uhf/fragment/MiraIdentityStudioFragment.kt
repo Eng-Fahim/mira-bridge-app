@@ -747,14 +747,8 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                     return@execute
                 }
 
-                var response = client.postWithAuth("/items/encode-pending", bindPayload)
-                if (response == null || (!response.isSuccess && !response.isNetworkError)) {
-                    // Fallback إلى المسار القياسي لتحديث RFID إذا لم يُضف مسار encode-pending بعد
-                    val fallbackResp = client.postWithAuth("/items/update-rfid", bindPayload)
-                    if (fallbackResp != null && fallbackResp.isSuccess) {
-                        response = fallbackResp
-                    }
-                }
+                  bindPayload.put("item_id", pendingItem.id)
+                  val response = client.postWithAuth("/items/update-rfid", bindPayload)
 
                 if (response == null || !response.isSuccess) {
                     val errMsg = extractErrorMessage(response, isAr)
@@ -5175,18 +5169,24 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                             )
                         }
 
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = Color(0xFF10B981).copy(alpha = 0.16f)
-                        ) {
-                            Text(
-                                text = String.format(Locale.US, "%.2f g", item.grossWeight),
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = Color(0xFF10B981),
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
+                          val displayWeight = if (item.netWeight > 0.0) item.netWeight else item.grossWeight
+                          val weightLabel = if (item.netWeight > 0.0 && kotlin.math.abs(item.netWeight - item.grossWeight) > 0.001) {
+                              String.format(Locale.US, "ص %.2f / إ %.2f g", item.netWeight, item.grossWeight)
+                          } else {
+                              String.format(Locale.US, "%.2f g", displayWeight)
+                          }
+                          Surface(
+                              shape = RoundedCornerShape(8.dp),
+                              color = Color(0xFF10B981).copy(alpha = 0.16f)
+                          ) {
+                              Text(
+                                  text = weightLabel,
+                                  style = MaterialTheme.typography.labelSmall,
+                                  fontWeight = FontWeight.ExtraBold,
+                                  color = Color(0xFF10B981),
+                                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                              )
+                          }
                     }
                 }
 
@@ -5221,6 +5221,55 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+
+                      val priceSummary = when {
+                          item.retailPriceLocal > 0.0 -> {
+                              val sym = item.currencySymbol.ifBlank { if (isArabic) "ر.ي" else "YER" }
+                              String.format(Locale.US, "%,.0f %s", item.retailPriceLocal, sym)
+                          }
+                          item.retailPriceUsd > 0.0 -> String.format(Locale.US, "$%.2f", item.retailPriceUsd)
+                          else -> ""
+                      }
+                      val stoneSummary = if (item.stoneCount > 0 || item.stoneWeightCarats > 0.0 || item.stoneValue > 0.0) {
+                          val stType = item.stoneType.ifBlank { if (isArabic) "أحجار" else "Stones" }
+                          if (item.stoneWeightCarats > 0.0) {
+                              String.format(Locale.US, "%s (%.2f ct)", stType, item.stoneWeightCarats)
+                          } else {
+                              stType
+                          }
+                      } else {
+                          ""
+                      }
+                      val catLabel = item.category.trim()
+
+                      if (catLabel.isNotEmpty() || stoneSummary.isNotEmpty() || priceSummary.isNotEmpty()) {
+                          Row(
+                              modifier = Modifier.fillMaxWidth(),
+                              horizontalArrangement = Arrangement.SpaceBetween,
+                              verticalAlignment = Alignment.CenterVertically
+                          ) {
+                              val metaText = listOfNotNull(
+                                  catLabel.takeIf { it.isNotEmpty() },
+                                  stoneSummary.takeIf { it.isNotEmpty() }
+                              ).joinToString(" • ")
+                              Text(
+                                  text = metaText,
+                                  style = MaterialTheme.typography.labelSmall,
+                                  color = colors.textSecondary,
+                                  maxLines = 1,
+                                  overflow = TextOverflow.Ellipsis,
+                                  modifier = Modifier.weight(1f, fill = false)
+                              )
+                              if (priceSummary.isNotEmpty()) {
+                                  Text(
+                                      text = priceSummary,
+                                      style = MaterialTheme.typography.labelSmall,
+                                      fontWeight = FontWeight.Bold,
+                                      color = Color(0xFFFBBF24)
+                                  )
+                              }
+                          }
+                      }
 
                     if (isSelected) {
                         Text(
