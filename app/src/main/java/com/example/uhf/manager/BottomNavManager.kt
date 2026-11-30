@@ -267,9 +267,13 @@ class BottomNavManager(
             val container = bottomNavContainer ?: return
             val pm = permissionManager ?: return
 
-            val hideFabForSecurity = pm.isGateUser()
+            val hideFabForSecurity = pm.isGateUser() && !pm.isOrgAdmin() && !pm.isSystemAdmin()
+            val isOrgOrSysAdmin = pm.isSystemAdmin() || pm.isOrgAdmin() || pm.isAdmin()
             showCenterHubState = !hideFabForSecurity && (
-                pm.isSystemAdmin() ||
+                isOrgOrSysAdmin ||
+                    pm.isPosOperator() ||
+                    pm.getAllowedQuickActions().isNotEmpty()
+                ) ||
                     pm.isOrgAdmin() ||
                     pm.isPosOperator() ||
                     pm.getAllowedQuickActions().isNotEmpty()
@@ -487,19 +491,24 @@ class BottomNavManager(
                 if (isKeyboardVisible && isFabMenuOpenState) {
                     closePosFabMenu()
                 }
+                val isNavShown = container.visibility == View.VISIBLE && isEnabledState
+                val targetY = if (isKeyboardVisible || !isNavShown) container.height.toFloat() else 0f
+                val targetAlpha = if (isKeyboardVisible) 0f else if (isNavShown) 1f else 0f
 
-                val targetY = if (isKeyboardVisible) container.height.toFloat() else 0f
-                if (container.translationY != targetY) {
+                container.animate().cancel()
+                if (container.translationY != targetY || container.alpha != targetAlpha) {
                     container.animate()
                         .translationY(targetY)
-                        .setDuration(200L)
+                        .alpha(targetAlpha)
+                        .setDuration(180L)
                         .setInterpolator(AccelerateDecelerateInterpolator())
                         .start()
                 }
             }
 
             fragmentContainer?.let { fc ->
-                val targetPadding = if (isKeyboardVisible) dp(8f).toInt() else dp(88f).toInt()
+                val navVisibleNow = bottomNavContainer?.visibility == View.VISIBLE && !isKeyboardVisible
+                val targetPadding = if (navVisibleNow) dp(84f).toInt() else dp(12f).toInt()
                 if (fc.paddingBottom != targetPadding) {
                     fc.setPadding(
                         fc.paddingLeft,
@@ -507,6 +516,7 @@ class BottomNavManager(
                         fc.paddingRight,
                         targetPadding
                     )
+                    fc.requestLayout()
                 }
             }
         } catch (e: Exception) {
