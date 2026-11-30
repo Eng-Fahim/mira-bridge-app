@@ -46,7 +46,6 @@ import com.example.uhf.fragment.MiraInventoryProFragment
 import com.example.uhf.fragment.MiraPosFragment
 import com.example.uhf.fragment.MiraReceiptFragment
 import com.example.uhf.fragment.MiraSalesHistoryFragment
-import com.example.uhf.fragment.MiraScrapPurchaseFragment
 import com.example.uhf.fragment.MiraTransferFragment
 import com.example.uhf.ui.theme.MiraJewelryTheme
 import com.example.uhf.ui.theme.MiraTheme
@@ -1201,13 +1200,13 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
             "scrap" -> {
                 list.add(
                     ActionSpec(
-                        label = if (isArabic) "فتح شاشة شراء ذهب الكسر" else "Open Scrap Purchase",
+                        label = if (isArabic) "عرض سجل العمليات الكامل" else "View All Operations",
                         icon = Icons.Rounded.Scale,
                         tint = Color(0xFFD97706),
                         isPrimary = true
                     ) {
                         dismiss()
-                        navigateTo(MiraScrapPurchaseFragment(), "Scrap")
+                        navigateTo(MiraAllActivitiesFragment(), "AllActivities")
                     }
                 )
                 val ref = activity.cleanStr("scrap_number", "reference")
