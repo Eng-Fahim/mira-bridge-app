@@ -514,8 +514,28 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         }
     }
 
+    private fun localizeCategoryName(raw: String, isAr: Boolean): String {
+        return when (raw.trim().lowercase(Locale.US)) {
+            "rings", "ring" -> if (isAr) "خاتم" else "Ring"
+            "necklaces", "necklace" -> if (isAr) "عقد" else "Necklace"
+            "chains", "chain" -> if (isAr) "سلسال" else "Chain"
+            "bracelets", "bracelet" -> if (isAr) "سوار" else "Bracelet"
+            "bangles", "bangle" -> if (isAr) "غوايش" else "Bangle"
+            "earrings", "earring" -> if (isAr) "حلق" else "Earring"
+            "sets", "set" -> if (isAr) "طقم" else "Set"
+            "pendants", "pendant" -> if (isAr) "تعليقة" else "Pendant"
+            "anklets", "anklet" -> if (isAr) "خلخال" else "Anklet"
+            "bullion", "bar", "bars" -> if (isAr) "سبيكة" else "Bullion"
+            "" -> if (isAr) "مجوهرات" else "Jewelry"
+            else -> raw.trim()
+        }
+    }
+
     private fun parsePendingEncodingItem(obj: JSONObject, isAr: Boolean): PendingEncodingItem {
-        val purityRaw = obj.optString("purity_code", obj.optString("karat", "21K")).trim()
+        val purityRaw = obj.optString("gold_karat", "")
+            .ifEmpty { obj.optString("purity_code", "") }
+            .ifEmpty { obj.optString("karat", "21K") }
+            .trim()
         val karatNum = purityRaw.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 21
         val purityNormalized = if (purityRaw.endsWith("K", ignoreCase = true)) {
             purityRaw.uppercase(Locale.US)
@@ -523,9 +543,22 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
             "${karatNum}K"
         }
 
-        val grossW = obj.optDouble("gross_weight", obj.optDouble("weight", 0.0)).takeIf { it.isFinite() } ?: 0.0
-        val stoneCarats = obj.optDouble("stone_weight", 0.0).takeIf { it.isFinite() } ?: 0.0
-        val rawNetW = obj.optDouble("net_weight", 0.0).takeIf { it.isFinite() } ?: 0.0
+        val grossW = listOf(
+            obj.optDouble("gross_weight_grams", Double.NaN),
+            obj.optDouble("gross_weight", Double.NaN),
+            obj.optDouble("weight", Double.NaN)
+        ).firstOrNull { it.isFinite() && it > 0.0 } ?: 0.0
+
+        val stoneCarats = listOf(
+            obj.optDouble("stones_weight_grams", Double.NaN),
+            obj.optDouble("stone_weight", Double.NaN)
+        ).firstOrNull { it.isFinite() && it > 0.0 } ?: 0.0
+
+        val rawNetW = listOf(
+            obj.optDouble("net_weight_grams", Double.NaN),
+            obj.optDouble("net_weight", Double.NaN)
+        ).firstOrNull { it.isFinite() && it > 0.0 } ?: 0.0
+
         val computedNetW = if (rawNetW > 0.0) rawNetW else (grossW - (stoneCarats * 0.2)).coerceAtLeast(0.0)
 
         val serial = obj.optString("serial_number", "")
@@ -533,8 +566,12 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
             .ifEmpty { obj.optString("barcode", "") }
             .ifEmpty { "ITEM-${obj.optInt("id", 0)}" }
 
+        val notesStr = obj.optString("notes", "")
+        val extractedFromNotes = Regex("رقم:\\s*([^\\s\\)]+)").find(notesStr)?.groupValues?.getOrNull(1).orEmpty()
+
         val purchaseRef = obj.optString("purchase_invoice_no", "")
             .ifEmpty { obj.optString("purchase_reference", "") }
+            .ifEmpty { extractedFromNotes }
             .ifEmpty {
                 val pId = obj.optInt("purchase_id", 0)
                 if (pId > 0) "#$pId" else ""
@@ -543,11 +580,27 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         val supplierName = obj.optString("supplier_name", "")
             .ifEmpty { obj.optJSONObject("supplier")?.optString("name", "") ?: "" }
 
+        val rawTitle = obj.optString("item_title", "")
+            .ifEmpty { obj.optString("title", "") }
+            .trim()
+            .ifEmpty { if (isAr) "قطعة مجوهرات" else "Jewelry Item" }
+
+        val rawCat = obj.optString("jewelry_category", "")
+            .ifEmpty { obj.optString("category", "") }
+        val categoryLabel = localizeCategoryName(rawCat, isAr)
+
+        val retailUsd = listOf(
+            obj.optDouble("retail_price_usd", Double.NaN),
+            obj.optDouble("retail_price", Double.NaN)
+        ).firstOrNull { it.isFinite() && it > 0.0 } ?: 0.0
+
+        val retailLocal = obj.optDouble("retail_price_local", 0.0).takeIf { it.isFinite() } ?: 0.0
+
         return PendingEncodingItem(
             id = obj.optInt("id", 0),
             serialNumber = serial,
-            title = obj.optString("title", if (isAr) "قطعة مجوهرات" else "Jewelry Item"),
-            category = obj.optString("category", if (isAr) "مجوهرات" else "Jewelry"),
+            title = rawTitle,
+            category = categoryLabel,
             purityCode = purityNormalized,
             karatNum = karatNum,
             grossWeight = grossW,
@@ -556,14 +609,13 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
             stoneWeightCarats = stoneCarats,
             stoneCount = obj.optInt("stone_count", 0),
             stoneValue = obj.optDouble("stone_value", 0.0).takeIf { it.isFinite() } ?: 0.0,
-            retailPriceUsd = obj.optDouble("retail_price_usd", obj.optDouble("retail_price", 0.0))
-                .takeIf { it.isFinite() } ?: 0.0,
-            retailPriceLocal = obj.optDouble("retail_price_local", 0.0).takeIf { it.isFinite() } ?: 0.0,
-            currencySymbol = obj.optString("currency_symbol", priceManager?.let { it.getCurrencySymbol(it.defaultCurrency) } ?: ""),
+            retailPriceUsd = retailUsd,
+            retailPriceLocal = retailLocal,
+            currencySymbol = obj.optString("currency_symbol", priceManager?.let { it.getCurrencySymbol(it.defaultCurrency) } ?: "ر.ي"),
             purchaseRef = purchaseRef,
             supplierName = supplierName,
             createdAt = obj.optString("created_at", "").take(16),
-            existingEpc = obj.optString("epc", obj.optString("rfid_epc_final", "")).trim().uppercase(Locale.US)
+            existingEpc = obj.optString("rfid_epc", obj.optString("epc", obj.optString("rfid_epc_final", ""))).trim().uppercase(Locale.US)
         )
     }
 
@@ -4349,13 +4401,15 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         onDoneKeyboard: () -> Unit
     ) {
         val colors = MiraTheme.colors
+        var isFetchingInventoryTag by remember { mutableStateOf(false) }
+
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
             colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
             border = BorderStroke(
                 1.2.dp,
-                if (isEpcBoundState) Color(0xFF22C55E).copy(alpha = 0.55f)
+                if (isEpcBoundState) Color(0xFF22C55E).copy(alpha = 0.65f)
                 else colors.goldPrimary.copy(alpha = 0.35f)
             )
         ) {
@@ -4413,11 +4467,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                     singleLine = true,
                     label = {
                         Text(
-                            if (isDesktopScanModeState) {
-                                if (isAr) "قرب الشريحة من القارئ المكتبي..." else "Approach tag to Desktop Reader..."
-                            } else {
-                                if (isAr) "رمز الشريحة (EPC / TID / Serial)" else "Tag Code (EPC / TID / Serial)"
-                            }
+                            if (isAr) "رمز الشريحة (EPC / TID)" else "Tag Code (EPC / TID)"
                         )
                     },
                     leadingIcon = {
@@ -4450,6 +4500,95 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                         .fillMaxWidth()
                         .focusRequester(epcFocusRequester)
                 )
+
+                if (lastScannedTid.isNotEmpty()) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFF22C55E).copy(alpha = 0.10f),
+                        border = BorderStroke(1.dp, Color(0xFF22C55E).copy(alpha = 0.35f))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "TID: $lastScannedTid",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF22C55E),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = if (isAr) "موثق" else "Verified",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color(0xFF22C55E)
+                            )
+                        }
+                    }
+                }
+
+                // زر جلب شريحة متاحة مباشرة من جدول rfid_inventory
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(enabled = formEditable && !isFetchingInventoryTag) {
+                            isFetchingInventoryTag = true
+                            fetchNextAvailableInventoryTag { epc, tid, err ->
+                                isFetchingInventoryTag = false
+                                if (!epc.isNullOrEmpty() && !tid.isNullOrEmpty()) {
+                                    applyManualTestEpc(epc, tid)
+                                } else {
+                                    showValidationError(
+                                        err ?: if (isAr) "لا توجد شرائح متاحة في المخزون" else "No available tags in inventory"
+                                    )
+                                }
+                            }
+                        },
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xFF10B981).copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.55f))
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        if (isFetchingInventoryTag) {
+                            CircularProgressIndicator(
+                                color = Color(0xFF10B981),
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Inventory2,
+                                contentDescription = null,
+                                tint = Color(0xFF10B981),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (isFetchingInventoryTag) {
+                                if (isAr) "جاري جلب شريحة من المخزون..." else "Fetching tag from inventory..."
+                            } else {
+                                if (isAr) "جلب شريحة متاحة من المخزون (RFID Inventory)" else "Fetch Available Tag from Inventory"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color(0xFF10B981)
+                        )
+                    }
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -4946,11 +5085,13 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(18.dp),
                     colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
-                    border = BorderStroke(1.5.dp, Color(0xFF06B6D4).copy(alpha = 0.55f))
+                    border = BorderStroke(1.5.dp, Color(0xFF06B6D4).copy(alpha = 0.6f))
                 ) {
                     Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -4973,17 +5114,31 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                                 )
                             }
 
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = colors.goldPrimary.copy(alpha = 0.16f)
-                            ) {
-                                Text(
-                                    text = target.purityCode,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    color = colors.goldPrimary,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = colors.goldPrimary.copy(alpha = 0.18f)
+                                ) {
+                                    Text(
+                                        text = target.purityCode,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = colors.goldPrimary,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = Color(0xFF10B981).copy(alpha = 0.16f)
+                                ) {
+                                    Text(
+                                        text = String.format(Locale.US, "%.2f g", if (target.netWeight > 0.0) target.netWeight else target.grossWeight),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = Color(0xFF10B981),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
                             }
                         }
 
@@ -4991,27 +5146,87 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                             text = target.title,
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.ExtraBold,
-                            color = colors.textPrimary
+                            color = colors.textPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+
+                        Text(
+                            text = "${target.category} • ${target.serialNumber}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = colors.goldPrimary
                         )
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            Surface(
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                                color = colors.backgroundMid
+                            ) {
+                                Column(modifier = Modifier.padding(8.dp)) {
+                                    Text(
+                                        text = if (isAr) "الوزن الإجمالي / الصافي" else "Gross / Net Weight",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.textSecondary
+                                    )
+                                    Text(
+                                        text = String.format(Locale.US, "%.2fg / %.2fg", target.grossWeight, target.netWeight),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = colors.textPrimary
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
+                                color = colors.backgroundMid
+                            ) {
+                                Column(modifier = Modifier.padding(8.dp)) {
+                                    Text(
+                                        text = if (isAr) "السعر المعتمد (السيرفر)" else "Server Price",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.textSecondary
+                                    )
+                                    val priceDisplay = when {
+                                        target.retailPriceUsd > 0.0 && target.retailPriceLocal > 0.0 ->
+                                            String.format(Locale.US, "$%.2f • %,.0f %s", target.retailPriceUsd, target.retailPriceLocal, target.currencySymbol)
+                                        target.retailPriceUsd > 0.0 ->
+                                            String.format(Locale.US, "$%.2f", target.retailPriceUsd)
+                                        target.retailPriceLocal > 0.0 ->
+                                            String.format(Locale.US, "%,.0f %s", target.retailPriceLocal, target.currencySymbol)
+                                        else -> if (isAr) "يُحسب من السيرفر" else "Server Priced"
+                                    }
+                                    Text(
+                                        text = priceDisplay,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = Color(0xFFFBBF24),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+
+                        if (target.purchaseRef.isNotEmpty() || target.supplierName.isNotEmpty()) {
                             Text(
-                                text = if (isAr) {
-                                    "الوزن: ${String.format(Locale.US, "%.2f", target.grossWeight)}g (صافي ${String.format(Locale.US, "%.2f", target.netWeight)}g)"
-                                } else {
-                                    "Weight: ${String.format(Locale.US, "%.2f", target.grossWeight)}g (Net ${String.format(Locale.US, "%.2f", target.netWeight)}g)"
+                                text = buildString {
+                                    if (target.purchaseRef.isNotEmpty()) {
+                                        append(if (isAr) "فاتورة شراء: ${target.purchaseRef}" else "Invoice: ${target.purchaseRef}")
+                                    }
+                                    if (target.supplierName.isNotEmpty()) {
+                                        if (isNotEmpty()) append(" • ")
+                                        append(target.supplierName)
+                                    }
                                 },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = colors.textSecondary
-                            )
-                            Text(
-                                text = target.serialNumber,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = colors.goldPrimary
+                                color = Color(0xFF06B6D4)
                             )
                         }
                     }
@@ -5023,17 +5238,6 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                     epcFocusRequester = epcFocusRequester,
                     onDoneKeyboard = onDoneKeyboard
                 )
-
-                if (ENABLE_TEMP_MANUAL_EPC) {
-                    TempManualEpcInputCard(
-                        isArabic = isAr,
-                        currentEpc = epcTextState,
-                        enabled = formEditable,
-                        onEpcConfirmed = { confirmedEpc, confirmedTid ->
-                            applyManualTestEpc(confirmedEpc, confirmedTid)
-                        }
-                    )
-                }
 
                 ItemPhotosCard(isAr = isAr, formEditable = formEditable)
             }
@@ -5101,13 +5305,13 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(
                 containerColor = if (isSelected)
-                    colors.goldPrimary.copy(alpha = 0.12f)
+                    colors.goldPrimary.copy(alpha = 0.14f)
                 else colors.cardSurface
             ),
             border = BorderStroke(
                 if (isSelected) 1.6.dp else 1.dp,
                 if (isSelected) colors.goldPrimary
-                else colors.textSecondary.copy(alpha = 0.18f)
+                else colors.textSecondary.copy(alpha = 0.22f)
             )
         ) {
             Column(
@@ -5119,74 +5323,59 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(
-                            imageVector = if (isSelected) Icons.Rounded.RadioButtonChecked
-                            else Icons.Rounded.RadioButtonUnchecked,
-                            contentDescription = null,
-                            tint = if (isSelected) colors.goldPrimary else colors.textSecondary,
-                            modifier = Modifier.size(20.dp)
+                    Icon(
+                        imageVector = if (isSelected) Icons.Rounded.RadioButtonChecked
+                        else Icons.Rounded.RadioButtonUnchecked,
+                        contentDescription = null,
+                        tint = if (isSelected) colors.goldPrimary else colors.textSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = item.title,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = colors.textPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = item.title,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = colors.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "${item.category} • ${item.serialNumber}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.textSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+                        Text(
+                            text = "${item.category} • ${item.serialNumber}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
 
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = colors.goldPrimary.copy(alpha = 0.18f)
                     ) {
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = colors.goldPrimary.copy(alpha = 0.18f)
-                        ) {
-                            Text(
-                                text = item.purityCode,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = colors.goldPrimary,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
+                        Text(
+                            text = item.purityCode,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = colors.goldPrimary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
 
-                          val displayWeight = if (item.netWeight > 0.0) item.netWeight else item.grossWeight
-                          val weightLabel = if (item.netWeight > 0.0 && kotlin.math.abs(item.netWeight - item.grossWeight) > 0.001) {
-                              String.format(Locale.US, "ص %.2f / إ %.2f g", item.netWeight, item.grossWeight)
-                          } else {
-                              String.format(Locale.US, "%.2f g", displayWeight)
-                          }
-                          Surface(
-                              shape = RoundedCornerShape(8.dp),
-                              color = Color(0xFF10B981).copy(alpha = 0.16f)
-                          ) {
-                              Text(
-                                  text = weightLabel,
-                                  style = MaterialTheme.typography.labelSmall,
-                                  fontWeight = FontWeight.ExtraBold,
-                                  color = Color(0xFF10B981),
-                                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                              )
-                          }
+                    val displayWeight = if (item.netWeight > 0.0) item.netWeight else item.grossWeight
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0xFF10B981).copy(alpha = 0.16f)
+                    ) {
+                        Text(
+                            text = String.format(Locale.US, "%.2f g", displayWeight),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color(0xFF10B981),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
                     }
                 }
 
@@ -5195,7 +5384,10 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.ShoppingBag,
                             contentDescription = null,
@@ -5205,9 +5397,9 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                         Spacer(modifier = Modifier.width(4.dp))
                         val sourceLabel = buildString {
                             if (item.purchaseRef.isNotEmpty()) {
-                                append(if (isArabic) "فاتورة شراء ${item.purchaseRef}" else "Purchase ${item.purchaseRef}")
+                                append(if (isArabic) "فاتورة ${item.purchaseRef}" else "Invoice ${item.purchaseRef}")
                             } else {
-                                append(if (isArabic) "وارد مشتريات" else "Purchase Intake")
+                                append(if (isArabic) "بانتظار التكويد" else "Pending Encoding")
                             }
                             if (item.supplierName.isNotEmpty()) {
                                 append(" • ${item.supplierName}")
@@ -5222,61 +5414,18 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                         )
                     }
 
-                      val priceSummary = when {
-                          item.retailPriceLocal > 0.0 -> {
-                              val sym = item.currencySymbol.ifBlank { if (isArabic) "ر.ي" else "YER" }
-                              String.format(Locale.US, "%,.0f %s", item.retailPriceLocal, sym)
-                          }
-                          item.retailPriceUsd > 0.0 -> String.format(Locale.US, "$%.2f", item.retailPriceUsd)
-                          else -> ""
-                      }
-                      val stoneSummary = if (item.stoneCount > 0 || item.stoneWeightCarats > 0.0 || item.stoneValue > 0.0) {
-                          val stType = item.stoneType.ifBlank { if (isArabic) "أحجار" else "Stones" }
-                          if (item.stoneWeightCarats > 0.0) {
-                              String.format(Locale.US, "%s (%.2f ct)", stType, item.stoneWeightCarats)
-                          } else {
-                              stType
-                          }
-                      } else {
-                          ""
-                      }
-                      val catLabel = item.category.trim()
-
-                      if (catLabel.isNotEmpty() || stoneSummary.isNotEmpty() || priceSummary.isNotEmpty()) {
-                          Row(
-                              modifier = Modifier.fillMaxWidth(),
-                              horizontalArrangement = Arrangement.SpaceBetween,
-                              verticalAlignment = Alignment.CenterVertically
-                          ) {
-                              val metaText = listOfNotNull(
-                                  catLabel.takeIf { it.isNotEmpty() },
-                                  stoneSummary.takeIf { it.isNotEmpty() }
-                              ).joinToString(" • ")
-                              Text(
-                                  text = metaText,
-                                  style = MaterialTheme.typography.labelSmall,
-                                  color = colors.textSecondary,
-                                  maxLines = 1,
-                                  overflow = TextOverflow.Ellipsis,
-                                  modifier = Modifier.weight(1f, fill = false)
-                              )
-                              if (priceSummary.isNotEmpty()) {
-                                  Text(
-                                      text = priceSummary,
-                                      style = MaterialTheme.typography.labelSmall,
-                                      fontWeight = FontWeight.Bold,
-                                      color = Color(0xFFFBBF24)
-                                  )
-                              }
-                          }
-                      }
-
-                    if (isSelected) {
+                    val priceSummary = when {
+                        item.retailPriceUsd > 0.0 -> String.format(Locale.US, "$%.2f", item.retailPriceUsd)
+                        item.retailPriceLocal > 0.0 -> String.format(Locale.US, "%,.0f %s", item.retailPriceLocal, item.currencySymbol)
+                        else -> ""
+                    }
+                    if (priceSummary.isNotEmpty()) {
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = if (isArabic) "جاهزة للمسح والربط" else "Ready to Bind",
+                            text = priceSummary,
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.ExtraBold,
-                            color = colors.goldPrimary
+                            color = Color(0xFFFBBF24)
                         )
                     }
                 }
@@ -5344,22 +5493,8 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         enabled: Boolean = true,
         onEpcConfirmed: (String, String?) -> Unit
     ) {
-        if (!ENABLE_TEMP_MANUAL_EPC) return
-
-        val colors = MiraTheme.colors
-        var manualEpc by remember { mutableStateOf(currentEpc) }
-        var manualTid by remember { mutableStateOf("") }
-        var validationError by remember { mutableStateOf<String?>(null) }
-
-        LaunchedEffect(currentEpc) {
-            if (currentEpc.isEmpty()) {
-                manualEpc = ""
-                manualTid = ""
-                validationError = null
-            }
-        }
-
-            }
+        // تم دمج زر جلب الشريحة مباشرة داخل RfidBindingCard
+    }
 
     @Composable
     private fun EncodingSuccessDialog(
