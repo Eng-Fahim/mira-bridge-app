@@ -115,7 +115,10 @@ import java.util.regex.Pattern
 
 /**
  * ═══════════════════════════════════════════════════════════════════════════
- *  MiraIdentityStudioFragment v7.0 — Hardened Enterprise Luxury Edition
+ *  MiraIdentityStudioFragment v7.5 — Hardened Enterprise Luxury Edition
+ *  Supports:
+ *   1. New Item Encoding Studio (قطعة جديدة)
+ *   2. Pending Encoding Queue from Web Purchases (بانتظار التكويد - المشتريات)
  * ═══════════════════════════════════════════════════════════════════════════
  */
 class MiraIdentityStudioFragment : MiraBaseFragment() {
@@ -144,6 +147,33 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         private val GS1_SERIAL_PATTERN = Pattern.compile("(?:^|\\||01\\d{14})21([A-Za-z0-9\\-_]+)")
         private const val HEX_CHARS = "0123456789ABCDEF"
     }
+
+    private enum class StudioTab {
+        NEW_ITEM,
+        PENDING_ENCODING
+    }
+
+    private data class PendingEncodingItem(
+        val id: Int,
+        val serialNumber: String,
+        val title: String,
+        val category: String,
+        val purityCode: String,
+        val karatNum: Int,
+        val grossWeight: Double,
+        val netWeight: Double,
+        val stoneType: String,
+        val stoneWeightCarats: Double,
+        val stoneCount: Int,
+        val stoneValue: Double,
+        val retailPriceUsd: Double,
+        val retailPriceLocal: Double,
+        val currencySymbol: String,
+        val purchaseRef: String,
+        val supplierName: String,
+        val createdAt: String,
+        val existingEpc: String
+    )
 
     private data class ScanFeedbackData(
         val title: String,
@@ -247,6 +277,14 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
     // ═══════════════════════════════════════════════════════════════════
     //  Jetpack Compose Reactive States
     // ═══════════════════════════════════════════════════════════════════
+    private var activeStudioTabState by mutableStateOf(StudioTab.NEW_ITEM)
+    private val pendingItemsState = mutableStateListOf<PendingEncodingItem>()
+    private var selectedPendingItemState by mutableStateOf<PendingEncodingItem?>(null)
+    private var pendingSearchQueryState by mutableStateOf("")
+    private var isLoadingPendingState by mutableStateOf(false)
+    private var pendingLoadErrorState by mutableStateOf<String?>(null)
+    private var autoBindOnScanState by mutableStateOf(false)
+
     private var epcTextState by mutableStateOf("")
     private var statusBadgeTextState by mutableStateOf("WAITING")
     private var statusBadgeColorState by mutableStateOf(Color(0xFF94A3B8))
@@ -312,6 +350,8 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                 isEncodingInProgress.set(locked)
                 isFormLockedState = locked
                 currentPhotoPath = savedInstanceState.getString("camera_photo_path", null)
+                val savedTab = savedInstanceState.getString("active_studio_tab", StudioTab.NEW_ITEM.name)
+                activeStudioTabState = runCatching { StudioTab.valueOf(savedTab) }.getOrDefault(StudioTab.NEW_ITEM)
             }
 
             initializeComponents()
@@ -323,6 +363,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
             setupDraftNotificationCallback()
             applyPermissions()
             resetCalculatedDisplay()
+            fetchPendingEncodingItems(silent = true)
 
             (activity as? UHFMainActivity)?.setActiveEncodingFragment(this)
 
@@ -336,7 +377,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                 }
             }
 
-            secureLog("✅ IdentityStudio v7.0 initialization complete")
+            secureLog("✅ IdentityStudio v7.5 initialization complete")
         } catch (e: Exception) {
             Log.e(TAG, "onViewCreated error: ${e.message}", e)
         }
@@ -391,6 +432,438 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
             protectedPaths.addAll(activeUploadPaths)
         }
         pm.cleanupOrphanFiles(if (protectedPaths.isEmpty()) null else ArrayList(protectedPaths))
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  Pending Encoding Queue (Web Purchases Integration)
+    // ═══════════════════════════════════════════════════════════════════
+
+    private fun switchStudioTab(targetTab: StudioTab) {
+        if (activeStudioTabState == targetTab) return
+        activeStudioTabState = targetTab
+        if (targetTab == StudioTab.PENDING_ENCODING) {
+            fetchPendingEncodingItems(silent = pendingItemsState.isNotEmpty())
+        }
+    }
+
+    private fun fetchPendingEncodingItems(silent: Boolean = false) {
+        val isAr = isArabic
+        val client = apiClient ?: return
+        val exec = miraExecutor ?: return
+        val branchId = branchesManager?.activeBranchId ?: 1
+
+        if (!silent) {
+            isLoadingPendingState = true
+        }
+        pendingLoadErrorState = null
+
+        exec.networkExecutor.execute {
+            try {
+                val resp = client.getWithAuth("/items/pending-encoding?branch_id=$branchId")
+                if (resp != null && resp.isSuccess && resp.data != null) {
+                    val root = resp.data!!
+                    val itemsArray: JSONArray? = when {
+                        root.optJSONArray("items") != null -> root.optJSONArray("items")
+                        root.optJSONArray("data") != null -> root.optJSONArray("data")
+                        root.optJSONObject("data")?.optJSONArray("data") != null ->
+                            root.optJSONObject("data")?.optJSONArray("data")
+                        root.optJSONObject("data")?.optJSONArray("items") != null ->
+                            root.optJSONObject("data")?.optJSONArray("items")
+                        else -> null
+                    }
+
+                    val parsedList = ArrayList<PendingEncodingItem>()
+                    if (itemsArray != null) {
+                        for (i in 0 until itemsArray.length()) {
+                            val obj = itemsArray.optJSONObject(i) ?: continue
+                            parsedList.add(parsePendingEncodingItem(obj, isAr))
+                        }
+                    }
+
+                    safeRun {
+                        isLoadingPendingState = false
+                        pendingLoadErrorState = null
+                        pendingItemsState.clear()
+                        pendingItemsState.addAll(parsedList)
+
+                        val currentSel = selectedPendingItemState
+                        if (currentSel != null) {
+                            val refreshedSel = parsedList.find { it.id == currentSel.id }
+                            selectedPendingItemState = refreshedSel ?: parsedList.firstOrNull()
+                        } else if (parsedList.isNotEmpty()) {
+                            selectedPendingItemState = parsedList.first()
+                        }
+                    }
+                } else {
+                    val errMsg = resp?.message
+                        ?: if (isAr) "تعذر جلب القطع المنتظرة للتكويد" else "Failed to load pending items"
+                    safeRun {
+                        isLoadingPendingState = false
+                        if (!silent) pendingLoadErrorState = errMsg
+                    }
+                }
+            } catch (e: Exception) {
+                safeRun {
+                    isLoadingPendingState = false
+                    if (!silent) {
+                        pendingLoadErrorState = e.message
+                            ?: if (isAr) "خطأ في الاتصال بالسيرفر" else "Network error"
+                    }
+                }
+            }
+        }
+    }
+
+    private fun parsePendingEncodingItem(obj: JSONObject, isAr: Boolean): PendingEncodingItem {
+        val purityRaw = obj.optString("purity_code", obj.optString("karat", "21K")).trim()
+        val karatNum = purityRaw.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 21
+        val purityNormalized = if (purityRaw.endsWith("K", ignoreCase = true)) {
+            purityRaw.uppercase(Locale.US)
+        } else {
+            "${karatNum}K"
+        }
+
+        val grossW = obj.optDouble("gross_weight", obj.optDouble("weight", 0.0)).takeIf { it.isFinite() } ?: 0.0
+        val stoneCarats = obj.optDouble("stone_weight", 0.0).takeIf { it.isFinite() } ?: 0.0
+        val rawNetW = obj.optDouble("net_weight", 0.0).takeIf { it.isFinite() } ?: 0.0
+        val computedNetW = if (rawNetW > 0.0) rawNetW else (grossW - (stoneCarats * 0.2)).coerceAtLeast(0.0)
+
+        val serial = obj.optString("serial_number", "")
+            .ifEmpty { obj.optString("mira_id", "") }
+            .ifEmpty { obj.optString("barcode", "") }
+            .ifEmpty { "ITEM-${obj.optInt("id", 0)}" }
+
+        val purchaseRef = obj.optString("purchase_invoice_no", "")
+            .ifEmpty { obj.optString("purchase_reference", "") }
+            .ifEmpty {
+                val pId = obj.optInt("purchase_id", 0)
+                if (pId > 0) "#$pId" else ""
+            }
+
+        val supplierName = obj.optString("supplier_name", "")
+            .ifEmpty { obj.optJSONObject("supplier")?.optString("name", "") ?: "" }
+
+        return PendingEncodingItem(
+            id = obj.optInt("id", 0),
+            serialNumber = serial,
+            title = obj.optString("title", if (isAr) "قطعة مجوهرات" else "Jewelry Item"),
+            category = obj.optString("category", if (isAr) "مجوهرات" else "Jewelry"),
+            purityCode = purityNormalized,
+            karatNum = karatNum,
+            grossWeight = grossW,
+            netWeight = computedNetW,
+            stoneType = obj.optString("stone_type", ""),
+            stoneWeightCarats = stoneCarats,
+            stoneCount = obj.optInt("stone_count", 0),
+            stoneValue = obj.optDouble("stone_value", 0.0).takeIf { it.isFinite() } ?: 0.0,
+            retailPriceUsd = obj.optDouble("retail_price_usd", obj.optDouble("retail_price", 0.0))
+                .takeIf { it.isFinite() } ?: 0.0,
+            retailPriceLocal = obj.optDouble("retail_price_local", 0.0).takeIf { it.isFinite() } ?: 0.0,
+            currencySymbol = obj.optString("currency_symbol", priceManager?.let { it.getCurrencySymbol(it.defaultCurrency) } ?: ""),
+            purchaseRef = purchaseRef,
+            supplierName = supplierName,
+            createdAt = obj.optString("created_at", "").take(16),
+            existingEpc = obj.optString("epc", obj.optString("rfid_epc_final", "")).trim().uppercase(Locale.US)
+        )
+    }
+
+    private fun selectPendingItemForBinding(item: PendingEncodingItem) {
+        if (isFormLockedState) return
+        selectedPendingItemState = item
+        photoManager?.clearPhotos(false)
+        syncPhotosFromManager()
+    }
+
+    private fun clearScannedTagBindingOnly() {
+        isEpcBound = false
+        isEpcBoundState = false
+        boundEpcValue = ""
+        lastScannedEpc = ""
+        lastScannedTid = ""
+        epcTextState = ""
+        statusBadgeTextState = "WAITING"
+        statusBadgeColorState = Color(0xFF94A3B8)
+        isProcessingTag.set(false)
+        isTriggerDown = false
+        appContext?.let { MiraRfidService.getInstance(it).resetForNewTag() }
+    }
+
+    private fun finalizePendingItemBinding() {
+        val isAr = isArabic
+        val pendingItem = selectedPendingItemState
+        if (pendingItem == null || pendingItem.id <= 0) {
+            showValidationError(
+                if (isAr) "❌ يرجى اختيار قطعة من قائمة (بانتظار التكويد) أولاً"
+                else "❌ Please select a pending item first"
+            )
+            return
+        }
+
+        if (!isEncodingInProgress.compareAndSet(false, true)) {
+            showToast(if (isAr) "⛔ العملية قيد التنفيذ..." else "⛔ Operation in progress...")
+            return
+        }
+
+        val pm = permissionManager
+        if (pm == null || !(pm.canEdit("identity") || pm.isManager)) {
+            unlockFormFast()
+            showToast(if (isAr) "⛔ غير مصرح" else "⛔ Access Denied")
+            return
+        }
+
+        val identifier = epcTextState.trim().uppercase(Locale.US)
+        if (identifier.isBlank() || !isEpcBound) {
+            unlockFormFast()
+            showValidationError(
+                if (isAr) "❌ يجب مسح شريحة RFID جديدة أولاً لربطها بالقطعة"
+                else "❌ Must scan a new RFID tag first to bind it to the item"
+            )
+            return
+        }
+
+        val epcClean = identifier.trim().uppercase(Locale.US)
+        val validFormat = EPC_REGEX.matches(epcClean) || STANDARD_EPC_REGEX.matches(epcClean)
+        if (!validFormat) {
+            unlockFormFast()
+            showValidationError(
+                if (isAr) "❌ صيغة الشريحة غير صالحة" else "❌ Invalid tag format"
+            )
+            return
+        }
+
+        isFormLockedState = true
+
+        val ctx = appContext ?: run {
+            unlockFormFast()
+            return
+        }
+        val exec = miraExecutor ?: run {
+            unlockFormFast()
+            return
+        }
+        val prcMgr = priceManager
+
+        loadingDialogState = (
+            if (isAr) "🔗 جاري ربط الشريحة بالقطعة واعتمادها..."
+            else "🔗 Binding RFID Tag & Activating Item..."
+        ) to (
+            if (isAr) "قطعة: ${pendingItem.title}"
+            else "Item: ${pendingItem.title}"
+        )
+
+        val finalPhotoPaths = ArrayList(photoManager?.photoPaths ?: emptyList())
+        val scanSourceSnapshot = lastScanSource
+        val scannedTidSnapshot = lastScannedTid
+        val scannedEpcSnapshot = lastScannedEpc
+        val branchId = branchesManager?.activeBranchId ?: 1
+        val currentUserId = getCurrentUserId()
+
+        exec.backgroundExecutor.execute {
+            val isDesktopScan = "DESKTOP_RFID" == scanSourceSnapshot
+            val tidFromTagWorking = if (isDesktopScan) "" else scannedTidSnapshot
+            val epcFromTagWorking = scannedEpcSnapshot.ifEmpty { identifier }
+
+            if (!isDesktopScan && tidFromTagWorking.isBlank()) {
+                safeRun {
+                    loadingDialogState = null
+                    unlockFormFast()
+                    showErrorDialog(
+                        if (isAr) "❌ فشل الربط" else "❌ Binding Failed",
+                        if (isAr) "لم نتمكن من قراءة TID الشريحة.\n\n💡 أعد المسح."
+                        else "Cannot read tag TID.\n\n💡 Rescan the tag."
+                    )
+                }
+                return@execute
+            }
+
+            val tid = tidFromTagWorking.trim().uppercase(Locale.US)
+            val originalEpc = epcFromTagWorking.trim().uppercase(Locale.US)
+
+            val verifyError = verifyTagWithServerBeforeEncodingSync(
+                tid = tid,
+                epc = originalEpc,
+                source = scanSourceSnapshot,
+                isAr = isAr
+            )
+            if (verifyError != null) {
+                safeRun {
+                    loadingDialogState = null
+                    unlockFormFast()
+                    playErrorSound()
+                    showErrorDialog(
+                        if (isAr) "⛔ الشريحة مرفوضة" else "⛔ Tag Rejected",
+                        verifyError
+                    )
+                }
+                return@execute
+            }
+
+            try {
+                val rfidService = MiraRfidService.getInstance(ctx)
+                val existingEpc = originalEpc.trim().uppercase(Locale.US)
+                val hasValidEpc = STANDARD_EPC_REGEX.matches(existingEpc) &&
+                    !existingEpc.startsWith("3008") &&
+                    existingEpc != "300800000000000000000000"
+
+                val finalNewEpc = if (hasValidEpc) existingEpc else tid.ifEmpty { existingEpc }
+                val wasWritten = false
+                val verifyOk = true
+                val lockOk = false
+
+                val bindPayload = JSONObject().apply {
+                    put("item_id", pendingItem.id)
+                    put("id", pendingItem.id)
+                    put("branch_id", branchId)
+                    if (currentUserId > 0) put("user_id", currentUserId)
+                    put("is_pending_encoding", true)
+                    put("status", "available")
+                    if (tid.isNotEmpty()) {
+                        put("tid", tid)
+                        put("rfid_tid", tid)
+                    }
+                    if (existingEpc.isNotEmpty()) {
+                        put("epc", existingEpc)
+                    }
+                    if (HEX_24_REGEX.matches(finalNewEpc)) {
+                        put("rfid_epc_final", finalNewEpc)
+                    } else {
+                        put("rfid_epc_final", finalNewEpc)
+                    }
+                    put("rfid_locked", lockOk)
+                    put("rfid_verified", verifyOk)
+                    put("rfid_pre_encoded", !wasWritten)
+                }
+
+                val client = apiClient
+                if (client == null) {
+                    safeRun {
+                        loadingDialogState = null
+                        unlockFormFast()
+                        showErrorDialog(
+                            if (isAr) "❌ خطأ اتصال" else "❌ Connection Error",
+                            if (isAr) "خدمة الاتصال بالسيرفر غير متاحة" else "API client unavailable"
+                        )
+                    }
+                    return@execute
+                }
+
+                var response = client.postWithAuth("/items/encode-pending", bindPayload)
+                if (response == null || (!response.isSuccess && !response.isNetworkError)) {
+                    // Fallback إلى المسار القياسي لتحديث RFID إذا لم يُضف مسار encode-pending بعد
+                    val fallbackResp = client.postWithAuth("/items/update-rfid", bindPayload)
+                    if (fallbackResp != null && fallbackResp.isSuccess) {
+                        response = fallbackResp
+                    }
+                }
+
+                if (response == null || !response.isSuccess) {
+                    val errMsg = extractErrorMessage(response, isAr)
+                        ?: if (isAr) "❌ فشل ربط الشريحة بالقطعة" else "❌ Failed to bind tag to item"
+                    safeRun {
+                        loadingDialogState = null
+                        unlockFormFast()
+                        playErrorSound()
+                        showErrorDialog(
+                            if (isAr) "خطأ في ربط الشريحة" else "Tag Binding Error",
+                            errMsg
+                        )
+                    }
+                    return@execute
+                }
+
+                val responseDataObj = response.data
+                try {
+                    rfidService.markTagProgrammed(tid, pendingItem.serialNumber, finalNewEpc)
+                } catch (_: Exception) {
+                }
+
+                if (finalPhotoPaths.isNotEmpty() && pendingItem.id > 0) {
+                    uploadItemImages(pendingItem.id, finalPhotoPaths, isAr)
+                }
+
+                var shortBarcode = responseDataObj?.optString("serial_number", "")
+                    ?.ifEmpty { responseDataObj.optString("mira_id", "") }
+                    ?.ifEmpty { pendingItem.serialNumber }
+                    ?: pendingItem.serialNumber
+
+                if (shortBarcode.isBlank()) {
+                    shortBarcode = "MIRA-SN-${pendingItem.id}"
+                }
+
+                var gs1Code = "(21)$shortBarcode"
+                var qrUrl = "https://id.ibreg.org/$shortBarcode"
+                responseDataObj?.optJSONObject("gs1")?.let { gs1Obj ->
+                    val sGs1 = gs1Obj.optString("raw_fnc1", "")
+                    if (sGs1.isNotEmpty()) gs1Code = sGs1
+                    val sUrl = gs1Obj.optString("digital_link", "")
+                    if (sUrl.isNotEmpty()) qrUrl = sUrl
+                }
+
+                val displayEpc = responseDataObj?.optString("epc", "")?.ifEmpty { finalNewEpc } ?: finalNewEpc
+                val finalUsd = if (pendingItem.retailPriceUsd > 0.0) {
+                    pendingItem.retailPriceUsd
+                } else {
+                    prcMgr?.calculatePricingDetails(pendingItem.karatNum, pendingItem.netWeight)?.finalPrice ?: 0.0
+                }
+                val localCurrency = prcMgr?.defaultCurrency ?: "YER"
+
+                safeRun {
+                    loadingDialogState = null
+                    unlockFormFast()
+                    playSuccessSound()
+
+                    // إزالة القطعة المربوطة من قائمة الانتظار وتحديد القطعة التالية تلقائياً
+                    val removedIndex = pendingItemsState.indexOfFirst { it.id == pendingItem.id }
+                    if (removedIndex >= 0) {
+                        pendingItemsState.removeAt(removedIndex)
+                    }
+                    selectedPendingItemState = when {
+                        pendingItemsState.isEmpty() -> null
+                        removedIndex in pendingItemsState.indices -> pendingItemsState[removedIndex]
+                        else -> pendingItemsState.first()
+                    }
+
+                    clearScannedTagBindingOnly()
+                    photoManager?.clearPhotos(false)
+                    syncPhotosFromManager()
+                    notifyDashboardUpdate("pending_item_encoded")
+
+                    showToast(
+                        if (isAr) "✅ تم ربط الشريحة بالقطعة بنجاح"
+                        else "✅ RFID tag bound to item successfully"
+                    )
+
+                    encodingSuccessState = EncodingSuccessSummary(
+                        title = pendingItem.title,
+                        epc = displayEpc,
+                        shortBarcode = shortBarcode,
+                        tid = tid,
+                        gs1Code = gs1Code,
+                        qrUrl = qrUrl,
+                        weight = pendingItem.grossWeight.toString(),
+                        karat = pendingItem.purityCode,
+                        finalPriceUSD = finalUsd,
+                        currency = localCurrency,
+                        photos = finalPhotoPaths,
+                        stoneType = pendingItem.stoneType,
+                        stoneWeightCarats = pendingItem.stoneWeightCarats,
+                        stoneCount = pendingItem.stoneCount,
+                        stoneValue = pendingItem.stoneValue,
+                        netWeight = pendingItem.netWeight
+                    )
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "finalizePendingItemBinding error", e)
+                safeRun {
+                    loadingDialogState = null
+                    unlockFormFast()
+                    showErrorDialog(
+                        if (isAr) "خطأ للنظام" else "System Error",
+                        e.message ?: "Unknown error"
+                    )
+                }
+            }
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -669,6 +1142,14 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
             val pm = permissionManager
             if (pm == null || (!pm.canEdit("identity") && !pm.isManager)) {
                 showToast(if (isAr) "⛔ غير مصرح" else "⛔ Access Denied")
+                return true
+            }
+
+            if (activeStudioTabState == StudioTab.PENDING_ENCODING && selectedPendingItemState == null) {
+                showToast(
+                    if (isAr) "⚠️ اختر قطعة من القائمة المنتظرة أولاً"
+                    else "⚠️ Select a pending item from the queue first"
+                )
                 return true
             }
 
@@ -1001,6 +1482,13 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
             accentColor = Color(0xFF22C55E),
             isSuccess = true
         )
+
+        if (activeStudioTabState == StudioTab.PENDING_ENCODING &&
+            autoBindOnScanState &&
+            selectedPendingItemState != null
+        ) {
+            finalizePendingItemBinding()
+        }
     }
 
     private fun fetchNextAvailableInventoryTag(onResult: (epc: String?, tid: String?, error: String?) -> Unit) {
@@ -1226,6 +1714,14 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
 
                     showScanFeedback(titleText, detailsText, null, Color(0xFF22C55E), true)
                     playSuccessSound()
+
+                    // إذا كان المستخدم في تبويب القطع المنتظرة ومفعّل خيار الربط الفوري عند المسح
+                    if (activeStudioTabState == StudioTab.PENDING_ENCODING &&
+                        autoBindOnScanState &&
+                        selectedPendingItemState != null
+                    ) {
+                        finalizePendingItemBinding()
+                    }
                 } finally {
                     isProcessingTag.set(false)
                 }
@@ -1242,6 +1738,14 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         val pm = permissionManager
         if (pm == null || (!pm.canEdit("identity") && !pm.isManager)) return
         if (isEncodingInProgress.get()) return
+
+        if (activeStudioTabState == StudioTab.PENDING_ENCODING && selectedPendingItemState == null) {
+            showToast(
+                if (isAr) "⚠️ اختر قطعة من القائمة المنتظرة أولاً"
+                else "⚠️ Select a pending item first"
+            )
+            return
+        }
 
         val scannedEpc = epc.trim().uppercase(Locale.US)
         lastScannedEpc = scannedEpc
@@ -1338,6 +1842,29 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         val isAr = isArabic
 
         val extractedIdentifier = extractIdentifierFromBarcode(scannedCode)
+        val lookupCandidate = extractedIdentifier.ifEmpty { scannedCode }
+
+        // إذا كان المستخدم في تبويب (بانتظار التكويد)، نحاول مطابقة الباركود مع القطعة المنتظرة وتحديدها تلقائياً
+        if (activeStudioTabState == StudioTab.PENDING_ENCODING) {
+            val matchedPending = pendingItemsState.find { item ->
+                item.serialNumber.equals(lookupCandidate, ignoreCase = true) ||
+                    item.serialNumber.equals(scannedCode, ignoreCase = true) ||
+                    item.id.toString() == lookupCandidate
+            }
+            if (matchedPending != null) {
+                selectPendingItemForBinding(matchedPending)
+                playSuccessSound()
+                showScanFeedback(
+                    title = if (isAr) "🎯 تم تحديد القطعة من القائمة" else "🎯 Pending Item Selected",
+                    details = "${matchedPending.title} (${matchedPending.serialNumber})",
+                    price = null,
+                    accentColor = Color(0xFF22C55E),
+                    isSuccess = true
+                )
+                return
+            }
+        }
+
         if (extractedIdentifier.isEmpty() || extractedIdentifier.length < 2 || extractedIdentifier.length > 128) {
             playErrorSound()
             showScanFeedback(
@@ -1535,7 +2062,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //  Save & Encode — finalizeItemIdentity
+    //  Save & Encode — finalizeItemIdentity (New Item)
     // ═══════════════════════════════════════════════════════════════════
 
     private fun finalizeItemIdentity() {
@@ -2374,20 +2901,24 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
             appContext?.let { MiraRfidService.getInstance(it).resetForNewTag() }
 
             epcTextState = ""
-            titleTextState = ""
-            grossWeightTextState = ""
-            stoneTypeTextState = ""
-            stoneWeightTextState = ""
-            stoneCountTextState = ""
-            stoneValueTextState = ""
             statusBadgeTextState = "WAITING"
             statusBadgeColorState = Color(0xFF94A3B8)
 
-            resetCalculatedDisplay()
+            if (activeStudioTabState == StudioTab.NEW_ITEM) {
+                titleTextState = ""
+                grossWeightTextState = ""
+                stoneTypeTextState = ""
+                stoneWeightTextState = ""
+                stoneCountTextState = ""
+                stoneValueTextState = ""
 
-            hasStonesState = false
-            selectedCategoryKeyState = "rings"
-            selectedKaratState = 21
+                resetCalculatedDisplay()
+
+                hasStonesState = false
+                selectedCategoryKeyState = "rings"
+                selectedKaratState = 21
+                formManager?.clearDraft()
+            }
 
             currentPhotoPath?.let { path ->
                 if (!activeUploadPaths.contains(path)) {
@@ -2402,7 +2933,6 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
 
             photoManager?.clearPhotos(false)
             syncPhotosFromManager()
-            formManager?.clearDraft()
         } catch (e: Exception) {
             Log.e(TAG, "resetFormForNextScan error: ${e.message}", e)
         }
@@ -2679,6 +3209,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         priceManager?.refreshNow()
         calculateEstimatedGoldValue()
         scheduleAutoSync()
+        fetchPendingEncodingItems(silent = true)
 
         try {
             val filter = android.content.IntentFilter("MIRA_PRICES_UPDATED")
@@ -2727,7 +3258,9 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         restoreOriginalPowerEncoding()
 
         isDesktopScanModeState = false
-        saveCurrentDraftAsync()
+        if (activeStudioTabState == StudioTab.NEW_ITEM) {
+            saveCurrentDraftAsync()
+        }
     }
 
     override fun onHiddenChanged(hidden: Boolean) {
@@ -2768,6 +3301,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         super.onSaveInstanceState(outState)
         outState.putBoolean("is_form_locked", isEncodingInProgress.get())
         outState.putBoolean("is_epc_bound", isEpcBound)
+        outState.putString("active_studio_tab", activeStudioTabState.name)
         if (boundEpcValue.isNotEmpty()) {
             outState.putString("epc_bound_value", boundEpcValue)
         }
@@ -2815,10 +3349,13 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                         .statusBarsPadding()
                         .navigationBarsPadding()
                 ) {
+                    // ─────────────────────────────────────────────────────
+                    //  Header
+                    // ─────────────────────────────────────────────────────
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -2828,7 +3365,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(44.dp)
+                                    .size(42.dp)
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(colors.goldPrimary.copy(alpha = 0.16f)),
                                 contentAlignment = Alignment.Center
@@ -2837,10 +3374,10 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                                     imageVector = Icons.Rounded.QrCode2,
                                     contentDescription = null,
                                     tint = colors.goldPrimary,
-                                    modifier = Modifier.size(26.dp)
+                                    modifier = Modifier.size(25.dp)
                                 )
                             }
-                            Spacer(modifier = Modifier.width(12.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
                             Column {
                                 Text(
                                     text = if (isAr) "استوديو تكويد MIRA ID" else "MIRA ID Studio",
@@ -2849,8 +3386,11 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                                     color = colors.textPrimary
                                 )
                                 Text(
-                                    text = if (isAr) "الخطوة 1 من 4: الربط والتصنيف وتوليد الأكواد"
-                                    else "Step 1 of 4: Bind, Classify & Generate Codes",
+                                    text = if (activeStudioTabState == StudioTab.NEW_ITEM) {
+                                        if (isAr) "تكويد قطعة جديدة وتوليد الأكواد" else "New Item Encoding & Code Generation"
+                                    } else {
+                                        if (isAr) "ربط القطع الواردة من المشتريات بشرائح RFID" else "Bind Purchased Items to RFID Tags"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = colors.textSecondary,
                                     maxLines = 1,
@@ -2895,753 +3435,502 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                         }
                     }
 
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
-                        shape = RoundedCornerShape(20.dp),
-                        colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
-                        border = BorderStroke(1.dp, colors.goldPrimary.copy(alpha = 0.45f))
-                    ) {
-                        Box(
+                    // ─────────────────────────────────────────────────────
+                    //  Segmented Tab Switcher: قطعة جديدة | بانتظار التكويد
+                    // ─────────────────────────────────────────────────────
+                    StudioModeTabBar(
+                        activeTab = activeStudioTabState,
+                        pendingCount = pendingItemsState.size,
+                        isArabic = isAr,
+                        enabled = !isFormLockedState,
+                        onSelectTab = { switchStudioTab(it) }
+                    )
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    if (activeStudioTabState == StudioTab.NEW_ITEM) {
+                        // ═════════════════════════════════════════════════
+                        //  TAB 1: تكويد قطعة جديدة (New Item Studio)
+                        // ═════════════════════════════════════════════════
+                        Card(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(
-                                    Brush.horizontalGradient(
-                                        listOf(
-                                            colors.goldPrimary.copy(alpha = 0.16f),
-                                            Color(0xFF10B981).copy(alpha = 0.08f),
-                                            Color.Transparent
+                                .padding(horizontal = 16.dp, vertical = 4.dp),
+                            shape = RoundedCornerShape(20.dp),
+                            colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
+                            border = BorderStroke(1.dp, colors.goldPrimary.copy(alpha = 0.45f))
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(
+                                        Brush.horizontalGradient(
+                                            listOf(
+                                                colors.goldPrimary.copy(alpha = 0.16f),
+                                                Color(0xFF10B981).copy(alpha = 0.08f),
+                                                Color.Transparent
+                                            )
                                         )
                                     )
-                                )
-                                .padding(horizontal = 16.dp, vertical = 12.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(modifier = Modifier.weight(1.2f)) {
-                                    Text(
-                                        text = if (isAr) "القيمة التقديرية للقطعة" else "Estimated Item Value",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = colors.textSecondary
-                                    )
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = estimatedPriceTextState,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = colors.goldPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-
-                                Box(
-                                    modifier = Modifier
-                                        .width(1.dp)
-                                        .height(36.dp)
-                                        .background(colors.textSecondary.copy(alpha = 0.22f))
-                                )
-
-                                Column(
-                                    modifier = Modifier.weight(0.9f),
-                                    horizontalAlignment = Alignment.End
-                                ) {
-                                    Text(
-                                        text = if (isAr) "صافي الذهب (${selectedKaratState}K)"
-                                        else "Net Gold (${selectedKaratState}K)",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = colors.textSecondary
-                                    )
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = String.format(Locale.US, "%.2f g", netGoldWeightState),
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = Color(0xFF10B981)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(18.dp),
-                            colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
-                            border = BorderStroke(
-                                1.2.dp,
-                                if (isEpcBoundState) Color(0xFF22C55E).copy(alpha = 0.55f)
-                                else colors.goldPrimary.copy(alpha = 0.35f)
-                            )
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    .padding(horizontal = 16.dp, vertical = 12.dp)
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Contactless,
-                                            contentDescription = null,
-                                            tint = colors.goldPrimary,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = if (isAr) "ربط شريحة RFID" else "RFID Tag Binding",
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = colors.textPrimary
-                                        )
-                                    }
-
-                                    Surface(
-                                        shape = RoundedCornerShape(50),
-                                        color = statusBadgeColorState.copy(alpha = 0.16f),
-                                        border = BorderStroke(1.dp, statusBadgeColorState.copy(alpha = 0.45f))
-                                    ) {
-                                        Text(
-                                            text = statusBadgeTextState,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            color = statusBadgeColorState,
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                        )
-                                    }
-                                }
-
-                                OutlinedTextField(
-                                    value = epcTextState,
-                                    onValueChange = { raw ->
-                                        if (isDesktopScanModeState && (raw.endsWith("\n") || raw.endsWith("\r"))) {
-                                            onEpcInputChanged(raw.trim())
-                                            handleDesktopScanSubmit()
-                                        } else {
-                                            onEpcInputChanged(raw)
-                                        }
-                                    },
-                                    enabled = formEditable,
-                                    singleLine = true,
-                                    label = {
-                                        Text(
-                                            if (isDesktopScanModeState) {
-                                                if (isAr) "قرب الشريحة من القارئ المكتبي..." else "Approach tag to Desktop Reader..."
-                                            } else {
-                                                if (isAr) "رمز الشريحة (EPC / TID / Serial)" else "Tag Code (EPC / TID / Serial)"
-                                            }
-                                        )
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Nfc,
-                                            contentDescription = null,
-                                            tint = if (isEpcBoundState) Color(0xFF22C55E) else colors.goldPrimary
-                                        )
-                                    },
-                                    trailingIcon = {
-                                        IconButton(
-                                            onClick = { openBarcodeScannerForEPC() },
-                                            enabled = formEditable
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.QrCodeScanner,
-                                                contentDescription = null,
-                                                tint = Color(0xFF06B6D4)
-                                            )
-                                        }
-                                    },
-                                    keyboardOptions = KeyboardOptions(
-                                        imeAction = if (isDesktopScanModeState) ImeAction.Done else ImeAction.Next
-                                    ),
-                                    keyboardActions = KeyboardActions(
-                                        onDone = {
-                                            keyboardController?.hide()
-                                            if (isDesktopScanModeState) handleDesktopScanSubmit()
-                                        }
-                                    ),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .focusRequester(epcFocusRequester)
-                                )
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Surface(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(46.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .combinedClickable(
-                                                enabled = formEditable,
-                                                onClick = { showScanMethodDialogState = true },
-                                                onLongClick = { openEncodingPowerSettings() }
-                                            ),
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = if (isRfidScanningState)
-                                            Color(0xFF06B6D4).copy(alpha = 0.2f)
-                                        else colors.goldPrimary.copy(alpha = 0.16f),
-                                        border = BorderStroke(
-                                            1.dp,
-                                            if (isRfidScanningState) Color(0xFF06B6D4)
-                                            else colors.goldPrimary
-                                        )
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxSize(),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Sensors,
-                                                contentDescription = null,
-                                                tint = if (isRfidScanningState) Color(0xFF06B6D4)
-                                                else colors.goldPrimary,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(8.dp))
-                                            Text(
-                                                text = if (isRfidScanningState) {
-                                                    if (isAr) "جاري المسح..." else "Scanning..."
-                                                } else {
-                                                    if (isAr) "مسح رمز RFID" else "Scan RFID Tag"
-                                                },
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = FontWeight.ExtraBold,
-                                                color = if (isRfidScanningState) Color(0xFF06B6D4)
-                                                else colors.goldPrimary
-                                            )
-                                        }
-                                    }
-
-                                    Surface(
-                                        modifier = Modifier
-                                            .size(46.dp)
-                                            .clickable(enabled = formEditable) {
-                                                openEncodingPowerSettings()
-                                            },
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = colors.backgroundMid,
-                                        border = BorderStroke(1.dp, colors.textSecondary.copy(alpha = 0.25f))
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Tune,
-                                                contentDescription = null,
-                                                tint = colors.goldPrimary,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if (ENABLE_TEMP_MANUAL_EPC) {
-                            TempManualEpcInputCard(
-                                isArabic = isAr,
-                                currentEpc = epcTextState,
-                                enabled = formEditable,
-                                onEpcConfirmed = { confirmedEpc, confirmedTid ->
-                                    applyManualTestEpc(confirmedEpc, confirmedTid)
-                                }
-                            )
-                        }
-
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(18.dp),
-                            colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
-                            border = BorderStroke(1.dp, colors.textSecondary.copy(alpha = 0.16f))
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Category,
-                                        contentDescription = null,
-                                        tint = colors.goldPrimary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = if (isAr) "تصنيف ووصف القطعة" else "Classification & Description",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = colors.textPrimary
-                                    )
-                                }
-
-                                val categories = listOf(
-                                    "rings" to (if (isAr) "خواتم" else "Rings"),
-                                    "sets" to (if (isAr) "أطقم" else "Sets"),
-                                    "bracelets" to (if (isAr) "أساور" else "Bracelets"),
-                                    "necklaces" to (if (isAr) "عقود" else "Necklaces")
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    categories.forEach { (key, label) ->
-                                        val selected = selectedCategoryKeyState == key
-                                        Surface(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .clickable(enabled = formEditable) {
-                                                    selectedCategoryKeyState = key
-                                                },
-                                            shape = RoundedCornerShape(10.dp),
-                                            color = if (selected) colors.goldPrimary.copy(alpha = 0.2f)
-                                            else colors.backgroundMid,
-                                            border = BorderStroke(
-                                                if (selected) 1.5.dp else 1.dp,
-                                                if (selected) colors.goldPrimary
-                                                else colors.textSecondary.copy(alpha = 0.2f)
-                                            )
-                                        ) {
-                                            Text(
-                                                text = label,
-                                                modifier = Modifier.padding(vertical = 9.dp),
-                                                textAlign = TextAlign.Center,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (selected) colors.goldPrimary else colors.textSecondary,
-                                                maxLines = 1
-                                            )
-                                        }
-                                    }
-                                }
-
-                                val suggestions = getSuggestions(selectedCategoryKeyState, isAr)
-                                if (suggestions.isNotEmpty()) {
-                                    LazyRow(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        items(suggestions) { suggestion ->
-                                            SuggestionChip(
-                                                onClick = {
-                                                    if (formEditable) titleTextState = suggestion
-                                                },
-                                                enabled = formEditable,
-                                                label = {
-                                                    Text(
-                                                        text = suggestion,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = colors.textPrimary
-                                                    )
-                                                },
-                                                shape = RoundedCornerShape(50),
-                                                colors = SuggestionChipDefaults.suggestionChipColors(
-                                                    containerColor = colors.backgroundMid
-                                                ),
-                                                border = BorderStroke(1.dp, colors.goldPrimary.copy(alpha = 0.3f))
-                                            )
-                                        }
-                                    }
-                                }
-
-                                OutlinedTextField(
-                                    value = titleTextState,
-                                    onValueChange = { titleTextState = it },
-                                    enabled = formEditable,
-                                    singleLine = true,
-                                    label = { Text(if (isAr) "عنوان ووصف القطعة" else "Item Title & Description") },
-                                    leadingIcon = {
-                                        Icon(Icons.Rounded.Diamond, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    },
-                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-                        }
-
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(18.dp),
-                            colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
-                            border = BorderStroke(1.dp, colors.textSecondary.copy(alpha = 0.16f))
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Scale,
-                                        contentDescription = null,
-                                        tint = colors.goldPrimary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = if (isAr) "العيار والوزن الموزون" else "Gold Karat & Weight",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = colors.textPrimary
-                                    )
-                                }
-
-                                val karats = listOf(24, 21, 18, 14)
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    karats.forEach { k ->
-                                        val selected = selectedKaratState == k
-                                        Surface(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .clickable(enabled = formEditable) {
-                                                    selectedKaratState = k
-                                                    calculateEstimatedGoldValue()
-                                                },
-                                            shape = RoundedCornerShape(12.dp),
-                                            color = if (selected) colors.goldPrimary.copy(alpha = 0.2f)
-                                            else colors.backgroundMid,
-                                            border = BorderStroke(
-                                                if (selected) 1.5.dp else 1.dp,
-                                                if (selected) colors.goldPrimary
-                                                else colors.textSecondary.copy(alpha = 0.2f)
-                                            )
-                                        ) {
-                                            Text(
-                                                text = "${k}K",
-                                                modifier = Modifier.padding(vertical = 10.dp),
-                                                textAlign = TextAlign.Center,
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = FontWeight.ExtraBold,
-                                                color = if (selected) colors.goldPrimary else colors.textSecondary
-                                            )
-                                        }
-                                    }
-                                }
-
-                                OutlinedTextField(
-                                    value = grossWeightTextState,
-                                    onValueChange = {
-                                        grossWeightTextState = it
-                                        calculateEstimatedGoldValue()
-                                    },
-                                    enabled = formEditable,
-                                    singleLine = true,
-                                    label = { Text(if (isAr) "الوزن الإجمالي (جرام)" else "Gross Weight (grams)") },
-                                    suffix = {
-                                        Text("g", color = colors.goldPrimary, fontWeight = FontWeight.Bold)
-                                    },
-                                    keyboardOptions = KeyboardOptions(
-                                        keyboardType = KeyboardType.Decimal,
-                                        imeAction = ImeAction.Done
-                                    ),
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-                        }
-
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(18.dp),
-                            colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
-                            border = BorderStroke(
-                                1.dp,
-                                if (hasStonesState) Color(0xFF06B6D4).copy(alpha = 0.45f)
-                                else colors.textSecondary.copy(alpha = 0.16f)
-                            )
-                        ) {
-                            Column(modifier = Modifier.padding(14.dp)) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable(enabled = formEditable) {
-                                            hasStonesState = !hasStonesState
-                                            calculateEstimatedGoldValue()
-                                        },
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.AutoAwesome,
-                                            contentDescription = null,
-                                            tint = Color(0xFF06B6D4),
-                                            modifier = Modifier.size(20.dp)
+                                    Column(modifier = Modifier.weight(1.2f)) {
+                                        Text(
+                                            text = if (isAr) "القيمة التقديرية للقطعة" else "Estimated Item Value",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.textSecondary
                                         )
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        Column {
-                                            Text(
-                                                text = if (isAr) "الأحجار الكريمة والفصوص" else "Precious Stones",
-                                                style = MaterialTheme.typography.titleSmall,
-                                                fontWeight = FontWeight.Bold,
-                                                color = colors.textPrimary
-                                            )
-                                            Text(
-                                                text = if (isAr) "خصم وزن الأحجار وإضافة قيمتها"
-                                                else "Deduct stone weight & add stone value",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = colors.textSecondary
-                                            )
-                                        }
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Text(
+                                            text = estimatedPriceTextState,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = colors.goldPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
 
-                                    Switch(
-                                        checked = hasStonesState,
-                                        onCheckedChange = { checked ->
-                                            if (formEditable) {
-                                                hasStonesState = checked
-                                                calculateEstimatedGoldValue()
-                                            }
-                                        },
-                                        enabled = formEditable
+                                    Box(
+                                        modifier = Modifier
+                                            .width(1.dp)
+                                            .height(36.dp)
+                                            .background(colors.textSecondary.copy(alpha = 0.22f))
                                     )
-                                }
 
-                                AnimatedVisibility(visible = hasStonesState) {
                                     Column(
-                                        modifier = Modifier.padding(top = 12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                        modifier = Modifier.weight(0.9f),
+                                        horizontalAlignment = Alignment.End
                                     ) {
-                                        OutlinedTextField(
-                                            value = stoneTypeTextState,
-                                            onValueChange = { stoneTypeTextState = it },
-                                            enabled = formEditable,
-                                            singleLine = true,
-                                            label = { Text(if (isAr) "نوع الحجر (ألماس، زركون...)" else "Stone Type (Diamond, Zircon...)") },
-                                            shape = RoundedCornerShape(12.dp),
-                                            modifier = Modifier.fillMaxWidth()
+                                        Text(
+                                            text = if (isAr) "صافي الذهب (${selectedKaratState}K)"
+                                            else "Net Gold (${selectedKaratState}K)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = colors.textSecondary
                                         )
-
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            OutlinedTextField(
-                                                value = stoneWeightTextState,
-                                                onValueChange = {
-                                                    stoneWeightTextState = it
-                                                    calculateEstimatedGoldValue()
-                                                },
-                                                enabled = formEditable,
-                                                singleLine = true,
-                                                label = { Text(if (isAr) "الوزن (قيراط)" else "Weight (ct)") },
-                                                suffix = { Text("ct", color = Color(0xFF06B6D4)) },
-                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                                shape = RoundedCornerShape(12.dp),
-                                                modifier = Modifier.weight(1f)
-                                            )
-
-                                            OutlinedTextField(
-                                                value = stoneCountTextState,
-                                                onValueChange = { stoneCountTextState = it },
-                                                enabled = formEditable,
-                                                singleLine = true,
-                                                label = { Text(if (isAr) "العدد" else "Count") },
-                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                                shape = RoundedCornerShape(12.dp),
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                        }
-
-                                        OutlinedTextField(
-                                            value = stoneValueTextState,
-                                            onValueChange = {
-                                                stoneValueTextState = it
-                                                calculateEstimatedGoldValue()
-                                            },
-                                            enabled = formEditable,
-                                            singleLine = true,
-                                            label = { Text(if (isAr) "قيمة الأحجار (USD)" else "Stone Value (USD)") },
-                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                            shape = RoundedCornerShape(12.dp),
-                                            modifier = Modifier.fillMaxWidth()
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Text(
+                                            text = String.format(Locale.US, "%.2f g", netGoldWeightState),
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = Color(0xFF10B981)
                                         )
                                     }
                                 }
                             }
                         }
 
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(18.dp),
-                            colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
-                            border = BorderStroke(1.dp, colors.textSecondary.copy(alpha = 0.16f))
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            RfidBindingCard(
+                                isAr = isAr,
+                                formEditable = formEditable,
+                                epcFocusRequester = epcFocusRequester,
+                                onDoneKeyboard = {
+                                    keyboardController?.hide()
+                                    if (isDesktopScanModeState) handleDesktopScanSubmit()
+                                }
+                            )
+
+                            if (ENABLE_TEMP_MANUAL_EPC) {
+                                TempManualEpcInputCard(
+                                    isArabic = isAr,
+                                    currentEpc = epcTextState,
+                                    enabled = formEditable,
+                                    onEpcConfirmed = { confirmedEpc, confirmedTid ->
+                                        applyManualTestEpc(confirmedEpc, confirmedTid)
+                                    }
+                                )
+                            }
+
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(18.dp),
+                                colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
+                                border = BorderStroke(1.dp, colors.textSecondary.copy(alpha = 0.16f))
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                                Column(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Icon(
-                                            imageVector = Icons.Rounded.PhotoCamera,
+                                            imageVector = Icons.Rounded.Category,
                                             contentDescription = null,
                                             tint = colors.goldPrimary,
                                             modifier = Modifier.size(18.dp)
                                         )
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text(
-                                            text = if (isAr) "صور القطعة (${photoPathsState.size}/$MAX_PHOTOS)"
-                                            else "Item Photos (${photoPathsState.size}/$MAX_PHOTOS)",
+                                            text = if (isAr) "تصنيف ووصف القطعة" else "Classification & Description",
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.Bold,
                                             color = colors.textPrimary
                                         )
                                     }
 
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        FilledTonalButton(
-                                            onClick = {
-                                                if (photoPathsState.size >= MAX_PHOTOS) {
-                                                    showToast(
-                                                        if (isAr) "⚠️ الحد الأقصى $MAX_PHOTOS صور"
-                                                        else "⚠️ Maximum $MAX_PHOTOS photos"
-                                                    )
-                                                } else {
-                                                    checkCameraPermissionAndTakePhoto()
-                                                }
-                                            },
-                                            enabled = formEditable,
-                                            shape = RoundedCornerShape(10.dp),
-                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                            colors = ButtonDefaults.filledTonalButtonColors(
-                                                containerColor = colors.goldPrimary.copy(alpha = 0.16f),
-                                                contentColor = colors.goldPrimary
-                                            )
-                                        ) {
-                                            Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text(
-                                                text = if (isAr) "كاميرا" else "Camera",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
-
-                                        FilledTonalButton(
-                                            onClick = {
-                                                if (photoPathsState.size >= MAX_PHOTOS) {
-                                                    showToast(
-                                                        if (isAr) "⚠️ الحد الأقصى $MAX_PHOTOS صور"
-                                                        else "⚠️ Maximum $MAX_PHOTOS photos"
-                                                    )
-                                                } else {
-                                                    openGallery()
-                                                }
-                                            },
-                                            enabled = formEditable,
-                                            shape = RoundedCornerShape(10.dp),
-                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                            colors = ButtonDefaults.filledTonalButtonColors(
-                                                containerColor = Color(0xFF06B6D4).copy(alpha = 0.16f),
-                                                contentColor = Color(0xFF06B6D4)
-                                            )
-                                        ) {
-                                            Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text(
-                                                text = if (isAr) "استوديو" else "Gallery",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
-                                    }
-                                }
-
-                                if (photoPathsState.isEmpty()) {
-                                    Text(
-                                        text = if (isAr) "لم يتم إرفاق صور بعد" else "No photos attached yet",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = colors.textSecondary
+                                    val categories = listOf(
+                                        "rings" to (if (isAr) "خواتم" else "Rings"),
+                                        "sets" to (if (isAr) "أطقم" else "Sets"),
+                                        "bracelets" to (if (isAr) "أساور" else "Bracelets"),
+                                        "necklaces" to (if (isAr) "عقود" else "Necklaces")
                                     )
-                                } else {
-                                    LazyRow(
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        modifier = Modifier.fillMaxWidth()
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        itemsIndexed(photoPathsState) { index, path ->
-                                            PhotoThumbnailCard(
-                                                path = path,
-                                                enabled = formEditable,
-                                                onPreview = { previewPhotoPathState = path },
-                                                onDelete = {
-                                                    photoManager?.removePhoto(index, false, photoCallback)
-                                                }
-                                            )
+                                        categories.forEach { (key, label) ->
+                                            val selected = selectedCategoryKeyState == key
+                                            Surface(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clickable(enabled = formEditable) {
+                                                        selectedCategoryKeyState = key
+                                                    },
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = if (selected) colors.goldPrimary.copy(alpha = 0.2f)
+                                                else colors.backgroundMid,
+                                                border = BorderStroke(
+                                                    if (selected) 1.5.dp else 1.dp,
+                                                    if (selected) colors.goldPrimary
+                                                    else colors.textSecondary.copy(alpha = 0.2f)
+                                                )
+                                            ) {
+                                                Text(
+                                                    text = label,
+                                                    modifier = Modifier.padding(vertical = 9.dp),
+                                                    textAlign = TextAlign.Center,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (selected) colors.goldPrimary else colors.textSecondary,
+                                                    maxLines = 1
+                                                )
+                                            }
                                         }
                                     }
+
+                                    val suggestions = getSuggestions(selectedCategoryKeyState, isAr)
+                                    if (suggestions.isNotEmpty()) {
+                                        LazyRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            items(suggestions) { suggestion ->
+                                                SuggestionChip(
+                                                    onClick = {
+                                                        if (formEditable) titleTextState = suggestion
+                                                    },
+                                                    enabled = formEditable,
+                                                    label = {
+                                                        Text(
+                                                            text = suggestion,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = colors.textPrimary
+                                                        )
+                                                    },
+                                                    shape = RoundedCornerShape(50),
+                                                    colors = SuggestionChipDefaults.suggestionChipColors(
+                                                        containerColor = colors.backgroundMid
+                                                    ),
+                                                    border = BorderStroke(1.dp, colors.goldPrimary.copy(alpha = 0.3f))
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    OutlinedTextField(
+                                        value = titleTextState,
+                                        onValueChange = { titleTextState = it },
+                                        enabled = formEditable,
+                                        singleLine = true,
+                                        label = { Text(if (isAr) "عنوان ووصف القطعة" else "Item Title & Description") },
+                                        leadingIcon = {
+                                            Icon(Icons.Rounded.Diamond, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        },
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
                                 }
                             }
-                        }
 
-                        Spacer(modifier = Modifier.height(14.dp))
-                    }
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(18.dp),
+                                colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
+                                border = BorderStroke(1.dp, colors.textSecondary.copy(alpha = 0.16f))
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Scale,
+                                            contentDescription = null,
+                                            tint = colors.goldPrimary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = if (isAr) "العيار والوزن الموزون" else "Gold Karat & Weight",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = colors.textPrimary
+                                        )
+                                    }
 
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        color = colors.cardSurface,
-                        shadowElevation = 12.dp,
-                        border = BorderStroke(1.dp, colors.goldPrimary.copy(alpha = 0.25f))
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 12.dp)
-                        ) {
-                            Button(
-                                onClick = { finalizeItemIdentity() },
-                                enabled = formEditable,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(52.dp)
-                                    .alpha(if (formEditable) 1f else 0.5f),
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = colors.goldPrimary,
-                                    contentColor = Color(0xFF0A0F1D)
+                                    val karats = listOf(24, 21, 18, 14)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        karats.forEach { k ->
+                                            val selected = selectedKaratState == k
+                                            Surface(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clickable(enabled = formEditable) {
+                                                        selectedKaratState = k
+                                                        calculateEstimatedGoldValue()
+                                                    },
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = if (selected) colors.goldPrimary.copy(alpha = 0.2f)
+                                                else colors.backgroundMid,
+                                                border = BorderStroke(
+                                                    if (selected) 1.5.dp else 1.dp,
+                                                    if (selected) colors.goldPrimary
+                                                    else colors.textSecondary.copy(alpha = 0.2f)
+                                                )
+                                            ) {
+                                                Text(
+                                                    text = "${k}K",
+                                                    modifier = Modifier.padding(vertical = 10.dp),
+                                                    textAlign = TextAlign.Center,
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                    color = if (selected) colors.goldPrimary else colors.textSecondary
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    OutlinedTextField(
+                                        value = grossWeightTextState,
+                                        onValueChange = {
+                                            grossWeightTextState = it
+                                            calculateEstimatedGoldValue()
+                                        },
+                                        enabled = formEditable,
+                                        singleLine = true,
+                                        label = { Text(if (isAr) "الوزن الإجمالي (جرام)" else "Gross Weight (grams)") },
+                                        suffix = {
+                                            Text("g", color = colors.goldPrimary, fontWeight = FontWeight.Bold)
+                                        },
+                                        keyboardOptions = KeyboardOptions(
+                                            keyboardType = KeyboardType.Decimal,
+                                            imeAction = ImeAction.Done
+                                        ),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            }
+
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(18.dp),
+                                colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (hasStonesState) Color(0xFF06B6D4).copy(alpha = 0.45f)
+                                    else colors.textSecondary.copy(alpha = 0.16f)
                                 )
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Verified,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = if (isAr) "اعتماد الموزون وتصدير MIRA ID"
-                                    else "Approve & Export MIRA ID",
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 15.sp
-                                )
+                                Column(modifier = Modifier.padding(14.dp)) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable(enabled = formEditable) {
+                                                hasStonesState = !hasStonesState
+                                                calculateEstimatedGoldValue()
+                                            },
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.AutoAwesome,
+                                                contentDescription = null,
+                                                tint = Color(0xFF06B6D4),
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Column {
+                                                Text(
+                                                    text = if (isAr) "الأحجار الكريمة والفصوص" else "Precious Stones",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = colors.textPrimary
+                                                )
+                                                Text(
+                                                    text = if (isAr) "خصم وزن الأحجار وإضافة قيمتها"
+                                                    else "Deduct stone weight & add stone value",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.textSecondary
+                                                )
+                                            }
+                                        }
+
+                                        Switch(
+                                            checked = hasStonesState,
+                                            onCheckedChange = { checked ->
+                                                if (formEditable) {
+                                                    hasStonesState = checked
+                                                    calculateEstimatedGoldValue()
+                                                }
+                                            },
+                                            enabled = formEditable
+                                        )
+                                    }
+
+                                    AnimatedVisibility(visible = hasStonesState) {
+                                        Column(
+                                            modifier = Modifier.padding(top = 12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            OutlinedTextField(
+                                                value = stoneTypeTextState,
+                                                onValueChange = { stoneTypeTextState = it },
+                                                enabled = formEditable,
+                                                singleLine = true,
+                                                label = { Text(if (isAr) "نوع الحجر (ألماس، زركون...)" else "Stone Type (Diamond, Zircon...)") },
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                OutlinedTextField(
+                                                    value = stoneWeightTextState,
+                                                    onValueChange = {
+                                                        stoneWeightTextState = it
+                                                        calculateEstimatedGoldValue()
+                                                    },
+                                                    enabled = formEditable,
+                                                    singleLine = true,
+                                                    label = { Text(if (isAr) "الوزن (قيراط)" else "Weight (ct)") },
+                                                    suffix = { Text("ct", color = Color(0xFF06B6D4)) },
+                                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                )
+
+                                                OutlinedTextField(
+                                                    value = stoneCountTextState,
+                                                    onValueChange = { stoneCountTextState = it },
+                                                    enabled = formEditable,
+                                                    singleLine = true,
+                                                    label = { Text(if (isAr) "العدد" else "Count") },
+                                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
+
+                                            OutlinedTextField(
+                                                value = stoneValueTextState,
+                                                onValueChange = {
+                                                    stoneValueTextState = it
+                                                    calculateEstimatedGoldValue()
+                                                },
+                                                enabled = formEditable,
+                                                singleLine = true,
+                                                label = { Text(if (isAr) "قيمة الأحجار (USD)" else "Stone Value (USD)") },
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            ItemPhotosCard(isAr = isAr, formEditable = formEditable)
+
+                            Spacer(modifier = Modifier.height(14.dp))
+                        }
+
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = colors.cardSurface,
+                            shadowElevation = 12.dp,
+                            border = BorderStroke(1.dp, colors.goldPrimary.copy(alpha = 0.25f))
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                            ) {
+                                Button(
+                                    onClick = { finalizeItemIdentity() },
+                                    enabled = formEditable,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(52.dp)
+                                        .alpha(if (formEditable) 1f else 0.5f),
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = colors.goldPrimary,
+                                        contentColor = Color(0xFF0A0F1D)
+                                    )
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Verified,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = if (isAr) "اعتماد الموزون وتصدير MIRA ID"
+                                        else "Approve & Export MIRA ID",
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 15.sp
+                                    )
+                                }
                             }
                         }
+                    } else {
+                        // ═════════════════════════════════════════════════
+                        //  TAB 2: القطع التي بانتظار التكويد (من المشتريات)
+                        // ═════════════════════════════════════════════════
+                        PendingEncodingTabContent(
+                            isAr = isAr,
+                            formEditable = formEditable,
+                            epcFocusRequester = epcFocusRequester,
+                            onDoneKeyboard = {
+                                keyboardController?.hide()
+                                if (isDesktopScanModeState) handleDesktopScanSubmit()
+                            }
+                        )
                     }
                 }
 
+                // ─────────────────────────────────────────────────────────
+                //  Floating Scan Feedback Banner
+                // ─────────────────────────────────────────────────────────
                 AnimatedVisibility(
                     visible = scanFeedbackState != null,
                     enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(),
@@ -3950,6 +4239,999 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                     resetFormForNextScan()
                 }
             )
+        }
+    }
+
+    @Composable
+    private fun StudioModeTabBar(
+        activeTab: StudioTab,
+        pendingCount: Int,
+        isArabic: Boolean,
+        enabled: Boolean,
+        onSelectTab: (StudioTab) -> Unit
+    ) {
+        val colors = MiraTheme.colors
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(16.dp),
+            color = colors.cardSurface,
+            border = BorderStroke(1.dp, colors.goldPrimary.copy(alpha = 0.28f))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                // Tab 1: قطعة جديدة
+                val isNewSelected = activeTab == StudioTab.NEW_ITEM
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable(enabled = enabled) { onSelectTab(StudioTab.NEW_ITEM) },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (isNewSelected) colors.goldPrimary else Color.Transparent
+                ) {
+                    Row(
+                        modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AddCircleOutline,
+                            contentDescription = null,
+                            tint = if (isNewSelected) Color(0xFF0A0F1D) else colors.textSecondary,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isArabic) "قطعة جديدة" else "New Item",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = if (isNewSelected) Color(0xFF0A0F1D) else colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                // Tab 2: بانتظار التكويد (المشتريات)
+                val isPendingSelected = activeTab == StudioTab.PENDING_ENCODING
+                Surface(
+                    modifier = Modifier
+                        .weight(1.25f)
+                        .clickable(enabled = enabled) { onSelectTab(StudioTab.PENDING_ENCODING) },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (isPendingSelected) colors.goldPrimary else Color.Transparent
+                ) {
+                    Row(
+                        modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Inventory2,
+                            contentDescription = null,
+                            tint = if (isPendingSelected) Color(0xFF0A0F1D) else colors.goldPrimary,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = if (isArabic) "بانتظار التكويد" else "Pending Queue",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = if (isPendingSelected) Color(0xFF0A0F1D) else colors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Surface(
+                            shape = CircleShape,
+                            color = if (isPendingSelected) Color(0xFF0A0F1D).copy(alpha = 0.2f)
+                            else Color(0xFFF59E0B).copy(alpha = 0.22f)
+                        ) {
+                            Text(
+                                text = "$pendingCount",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = if (isPendingSelected) Color(0xFF0A0F1D) else Color(0xFFF59E0B),
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @OptIn(ExperimentalFoundationApi::class)
+    @Composable
+    private fun RfidBindingCard(
+        isAr: Boolean,
+        formEditable: Boolean,
+        epcFocusRequester: FocusRequester,
+        onDoneKeyboard: () -> Unit
+    ) {
+        val colors = MiraTheme.colors
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
+            border = BorderStroke(
+                1.2.dp,
+                if (isEpcBoundState) Color(0xFF22C55E).copy(alpha = 0.55f)
+                else colors.goldPrimary.copy(alpha = 0.35f)
+            )
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.Contactless,
+                            contentDescription = null,
+                            tint = colors.goldPrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isAr) "ربط شريحة RFID" else "RFID Tag Binding",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = colors.textPrimary
+                        )
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = statusBadgeColorState.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, statusBadgeColorState.copy(alpha = 0.45f))
+                    ) {
+                        Text(
+                            text = statusBadgeTextState,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = statusBadgeColorState,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = epcTextState,
+                    onValueChange = { raw ->
+                        if (isDesktopScanModeState && (raw.endsWith("\n") || raw.endsWith("\r"))) {
+                            onEpcInputChanged(raw.trim())
+                            handleDesktopScanSubmit()
+                        } else {
+                            onEpcInputChanged(raw)
+                        }
+                    },
+                    enabled = formEditable,
+                    singleLine = true,
+                    label = {
+                        Text(
+                            if (isDesktopScanModeState) {
+                                if (isAr) "قرب الشريحة من القارئ المكتبي..." else "Approach tag to Desktop Reader..."
+                            } else {
+                                if (isAr) "رمز الشريحة (EPC / TID / Serial)" else "Tag Code (EPC / TID / Serial)"
+                            }
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Nfc,
+                            contentDescription = null,
+                            tint = if (isEpcBoundState) Color(0xFF22C55E) else colors.goldPrimary
+                        )
+                    },
+                    trailingIcon = {
+                        IconButton(
+                            onClick = { openBarcodeScannerForEPC() },
+                            enabled = formEditable
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.QrCodeScanner,
+                                contentDescription = null,
+                                tint = Color(0xFF06B6D4)
+                            )
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        imeAction = if (isDesktopScanModeState) ImeAction.Done else ImeAction.Next
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onDone = { onDoneKeyboard() }
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(epcFocusRequester)
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .combinedClickable(
+                                enabled = formEditable,
+                                onClick = { showScanMethodDialogState = true },
+                                onLongClick = { openEncodingPowerSettings() }
+                            ),
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isRfidScanningState)
+                            Color(0xFF06B6D4).copy(alpha = 0.2f)
+                        else colors.goldPrimary.copy(alpha = 0.16f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isRfidScanningState) Color(0xFF06B6D4)
+                            else colors.goldPrimary
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Sensors,
+                                contentDescription = null,
+                                tint = if (isRfidScanningState) Color(0xFF06B6D4)
+                                else colors.goldPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (isRfidScanningState) {
+                                    if (isAr) "جاري المسح..." else "Scanning..."
+                                } else {
+                                    if (isAr) "مسح رمز RFID" else "Scan RFID Tag"
+                                },
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = if (isRfidScanningState) Color(0xFF06B6D4)
+                                else colors.goldPrimary
+                            )
+                        }
+                    }
+
+                    Surface(
+                        modifier = Modifier
+                            .size(46.dp)
+                            .clickable(enabled = formEditable) {
+                                openEncodingPowerSettings()
+                            },
+                        shape = RoundedCornerShape(12.dp),
+                        color = colors.backgroundMid,
+                        border = BorderStroke(1.dp, colors.textSecondary.copy(alpha = 0.25f))
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = null,
+                                tint = colors.goldPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun ItemPhotosCard(
+        isAr: Boolean,
+        formEditable: Boolean
+    ) {
+        val colors = MiraTheme.colors
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
+            border = BorderStroke(1.dp, colors.textSecondary.copy(alpha = 0.16f))
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.PhotoCamera,
+                            contentDescription = null,
+                            tint = colors.goldPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isAr) "صور القطعة (${photoPathsState.size}/$MAX_PHOTOS)"
+                            else "Item Photos (${photoPathsState.size}/$MAX_PHOTOS)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = colors.textPrimary
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilledTonalButton(
+                            onClick = {
+                                if (photoPathsState.size >= MAX_PHOTOS) {
+                                    showToast(
+                                        if (isAr) "⚠️ الحد الأقصى $MAX_PHOTOS صور"
+                                        else "⚠️ Maximum $MAX_PHOTOS photos"
+                                    )
+                                } else {
+                                    checkCameraPermissionAndTakePhoto()
+                                }
+                            },
+                            enabled = formEditable,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = colors.goldPrimary.copy(alpha = 0.16f),
+                                contentColor = colors.goldPrimary
+                            )
+                        ) {
+                            Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (isAr) "كاميرا" else "Camera",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        FilledTonalButton(
+                            onClick = {
+                                if (photoPathsState.size >= MAX_PHOTOS) {
+                                    showToast(
+                                        if (isAr) "⚠️ الحد الأقصى $MAX_PHOTOS صور"
+                                        else "⚠️ Maximum $MAX_PHOTOS photos"
+                                    )
+                                } else {
+                                    openGallery()
+                                }
+                            },
+                            enabled = formEditable,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = Color(0xFF06B6D4).copy(alpha = 0.16f),
+                                contentColor = Color(0xFF06B6D4)
+                            )
+                        ) {
+                            Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (isAr) "استوديو" else "Gallery",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
+                if (photoPathsState.isEmpty()) {
+                    Text(
+                        text = if (isAr) "لم يتم إرفاق صور بعد (اختياري)" else "No photos attached yet (optional)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary
+                    )
+                } else {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        itemsIndexed(photoPathsState) { index, path ->
+                            PhotoThumbnailCard(
+                                path = path,
+                                enabled = formEditable,
+                                onPreview = { previewPhotoPathState = path },
+                                onDelete = {
+                                    photoManager?.removePhoto(index, false, photoCallback)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun ColumnScope.PendingEncodingTabContent(
+        isAr: Boolean,
+        formEditable: Boolean,
+        epcFocusRequester: FocusRequester,
+        onDoneKeyboard: () -> Unit
+    ) {
+        val colors = MiraTheme.colors
+        val query = pendingSearchQueryState.trim()
+        val filteredItems = remember(pendingItemsState.toList(), query) {
+            if (query.isEmpty()) {
+                pendingItemsState.toList()
+            } else {
+                pendingItemsState.filter { item ->
+                    item.title.contains(query, ignoreCase = true) ||
+                        item.serialNumber.contains(query, ignoreCase = true) ||
+                        item.purchaseRef.contains(query, ignoreCase = true) ||
+                        item.supplierName.contains(query, ignoreCase = true) ||
+                        item.purityCode.contains(query, ignoreCase = true)
+                }
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // 1. شريط البحث + التحديث + الربط الفوري عند سحب الزناد
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
+                border = BorderStroke(1.dp, colors.goldPrimary.copy(alpha = 0.3f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = pendingSearchQueryState,
+                            onValueChange = { pendingSearchQueryState = it },
+                            enabled = formEditable,
+                            singleLine = true,
+                            placeholder = {
+                                Text(
+                                    text = if (isAr) "بحث بالاسم، التسلسلي، أو فاتورة الشراء..."
+                                    else "Search title, serial, or purchase invoice...",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = null,
+                                    tint = colors.goldPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            trailingIcon = {
+                                if (pendingSearchQueryState.isNotEmpty()) {
+                                    IconButton(onClick = { pendingSearchQueryState = "" }) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+
+                        Surface(
+                            modifier = Modifier
+                                .size(50.dp)
+                                .clickable(enabled = !isLoadingPendingState) {
+                                    fetchPendingEncodingItems(silent = false)
+                                },
+                            shape = RoundedCornerShape(12.dp),
+                            color = colors.goldPrimary.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, colors.goldPrimary.copy(alpha = 0.45f))
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                if (isLoadingPendingState) {
+                                    CircularProgressIndicator(
+                                        color = colors.goldPrimary,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = null,
+                                        tint = colors.goldPrimary,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // خيار الربط التلقائي السريع عند سحب الزناد
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = formEditable) {
+                                autoBindOnScanState = !autoBindOnScanState
+                            },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (autoBindOnScanState)
+                            Color(0xFF10B981).copy(alpha = 0.14f)
+                        else colors.backgroundMid,
+                        border = BorderStroke(
+                            1.dp,
+                            if (autoBindOnScanState) Color(0xFF10B981).copy(alpha = 0.5f)
+                            else colors.textSecondary.copy(alpha = 0.18f)
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Bolt,
+                                    contentDescription = null,
+                                    tint = if (autoBindOnScanState) Color(0xFF10B981) else colors.goldPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = if (isAr) "الربط الفوري عند سحب الزناد"
+                                        else "Instant Auto-Bind on Trigger Scan",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = colors.textPrimary
+                                    )
+                                    Text(
+                                        text = if (isAr) "يربط الشريحة بالقطعة المختارة وينتقل للتالية تلقائياً"
+                                        else "Binds scanned tag immediately & advances to next item",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = colors.textSecondary
+                                    )
+                                }
+                            }
+
+                            Switch(
+                                checked = autoBindOnScanState,
+                                onCheckedChange = { if (formEditable) autoBindOnScanState = it },
+                                enabled = formEditable
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. قائمة القطع التي بانتظار التكويد
+            if (isLoadingPendingState && pendingItemsState.isEmpty()) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = colors.cardSurface)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(color = colors.goldPrimary)
+                        Text(
+                            text = if (isAr) "جاري تحميل القطع التي بانتظار التكويد..."
+                            else "Loading pending encoding items...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textSecondary
+                        )
+                    }
+                }
+            } else if (pendingLoadErrorState != null && pendingItemsState.isEmpty()) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
+                    border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.45f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = Color(0xFFEF4444),
+                            modifier = Modifier.size(32.dp)
+                        )
+                        Text(
+                            text = pendingLoadErrorState ?: "",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textPrimary,
+                            textAlign = TextAlign.Center
+                        )
+                        Button(
+                            onClick = { fetchPendingEncodingItems(silent = false) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.goldPrimary,
+                                contentColor = Color(0xFF0A0F1D)
+                            )
+                        ) {
+                            Text(if (isAr) "إعادة المحاولة" else "Retry", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            } else if (filteredItems.isEmpty()) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
+                    border = BorderStroke(1.dp, colors.textSecondary.copy(alpha = 0.18f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = Color(0xFF10B981),
+                            modifier = Modifier.size(36.dp)
+                        )
+                        Text(
+                            text = if (isAr) "لا توجد قطع بانتظار التكويد حالياً"
+                            else "No items pending encoding right now",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = colors.textPrimary
+                        )
+                        Text(
+                            text = if (isAr) "أي قطعة يتم إدخالها عبر المشتريات في الويب ستظهر هنا تلقائياً"
+                            else "Items entered via web purchases will appear here automatically",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    text = if (isAr) "اختر القطعة المراد ربطها بشريحة RFID (${filteredItems.size}):"
+                    else "Select an item to bind with an RFID tag (${filteredItems.size}):",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.goldPrimary
+                )
+
+                filteredItems.forEach { item ->
+                    val isSelected = selectedPendingItemState?.id == item.id
+                    PendingItemQueueCard(
+                        item = item,
+                        isSelected = isSelected,
+                        isArabic = isAr,
+                        enabled = formEditable,
+                        onSelect = { selectPendingItemForBinding(item) }
+                    )
+                }
+            }
+
+            // 3. استوديو ربط الشريحة للقطعة المختارة
+            selectedPendingItemState?.let { target ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
+                    border = BorderStroke(1.5.dp, Color(0xFF06B6D4).copy(alpha = 0.55f))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Link,
+                                    contentDescription = null,
+                                    tint = Color(0xFF06B6D4),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isAr) "القطعة المختارة للربط الآن" else "Active Target Item",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = Color(0xFF06B6D4)
+                                )
+                            }
+
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = colors.goldPrimary.copy(alpha = 0.16f)
+                            ) {
+                                Text(
+                                    text = target.purityCode,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = colors.goldPrimary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = target.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = colors.textPrimary
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = if (isAr) {
+                                    "الوزن: ${String.format(Locale.US, "%.2f", target.grossWeight)}g (صافي ${String.format(Locale.US, "%.2f", target.netWeight)}g)"
+                                } else {
+                                    "Weight: ${String.format(Locale.US, "%.2f", target.grossWeight)}g (Net ${String.format(Locale.US, "%.2f", target.netWeight)}g)"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary
+                            )
+                            Text(
+                                text = target.serialNumber,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.goldPrimary
+                            )
+                        }
+                    }
+                }
+
+                RfidBindingCard(
+                    isAr = isAr,
+                    formEditable = formEditable,
+                    epcFocusRequester = epcFocusRequester,
+                    onDoneKeyboard = onDoneKeyboard
+                )
+
+                if (ENABLE_TEMP_MANUAL_EPC) {
+                    TempManualEpcInputCard(
+                        isArabic = isAr,
+                        currentEpc = epcTextState,
+                        enabled = formEditable,
+                        onEpcConfirmed = { confirmedEpc, confirmedTid ->
+                            applyManualTestEpc(confirmedEpc, confirmedTid)
+                        }
+                    )
+                }
+
+                ItemPhotosCard(isAr = isAr, formEditable = formEditable)
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+        }
+
+        // زر الاعتماد والربط السفلي
+        if (selectedPendingItemState != null) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = colors.cardSurface,
+                shadowElevation = 12.dp,
+                border = BorderStroke(1.dp, colors.goldPrimary.copy(alpha = 0.25f))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                ) {
+                    Button(
+                        onClick = { finalizePendingItemBinding() },
+                        enabled = formEditable && isEpcBoundState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .alpha(if (formEditable && isEpcBoundState) 1f else 0.55f),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.goldPrimary,
+                            contentColor = Color(0xFF0A0F1D)
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Verified,
+                            contentDescription = null,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (isAr) "ربط الشريحة وتفعيل القطعة (MIRA ID)"
+                            else "Bind Tag & Activate Item (MIRA ID)",
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 15.sp
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun PendingItemQueueCard(
+        item: PendingEncodingItem,
+        isSelected: Boolean,
+        isArabic: Boolean,
+        enabled: Boolean,
+        onSelect: () -> Unit
+    ) {
+        val colors = MiraTheme.colors
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = enabled) { onSelect() },
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = if (isSelected)
+                    colors.goldPrimary.copy(alpha = 0.12f)
+                else colors.cardSurface
+            ),
+            border = BorderStroke(
+                if (isSelected) 1.6.dp else 1.dp,
+                if (isSelected) colors.goldPrimary
+                else colors.textSecondary.copy(alpha = 0.18f)
+            )
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = if (isSelected) Icons.Rounded.RadioButtonChecked
+                            else Icons.Rounded.RadioButtonUnchecked,
+                            contentDescription = null,
+                            tint = if (isSelected) colors.goldPrimary else colors.textSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = item.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${item.category} • ${item.serialNumber}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = colors.goldPrimary.copy(alpha = 0.18f)
+                        ) {
+                            Text(
+                                text = item.purityCode,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = colors.goldPrimary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0xFF10B981).copy(alpha = 0.16f)
+                        ) {
+                            Text(
+                                text = String.format(Locale.US, "%.2f g", item.grossWeight),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color(0xFF10B981),
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.ShoppingBag,
+                            contentDescription = null,
+                            tint = Color(0xFF06B6D4),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        val sourceLabel = buildString {
+                            if (item.purchaseRef.isNotEmpty()) {
+                                append(if (isArabic) "فاتورة شراء ${item.purchaseRef}" else "Purchase ${item.purchaseRef}")
+                            } else {
+                                append(if (isArabic) "وارد مشتريات" else "Purchase Intake")
+                            }
+                            if (item.supplierName.isNotEmpty()) {
+                                append(" • ${item.supplierName}")
+                            }
+                        }
+                        Text(
+                            text = sourceLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF06B6D4),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    if (isSelected) {
+                        Text(
+                            text = if (isArabic) "جاهزة للمسح والربط" else "Ready to Bind",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = colors.goldPrimary
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -4480,7 +5762,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                         Icon(Icons.Rounded.AddCircleOutline, contentDescription = null, modifier = Modifier.size(20.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = if (isArabic) "إغلاق وتكويد قطعة جديدة" else "Done & Scan Next Item",
+                            text = if (isArabic) "إغلاق والمتابعة للتالية" else "Done & Next Item",
                             fontWeight = FontWeight.ExtraBold
                         )
                     }
