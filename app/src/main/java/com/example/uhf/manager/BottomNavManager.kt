@@ -273,11 +273,7 @@ class BottomNavManager(
                 isOrgOrSysAdmin ||
                     pm.isPosOperator() ||
                     pm.getAllowedQuickActions().isNotEmpty()
-                ) ||
-                    pm.isOrgAdmin() ||
-                    pm.isPosOperator() ||
-                    pm.getAllowedQuickActions().isNotEmpty()
-                )
+            )
             isPosOperatorState = pm.isPosOperator()
 
             if (!showCenterHubState && isFabMenuOpenState) {
