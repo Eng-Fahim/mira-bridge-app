@@ -67,7 +67,7 @@ class MiraAllActivitiesFragment : Fragment() {
 
     companion object {
         private const val TAG = "MiraAllActivities"
-        private const val PAGE_SIZE = 30
+        private const val PAGE_SIZE = 50
     }
 
     private data class ActivityCategorySpec(
@@ -278,18 +278,42 @@ class MiraAllActivitiesFragment : Fragment() {
     }
 
     private fun extractActivitiesArray(dataObj: JSONObject): JSONArray {
-        dataObj.optJSONArray("activities")?.let { return it }
-        dataObj.optJSONArray("operations")?.let { return it }
-        dataObj.optJSONArray("items")?.let { return it }
-        dataObj.optJSONArray("data")?.let { return it }
+        val merged = JSONArray()
+        val candidateKeys = listOf(
+            "activities", "operations", "items", "records", "logs",
+            "rfid_operations", "encoding_logs", "scrap_purchases", "scrap_operations",
+            "transfers", "inventory_logs", "sales", "refunds", "data"
+        )
+
+        for (key in candidateKeys) {
+            val arr = dataObj.optJSONArray(key)
+            if (arr != null && arr.length() > 0) {
+                if (key == "data") {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { merged.put(it) }
+                    }
+                    if (merged.length() > 0) return merged
+                } else {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { merged.put(it) }
+                    }
+                }
+            }
+        }
+        if (merged.length() > 0) return merged
+
         val nested = dataObj.optJSONObject("data")
         if (nested != null) {
-            nested.optJSONArray("activities")?.let { return it }
-            nested.optJSONArray("operations")?.let { return it }
-            nested.optJSONArray("items")?.let { return it }
-            nested.optJSONArray("data")?.let { return it }
+            for (key in candidateKeys) {
+                val arr = nested.optJSONArray(key)
+                if (arr != null && arr.length() > 0) {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { merged.put(it) }
+                    }
+                }
+            }
         }
-        return JSONArray()
+        return merged
     }
 
     private fun handleResponse(response: MiraApiClient.ApiResponse?, reset: Boolean) {
@@ -319,9 +343,7 @@ class MiraAllActivitiesFragment : Fragment() {
 
         totalCountState = allActivities.size
         val serverTotal = dataObj.optInt("total", -1)
-        if (serverTotal >= 0) {
-            totalOnServerState = serverTotal
-        }
+        totalOnServerState = if (serverTotal >= allActivities.size) serverTotal else allActivities.size
         hasMorePages = dataObj.optBoolean("has_more", false)
 
         applyLocalFilters()
@@ -329,21 +351,39 @@ class MiraAllActivitiesFragment : Fragment() {
 
     private fun normalizeActivityItem(item: JSONObject): JSONObject {
         val copy = JSONObject(item.toString())
-        val rawType = copy.optString("type", copy.optString("operation_type", copy.optString("kind", "")))
-            .trim()
+        val rawType = copy.optString(
+            "type",
+            copy.optString(
+                "operation_type",
+                copy.optString("action", copy.optString("event_type", copy.optString("kind", "")))
+            )
+        ).trim()
+
         val refCode = copy.optString(
             "sale_number",
             copy.optString(
                 "reference",
-                copy.optString("scrap_number", copy.optString("code", copy.optString("number", "")))
+                copy.optString("scrap_number", copy.optString("serial_number", copy.optString("code", copy.optString("number", ""))))
             )
         ).trim()
 
-        if (rawType.isBlank() && refCode.uppercase(Locale.US).startsWith("SCR")) {
-            copy.put("type", "scrap")
-        } else if (rawType.isNotBlank()) {
-            copy.put("type", rawType)
+        val hasEpc = copy.optString("rfid_epc", copy.optString("epc", "")).isNotBlank()
+        val combinedLower = "$rawType ${copy.optString("action", "")}".lowercase(Locale.ROOT)
+
+        val resolvedType = when {
+            rawType.isNotBlank() -> rawType
+            refCode.uppercase(Locale.US).startsWith("SCR") -> "scrap"
+            refCode.uppercase(Locale.US).startsWith("REF") || refCode.uppercase(Locale.US).startsWith("RTN") -> "refund"
+            refCode.uppercase(Locale.US).startsWith("TRF") -> "transfer"
+            hasEpc || combinedLower.contains("rfid") || combinedLower.contains("encod") -> "rfid_encode"
+            combinedLower.contains("scrap") -> "scrap"
+            combinedLower.contains("transfer") -> "transfer"
+            combinedLower.contains("inventory") || combinedLower.contains("scan") -> "inventory"
+            refCode.uppercase(Locale.US).startsWith("INV") -> "sale"
+            else -> "sale"
         }
+
+        copy.put("type", resolvedType)
 
         if (copy.optString("sale_number", "").isBlank() && refCode.isNotBlank()) {
             copy.put("sale_number", refCode)
@@ -355,7 +395,7 @@ class MiraAllActivitiesFragment : Fragment() {
     private fun matchesCategoryFilter(act: JSONObject, filterKey: String): Boolean {
         if (filterKey == "all") return true
 
-        val typeLower = act.optString("type", act.optString("operation_type", ""))
+        val typeLower = act.optString("type", act.optString("operation_type", act.optString("action", "")))
             .lowercase(Locale.ROOT)
             .trim()
         val refUpper = act.optString(
@@ -364,6 +404,11 @@ class MiraAllActivitiesFragment : Fragment() {
         ).uppercase(Locale.US).trim()
 
         return when (filterKey) {
+            "rfid" -> typeLower.contains("rfid") ||
+                typeLower.contains("encod") ||
+                typeLower.contains("gate") ||
+                typeLower.contains("تكويد") ||
+                act.optString("rfid_epc", act.optString("epc", "")).isNotBlank()
             "scrap" -> typeLower.contains("scrap") ||
                 typeLower.contains("trade_in") ||
                 typeLower.contains("trade-in") ||
@@ -393,6 +438,8 @@ class MiraAllActivitiesFragment : Fragment() {
                     typeLower.contains("inv") ||
                     typeLower.contains("scan") ||
                     typeLower.contains("audit") ||
+                    typeLower.contains("rfid") ||
+                    typeLower.contains("encod") ||
                     refUpper.startsWith("SCR") ||
                     refUpper.startsWith("REF") ||
                     refUpper.startsWith("TRF")
@@ -419,9 +466,10 @@ class MiraAllActivitiesFragment : Fragment() {
     private fun selectFilter(filter: String) {
         if (currentFilterState != filter) {
             currentFilterState = filter
-            allActivities.clear()
-            filteredActivitiesState.clear()
-            loadActivities(reset = true)
+            applyLocalFilters()
+            if (allActivities.isEmpty()) {
+                loadActivities(reset = true)
+            }
         }
     }
 
@@ -616,6 +664,7 @@ class MiraAllActivitiesFragment : Fragment() {
                 ActivityCategorySpec("sale", "المبيعات", "Sales", Icons.Rounded.PointOfSale, Color(0xFF10B981)),
                 ActivityCategorySpec("refund", "المرتجعات", "Refunds", Icons.Rounded.AssignmentReturn, Color(0xFFEF4444)),
                 ActivityCategorySpec("scrap", "شراء كسر", "Scrap Gold", Icons.Rounded.Scale, Color(0xFFF59E0B)),
+                ActivityCategorySpec("rfid", "تكويد RFID", "RFID Encode", Icons.Rounded.Contactless, Color(0xFF38BDF8)),
                 ActivityCategorySpec("transfer", "التحويلات", "Transfers", Icons.Rounded.SwapHoriz, Color(0xFFA855F7)),
                 ActivityCategorySpec("inventory", "الجرد", "Inventory", Icons.Rounded.Inventory2, Color(0xFF06B6D4))
             )
@@ -637,13 +686,13 @@ class MiraAllActivitiesFragment : Fragment() {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .statusBarsPadding()
+                        .windowInsetsPadding(WindowInsets.statusBars)
                         .navigationBarsPadding()
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                            .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -653,7 +702,7 @@ class MiraAllActivitiesFragment : Fragment() {
                         ) {
                             Surface(
                                 modifier = Modifier
-                                    .size(42.dp)
+                                    .size(40.dp)
                                     .clickable {
                                         if (isAdded && !parentFragmentManager.isStateSaved) {
                                             parentFragmentManager.popBackStack()
@@ -673,9 +722,9 @@ class MiraAllActivitiesFragment : Fragment() {
                                 }
                             }
 
-                            Spacer(modifier = Modifier.width(12.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
 
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = if (isAr) "سجل جميع العمليات" else "All Operations Log",
                                     style = MaterialTheme.typography.titleMedium,
@@ -685,6 +734,10 @@ class MiraAllActivitiesFragment : Fragment() {
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 val subtitle = when {
+                                    currentFilterState != "all" || currentSearchState.isNotBlank() -> {
+                                        if (isAr) "مطابق: ${filteredActivitiesState.size} من $totalCountState عملية"
+                                        else "Matched: ${filteredActivitiesState.size} of $totalCountState operations"
+                                    }
                                     totalOnServerState > 0 -> {
                                         if (isAr) "معروض ${filteredActivitiesState.size} من أصل $totalOnServerState عملية"
                                         else "Showing ${filteredActivitiesState.size} of $totalOnServerState operations"
@@ -708,10 +761,12 @@ class MiraAllActivitiesFragment : Fragment() {
                             }
                         }
 
+                        Spacer(modifier = Modifier.width(8.dp))
+
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Surface(
                                 modifier = Modifier
-                                    .size(42.dp)
+                                    .size(40.dp)
                                     .clickable(enabled = !isRefreshingState && !isInitialLoadingState) {
                                         loadActivities(reset = true)
                                     },
@@ -731,7 +786,7 @@ class MiraAllActivitiesFragment : Fragment() {
 
                             Surface(
                                 modifier = Modifier
-                                    .size(42.dp)
+                                    .size(40.dp)
                                     .clickable(enabled = !isExportingState) {
                                         exportActivities()
                                     },
@@ -1035,8 +1090,8 @@ class MiraAllActivitiesFragment : Fragment() {
                     isError -> errorMessage!!
                     hasActiveFilter -> if (isArabic) "جرّب تغيير كلمة البحث أو نوع الفلتر المحدد"
                     else "Try adjusting your search query or selected filter"
-                    else -> if (isArabic) "ستظهر هنا جميع عمليات البيع والمرتجعات والتحويلات فور تنفيذها"
-                    else "Sales, refunds, and transfers will appear here"
+                    else -> if (isArabic) "ستظهر هنا جميع عمليات البيع والمرتجعات والتكويد والكسر والتحويلات فور تنفيذها"
+                    else "Sales, refunds, RFID encoding, scrap, and transfers will appear here"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.textSecondary,
