@@ -983,7 +983,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     @Override
     public void onResume() {
         super.onResume();
-        com.example.uhf.manager.AccountingModeManager.syncWithSession(this, this::refreshAllPermissionsUI);
 
         // ✅ حماية دائمة: أغلق أي غطاء تحميل عالق
         View overlay = findViewById(R.id.successOverlayMain);
