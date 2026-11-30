@@ -41,10 +41,12 @@ import androidx.fragment.app.Fragment
 import com.example.uhf.activity.UHFMainActivity
 import com.example.uhf.api.MiraApiClient
 import com.example.uhf.fragment.MiraAllActivitiesFragment
+import com.example.uhf.fragment.MiraIdentityStudioFragment
 import com.example.uhf.fragment.MiraInventoryProFragment
 import com.example.uhf.fragment.MiraPosFragment
 import com.example.uhf.fragment.MiraReceiptFragment
 import com.example.uhf.fragment.MiraSalesHistoryFragment
+import com.example.uhf.fragment.MiraScrapPurchaseFragment
 import com.example.uhf.fragment.MiraTransferFragment
 import com.example.uhf.ui.theme.MiraJewelryTheme
 import com.example.uhf.ui.theme.MiraTheme
@@ -57,6 +59,7 @@ import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.math.abs
 
 class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
 
@@ -69,7 +72,8 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
         val label: String,
         val value: String,
         val icon: ImageVector,
-        val valueColor: Color? = null
+        val valueColor: Color? = null,
+        val copyValue: String? = null
     )
 
     private data class SoldItemDisplay(
@@ -143,6 +147,17 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
         sPendingActivity = null
     }
 
+    private fun JSONObject.cleanStr(vararg keys: String, fallback: String = ""): String {
+        for (k in keys) {
+            if (!has(k) || isNull(k)) continue
+            val v = optString(k, "").trim()
+            if (v.isNotEmpty() && !v.equals("null", true) && !v.equals("none", true)) {
+                return v
+            }
+        }
+        return fallback
+    }
+
     @Composable
     private fun ActivityDetailsSheetContent(
         baseActivity: JSONObject,
@@ -156,87 +171,126 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
         var activityState by remember(baseActivity) { mutableStateOf(baseActivity) }
         var isHydratingDetails by remember { mutableStateOf(false) }
 
-        val saleNoForFetch: String = remember(baseActivity) {
-            baseActivity.optString(
-                "sale_number",
-                baseActivity.optString("invoice_number", baseActivity.optString("sale_id", ""))
-            ).trim()
+        val actionKey: String = remember(activityState) {
+            activityState.cleanStr("action")
+                .ifBlank { activityState.cleanStr("type") }
+                .uppercase(Locale.US)
         }
 
-        LaunchedEffect(saleNoForFetch) {
-            val existingItems = activityState.optJSONArray("items")
-                ?: activityState.optJSONArray("sold_items")
-            if (saleNoForFetch.isNotEmpty() && (existingItems == null || existingItems.length() == 0)) {
-                isHydratingDetails = true
-                val enriched: JSONObject? = withContext(Dispatchers.IO) {
-                    try {
-                        val resp = MiraApiClient.getInstance(context).getSaleDetailsByNumber(saleNoForFetch)
+        val saleNoForFetch: String = remember(activityState, actionKey) {
+            val rawSaleNo = activityState.cleanStr("sale_number", "invoice_number", "sale_id")
+            val isNonSale = actionKey.contains("RFID") ||
+                actionKey.contains("ENCOD") ||
+                actionKey.contains("SCRAP") ||
+                actionKey.contains("TRANSFER") ||
+                actionKey.contains("INVENTORY")
+            if (isNonSale || rawSaleNo.startsWith("MIR-", true) || rawSaleNo.startsWith("SCR-", true)) {
+                ""
+            } else {
+                rawSaleNo
+            }
+        }
 
-                        if (resp != null && resp.isSuccess && resp.data != null) {
-                            val saleObj = resp.data.optJSONObject("sale")
-                                ?: resp.data.optJSONObject("data")?.optJSONObject("sale")
-                                ?: resp.data.optJSONObject("data")
-                                ?: resp.data
-                            mergeJsonObjects(activityState, saleObj)
-                        } else {
+        val normalizedType: String = remember(actionKey, activityState, saleNoForFetch) {
+            resolveNormalizedType(actionKey, activityState.cleanStr("type"), saleNoForFetch)
+        }
+
+        LaunchedEffect(saleNoForFetch, normalizedType) {
+            if ((normalizedType == "sale" || normalizedType == "refund") && saleNoForFetch.isNotEmpty()) {
+                val existingItems = activityState.optJSONArray("items")
+                    ?: activityState.optJSONArray("sold_items")
+                if (existingItems == null || existingItems.length() == 0) {
+                    isHydratingDetails = true
+                    val enriched: JSONObject? = withContext(Dispatchers.IO) {
+                        try {
+                            val resp = MiraApiClient.getInstance(context).getSaleDetailsByNumber(saleNoForFetch)
+                            if (resp != null && resp.isSuccess && resp.data != null) {
+                                val saleObj = resp.data.optJSONObject("sale")
+                                    ?: resp.data.optJSONObject("data")?.optJSONObject("sale")
+                                    ?: resp.data.optJSONObject("data")
+                                    ?: resp.data
+                                mergeJsonObjects(activityState, saleObj)
+                            } else null
+                        } catch (_: Exception) {
                             null
                         }
-                    } catch (_: Exception) {
-                        null
                     }
+                    if (enriched != null) {
+                        activityState = enriched
+                    }
+                    isHydratingDetails = false
                 }
-                if (enriched != null) {
-                    activityState = enriched
-                }
-                isHydratingDetails = false
             }
         }
 
         val activity = activityState
-        val actionKey: String = remember(activity) {
-            activity.optString("action", "")
-                .ifBlank { activity.optString("type", "") }
-                .uppercase(Locale.US)
-        }
-        val normalizedType: String = remember(actionKey, activity, saleNoForFetch) {
-            resolveNormalizedType(actionKey, activity.optString("type", ""), saleNoForFetch)
-        }
-
-        val statusRaw = activity.optString("refund_status", activity.optString("status", "completed"))
+        val statusRaw = activity.cleanStr("refund_status", "status", fallback = "completed")
             .lowercase(Locale.ROOT)
         val isFullyRefunded = statusRaw == "refunded" || statusRaw == "fully_refunded"
         val isPartiallyRefunded = statusRaw == "partially_refunded"
 
-        val statusPair: Pair<String, Color> = when {
+        val (statusText, statusColor) = when {
             isFullyRefunded -> Pair(if (isArabic) "مرتجع كلي" else "Fully Refunded", Color(0xFFEF4444))
             isPartiallyRefunded -> Pair(if (isArabic) "مرتجع جزئي" else "Partially Refunded", Color(0xFFF59E0B))
-            normalizedType == "sale" || normalizedType == "refund" ->
-                Pair(if (isArabic) "فاتورة مكتملة" else "Completed", Color(0xFF10B981))
+            normalizedType == "rfid" -> Pair(if (isArabic) "مفعّل بالمخزون" else "Encoded & Active", Color(0xFF10B981))
+            normalizedType == "scrap" -> Pair(if (isArabic) "سند كسر معتمد" else "Scrap Completed", Color(0xFFD97706))
+            normalizedType == "transfer" -> Pair(if (isArabic) "تحويل مخزني" else "Branch Transfer", Color(0xFFA855F7))
+            normalizedType == "sale" || normalizedType == "refund" -> Pair(if (isArabic) "فاتورة مكتملة" else "Completed", Color(0xFF10B981))
             else -> Pair(if (isArabic) "مكتمل" else "Completed", Color(0xFF10B981))
         }
-        val statusText = statusPair.first
-        val statusColor = statusPair.second
 
-        val title: String = remember(activity, saleNoForFetch, isArabic) {
-            if (saleNoForFetch.isNotEmpty()) {
-                if (isArabic) "فاتورة مبيعات #$saleNoForFetch" else "Sales Invoice #$saleNoForFetch"
-            } else {
-                val raw = if (isArabic) activity.optString("title_ar", activity.optString("title", ""))
-                else activity.optString("title_en", activity.optString("title", ""))
-                raw.ifBlank { if (isArabic) "تفاصيل العملية" else "Operation Details" }
+        val accentColor = resolveAccentColor(normalizedType)
+
+        val title: String = remember(activity, saleNoForFetch, normalizedType, isArabic) {
+            when (normalizedType) {
+                "rfid" -> {
+                    val itemTitle = activity.cleanStr(
+                        if (isArabic) "title_ar" else "title_en",
+                        "title",
+                        "item_title"
+                    )
+                    if (itemTitle.isNotEmpty()) {
+                        if (isArabic) "تكويد قطعة: $itemTitle" else "RFID Encoding: $itemTitle"
+                    } else {
+                        if (isArabic) "بطاقة تكويد RFID" else "RFID Encoding Record"
+                    }
+                }
+                "scrap" -> {
+                    val ref = activity.cleanStr("scrap_number", "reference", fallback = "SCR")
+                    if (isArabic) "سند شراء ذهب كسر #$ref" else "Scrap Purchase #$ref"
+                }
+                "transfer" -> {
+                    val ref = activity.cleanStr("reference", "id", fallback = "TR")
+                    if (isArabic) "سند تحويل بين الفروع #$ref" else "Branch Transfer #$ref"
+                }
+                "sale", "refund" -> {
+                    val inv = saleNoForFetch.ifEmpty { activity.cleanStr("reference", "id", fallback = "INV") }
+                    if (isArabic) "فاتورة مبيعات #$inv" else "Sales Invoice #$inv"
+                }
+                else -> {
+                    activity.cleanStr(
+                        if (isArabic) "title_ar" else "title_en",
+                        "title",
+                        fallback = if (isArabic) "تفاصيل العملية" else "Operation Details"
+                    )
+                }
             }
         }
 
         val formattedTime: String = remember(activity, isArabic) {
-            val ts = activity.optString("created_at", activity.optString("timestamp", ""))
+            val ts = activity.cleanStr("created_at", "timestamp", "date")
             formatFullTime(ts, isArabic)
         }
 
         val detailRows: List<DetailEntry> = remember(activity, isArabic, normalizedType) {
             buildDetailRows(activity, normalizedType, isArabic)
         }
-        val paymentLegs: List<PaymentLegDisplay> = remember(activity, isArabic) {
-            extractPaymentLegs(activity, isArabic)
+        val paymentLegs: List<PaymentLegDisplay> = remember(activity, isArabic, normalizedType) {
+            if (normalizedType == "sale" || normalizedType == "refund") {
+                extractPaymentLegs(activity, isArabic)
+            } else {
+                emptyList()
+            }
         }
         val soldItems: List<SoldItemDisplay> = remember(activity, isArabic) {
             extractSoldItems(activity, isArabic)
@@ -282,14 +336,14 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
                         modifier = Modifier
                             .size(50.dp)
                             .clip(RoundedCornerShape(15.dp))
-                            .background(colors.goldPrimary.copy(alpha = 0.16f))
-                            .border(1.dp, colors.goldPrimary.copy(alpha = 0.4f), RoundedCornerShape(15.dp)),
+                            .background(accentColor.copy(alpha = 0.16f))
+                            .border(1.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(15.dp)),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = resolveHeaderIcon(normalizedType),
                             contentDescription = null,
-                            tint = colors.goldPrimary,
+                            tint = accentColor,
                             modifier = Modifier.size(25.dp)
                         )
                     }
@@ -297,10 +351,10 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = title,
-                            fontSize = 16.sp,
+                            fontSize = 15.sp,
                             fontWeight = FontWeight.ExtraBold,
                             color = colors.textPrimary,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                         Spacer(modifier = Modifier.height(4.dp))
@@ -353,19 +407,17 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
                 ) {
                     FinancialSummaryHeroBox(
                         activity = activity,
+                        normalizedType = normalizedType,
                         isArabic = isArabic,
                         paymentLegs = paymentLegs
                     )
 
                     if (isFullyRefunded || isPartiallyRefunded) {
-                        val rawReason = if (activity.isNull("refund_reason")) "" else activity.optString("refund_reason", "").trim()
-                        val reason = if (rawReason.isEmpty() || rawReason.equals("null", ignoreCase = true)) {
-                            if (isArabic) "استرجاع فاتورة عبر نقطة البيع" else "POS Invoice Refund"
-                        } else {
-                            rawReason
-                        }
-                        val rawRefundedAt = if (activity.isNull("refunded_at")) "" else activity.optString("refunded_at", "").trim()
-                        val refundedAt = if (rawRefundedAt.equals("null", ignoreCase = true)) "" else rawRefundedAt
+                        val reason = activity.cleanStr(
+                            "refund_reason",
+                            fallback = if (isArabic) "استرجاع فاتورة عبر نقطة البيع" else "POS Invoice Refund"
+                        )
+                        val refundedAt = activity.cleanStr("refunded_at")
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(14.dp),
@@ -390,13 +442,11 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
                                         fontWeight = FontWeight.ExtraBold,
                                         color = statusColor
                                     )
-                                    if (reason.isNotEmpty()) {
-                                        Text(
-                                            text = (if (isArabic) "السبب: " else "Reason: ") + reason,
-                                            fontSize = 12.sp,
-                                            color = colors.textPrimary
-                                        )
-                                    }
+                                    Text(
+                                        text = (if (isArabic) "السبب: " else "Reason: ") + reason,
+                                        fontSize = 12.sp,
+                                        color = colors.textPrimary
+                                    )
                                     if (refundedAt.isNotEmpty()) {
                                         Text(
                                             text = (if (isArabic) "تاريخ الاسترجاع: " else "Refunded At: ") +
@@ -437,7 +487,7 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
                     } else if (soldItems.isNotEmpty()) {
                         Text(
                             text = if (isArabic) "القطع المرتبطة بالعملية (${soldItems.size})"
-                            else "Invoice Items (${soldItems.size})",
+                            else "Operation Items (${soldItems.size})",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.ExtraBold,
                             color = colors.goldPrimary
@@ -450,7 +500,7 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
 
                     if (actions.isNotEmpty()) {
                         Text(
-                            text = if (isArabic) "الإجراءات" else "Actions",
+                            text = if (isArabic) "الإجراءات المتاحة" else "Available Actions",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.ExtraBold,
                             color = colors.goldPrimary
@@ -470,22 +520,39 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
     @Composable
     private fun FinancialSummaryHeroBox(
         activity: JSONObject,
+        normalizedType: String,
         isArabic: Boolean,
         paymentLegs: List<PaymentLegDisplay>
     ) {
         val colors = MiraTheme.colors
-        val rawCurrency = activity.optString("currency", "YER")
-        val currency = if (rawCurrency.isBlank() || rawCurrency.equals("MIX", true)) "YER"
-        else rawCurrency.uppercase(Locale.US)
+        val rawCurrency = activity.cleanStr("currency", fallback = "YER")
+        val currency = if (rawCurrency.equals("MIX", true)) "YER" else rawCurrency.uppercase(Locale.US)
 
         val rate = activity.optDouble("exchange_rate", 0.0)
-        val usdVal = activity.optDouble("final_amount_usd", activity.optDouble("total_amount_usd", 0.0))
-        val localVal = activity.optDouble(
+        var usdVal = activity.optDouble("final_amount_usd", activity.optDouble("total_amount_usd", 0.0))
+        var localVal = activity.optDouble(
             "final_amount",
             activity.optDouble("total_amount", activity.optDouble("amount", 0.0))
         )
 
+        if (usdVal > 10000.0 && rate > 1.0) {
+            if (localVal <= 0.0 || abs(localVal - usdVal) < 1.0) {
+                localVal = usdVal
+            }
+            usdVal = localVal / rate
+        } else if (usdVal <= 0.0 && localVal > 0.0 && currency != "USD" && rate > 1.0) {
+            usdVal = localVal / rate
+        } else if (localVal <= 0.0 && usdVal > 0.0 && rate > 1.0) {
+            localVal = usdVal * rate
+        }
+
         if (localVal <= 0.0 && usdVal <= 0.0) return
+
+        val boxLabel = when (normalizedType) {
+            "rfid" -> if (isArabic) "القيمة التسعيرية المعتمدة للقطعة" else "Approved Item Retail Value"
+            "scrap" -> if (isArabic) "إجمالي قيمة شراء الكسر" else "Total Scrap Purchase Value"
+            else -> if (isArabic) "إجمالي قيمة العملية" else "Total Operation Value"
+        }
 
         Surface(
             modifier = Modifier.fillMaxWidth(),
@@ -509,7 +576,7 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = if (isArabic) "إجمالي قيمة العملية" else "Total Operation Value",
+                    text = boxLabel,
                     fontSize = 11.sp,
                     color = colors.textSecondary
                 )
@@ -548,8 +615,11 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
 
                 if (rate > 0.0 && currency != "USD") {
                     Text(
-                        text = if (isArabic) "سعر الصرف المعتمد: 1 USD = ${String.format(Locale.US, "%,.0f", rate)} $currency"
-                        else "Exchange Rate: 1 USD = ${String.format(Locale.US, "%,.0f", rate)} $currency",
+                        text = if (isArabic) {
+                            "سعر الصرف المعتمد: 1 USD = ${String.format(Locale.US, "%,.0f", rate)} $currency"
+                        } else {
+                            "Exchange Rate: 1 USD = ${String.format(Locale.US, "%,.0f", rate)} $currency"
+                        },
                         fontSize = 11.sp,
                         color = colors.textSecondary
                     )
@@ -591,8 +661,23 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
     @Composable
     private fun DetailInfoCard(row: DetailEntry) {
         val colors = MiraTheme.colors
+        val context = LocalContext.current
         Surface(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(
+                    if (row.copyValue != null) {
+                        Modifier.clickable {
+                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cb?.setPrimaryClip(ClipData.newPlainText(row.label, row.copyValue))
+                            Toast.makeText(
+                                context,
+                                if (isArabic) "تم نسخ ${row.label}" else "${row.label} copied",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    } else Modifier
+                ),
             shape = RoundedCornerShape(14.dp),
             color = colors.cardSurface.copy(alpha = 0.85f),
             border = BorderStroke(1.dp, colors.cardBorder)
@@ -608,13 +693,13 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
                     modifier = Modifier
                         .size(32.dp)
                         .clip(RoundedCornerShape(9.dp))
-                        .background(colors.goldPrimary.copy(alpha = 0.12f)),
+                        .background((row.valueColor ?: colors.goldPrimary).copy(alpha = 0.12f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = row.icon,
                         contentDescription = null,
-                        tint = colors.goldPrimary,
+                        tint = row.valueColor ?: colors.goldPrimary,
                         modifier = Modifier.size(17.dp)
                     )
                 }
@@ -631,6 +716,15 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                         color = row.valueColor ?: colors.textPrimary
+                    )
+                }
+
+                if (row.copyValue != null) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(16.dp)
                     )
                 }
             }
@@ -785,8 +879,8 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
         if (payments != null) {
             for (i in 0 until payments.length()) {
                 val p = payments.optJSONObject(i) ?: continue
-                val method = p.optString("method", p.optString("payment_method", "CASH")).uppercase(Locale.ROOT)
-                val curr = p.optString("currency", "YER").uppercase(Locale.ROOT)
+                val method = p.cleanStr("method", "payment_method", fallback = "CASH").uppercase(Locale.ROOT)
+                val curr = p.cleanStr("currency", fallback = "YER").uppercase(Locale.ROOT)
                 val amt = p.optDouble("amount", p.optDouble("amount_local", p.optDouble("amount_usd", 0.0)))
                 val label = when {
                     method == "CASH" -> if (isArabic) "نقداً ($curr)" else "Cash ($curr)"
@@ -827,7 +921,97 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
     ): List<DetailEntry> {
         val rows = mutableListOf<DetailEntry>()
 
-        val customer = activity.optString("customer_name", activity.optString("client_name", "")).trim()
+        if (normalizedType == "rfid") {
+            val itemTitle = activity.cleanStr(
+                if (isArabic) "title_ar" else "title_en",
+                "title",
+                "item_title"
+            )
+            if (itemTitle.isNotEmpty()) {
+                rows.add(
+                    DetailEntry(
+                        label = if (isArabic) "اسم القطعة المرمّزة" else "Encoded Item Title",
+                        value = itemTitle,
+                        icon = Icons.Rounded.Diamond,
+                        valueColor = Color(0xFFD4AF37)
+                    )
+                )
+            }
+
+            val serial = activity.cleanStr("serial_number", "reference")
+            if (serial.isNotEmpty()) {
+                rows.add(
+                    DetailEntry(
+                        label = if (isArabic) "الرقم التسلسلي (MIRA ID)" else "Serial Number (MIRA ID)",
+                        value = serial,
+                        icon = Icons.Rounded.QrCode2,
+                        valueColor = Color(0xFF38BDF8),
+                        copyValue = serial
+                    )
+                )
+            }
+
+            val epc = activity.cleanStr("rfid_epc", "epc")
+            if (epc.isNotEmpty()) {
+                rows.add(
+                    DetailEntry(
+                        label = if (isArabic) "رمز شريحة UHF RFID (EPC)" else "UHF RFID Tag (EPC)",
+                        value = epc,
+                        icon = Icons.Rounded.Contactless,
+                        valueColor = Color(0xFF10B981),
+                        copyValue = epc
+                    )
+                )
+            }
+
+            val karat = activity.cleanStr("gold_karat", "karat")
+            if (karat.isNotEmpty()) {
+                rows.add(
+                    DetailEntry(
+                        label = if (isArabic) "عيار الذهب" else "Gold Karat",
+                        value = if (karat.endsWith("K", true)) karat else "${karat}K",
+                        icon = Icons.Rounded.WorkspacePremium,
+                        valueColor = Color(0xFFD4AF37)
+                    )
+                )
+            }
+
+            val weight = activity.optDouble("weight", activity.optDouble("total_weight", 0.0))
+            if (weight > 0.0) {
+                rows.add(
+                    DetailEntry(
+                        label = if (isArabic) "الوزن الصافي" else "Net Weight",
+                        value = String.format(Locale.US, "%.2f g", weight),
+                        icon = Icons.Rounded.Scale
+                    )
+                )
+            }
+
+            val user = activity.cleanStr("user", "username")
+            if (user.isNotEmpty()) {
+                rows.add(
+                    DetailEntry(
+                        label = if (isArabic) "الموظف المنفذ للتكويد" else "Encoded By",
+                        value = user,
+                        icon = Icons.Rounded.Badge
+                    )
+                )
+            }
+
+            val desc = activity.cleanStr(if (isArabic) "details_ar" else "details_en", "details")
+            if (desc.isNotEmpty()) {
+                rows.add(
+                    DetailEntry(
+                        label = if (isArabic) "حالة الربط والمخزون" else "Binding Status",
+                        value = desc,
+                        icon = Icons.Rounded.Verified
+                    )
+                )
+            }
+            return rows
+        }
+
+        val customer = activity.cleanStr("customer_name", "client_name")
         if (customer.isNotEmpty()) {
             rows.add(
                 DetailEntry(
@@ -838,8 +1022,8 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
             )
         }
 
-        val customerPhone = activity.optString("customer_phone", "").trim()
-        if (customerPhone.isNotEmpty() && customerPhone != "null") {
+        val customerPhone = activity.cleanStr("customer_phone")
+        if (customerPhone.isNotEmpty()) {
             rows.add(
                 DetailEntry(
                     label = if (isArabic) "هاتف العميل" else "Customer Phone",
@@ -849,10 +1033,7 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
             )
         }
 
-        val user = activity.optString(
-            "cashier_name",
-            activity.optString("user", activity.optString("username", ""))
-        ).trim()
+        val user = activity.cleanStr("cashier_name", "user", "username")
         if (user.isNotEmpty() && user != "—") {
             rows.add(
                 DetailEntry(
@@ -863,8 +1044,8 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
             )
         }
 
-        val branchName = activity.optString("branch_name", "").trim()
-        if (branchName.isNotEmpty() && branchName != "null") {
+        val branchName = activity.cleanStr("branch_name")
+        if (branchName.isNotEmpty()) {
             rows.add(
                 DetailEntry(
                     label = if (isArabic) "الفرع" else "Branch",
@@ -899,8 +1080,7 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
         }
 
         if (normalizedType != "sale" && normalizedType != "refund") {
-            val details = (if (isArabic) activity.optString("details_ar", activity.optString("details", ""))
-            else activity.optString("details_en", activity.optString("details", ""))).trim()
+            val details = activity.cleanStr(if (isArabic) "details_ar" else "details_en", "details")
             if (details.isNotEmpty() && !details.startsWith("{")) {
                 rows.add(
                     DetailEntry(
@@ -920,18 +1100,19 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
             ?: activity.optJSONArray("sold_items")
             ?: return emptyList()
         val result = mutableListOf<SoldItemDisplay>()
-        val currencyCode = activity.optString("currency", "YER")
+        val currencyCode = activity.cleanStr("currency", fallback = "YER")
         val limit = minOf(itemsArr.length(), 40)
 
         for (i in 0 until limit) {
             val item = itemsArr.optJSONObject(i) ?: continue
-            val itemTitle = item.optString("title")
-                .ifBlank { item.optString("item_title") }
-                .ifBlank { (if (isArabic) "قطعة مجوهرات" else "Jewelry Item") + " #${i + 1}" }
-
-            val epc = item.optString("epc").ifBlank { item.optString("rfid_epc") }.trim()
-            val serial = item.optString("serial").ifBlank { item.optString("serial_number") }.trim()
-            val karat = item.optString("karat").ifBlank { item.optString("gold_karat") }.trim()
+            val itemTitle = item.cleanStr(
+                "title",
+                "item_title",
+                fallback = (if (isArabic) "قطعة مجوهرات" else "Jewelry Item") + " #${i + 1}"
+            )
+            val epc = item.cleanStr("epc", "rfid_epc")
+            val serial = item.cleanStr("serial", "serial_number")
+            val karat = item.cleanStr("karat", "gold_karat")
             val weight = item.optDouble("weight", item.optDouble("gross_weight_grams", 0.0))
             val priceUsd = item.optDouble("price_usd", item.optDouble("final_price_usd", 0.0))
             val priceLocal = item.optDouble("price_local", item.optDouble("final_price", 0.0))
@@ -968,69 +1149,11 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
     ): List<ActionSpec> {
         val list = mutableListOf<ActionSpec>()
 
-        if (normalizedType == "sale" || normalizedType == "refund") {
-            list.add(
-                ActionSpec(
-                    label = if (isArabic) "عرض وطباعة الفاتورة" else "View & Print Invoice",
-                    icon = Icons.Rounded.Print,
-                    tint = Color(0xFF10B981),
-                    isPrimary = true
-                ) {
-                    val hostAct = getActivity()
-                    val fm = parentFragmentManager
-                    dismiss()
-                    val listener = actionListener
-                    if (listener != null) {
-                        listener.onPrintInvoice(activity)
-                    } else if (hostAct is UHFMainActivity) {
-                        hostAct.openReceiptFragment(activity.toString())
-                    } else if (!fm.isStateSaved) {
-                        MiraReceiptFragment.newInstance(activity.toString())
-                            .show(fm, "MiraReceiptFragment")
-                    }
-                }
-            )
-
-            if (!isFullyRefunded) {
+        when (normalizedType) {
+            "rfid" -> {
                 list.add(
                     ActionSpec(
-                        label = if (isArabic) "إجراء استرجاع للفاتورة" else "Process Invoice Refund",
-                        icon = Icons.Rounded.AssignmentReturn,
-                        tint = Color(0xFFF59E0B)
-                    ) {
-                        val hostAct = getActivity()
-                        dismiss()
-                        val listener = actionListener
-                        if (listener != null) {
-                            listener.onOpenRefund(activity)
-                        } else if (hostAct is UHFMainActivity) {
-                            val salesFragment = MiraPosFragment().apply {
-                                arguments = Bundle().apply {
-                                    putString("refund_data_json", activity.toString())
-                                    putBoolean("auto_open_refund", true)
-                                }
-                            }
-                            hostAct.loadFragment(salesFragment, "Sales")
-                        }
-                    }
-                )
-            }
-
-            list.add(
-                ActionSpec(
-                    label = if (isArabic) "الانتقال إلى سجل المبيعات" else "Open Sales History",
-                    icon = Icons.Rounded.ReceiptLong,
-                    tint = Color(0xFF38BDF8)
-                ) {
-                    dismiss()
-                    navigateTo(MiraSalesHistoryFragment(), "SalesHistory")
-                }
-            )
-        } else {
-            when (normalizedType) {
-                "inventory" -> list.add(
-                    ActionSpec(
-                        label = if (isArabic) "فتح شاشة الجرد" else "Open Inventory",
+                        label = if (isArabic) "فتح شاشة الجرد والتحقق بالمخزون" else "Open Inventory & Verify Stock",
                         icon = Icons.Rounded.Inventory2,
                         tint = Color(0xFF06B6D4),
                         isPrimary = true
@@ -1039,9 +1162,72 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
                         navigateTo(MiraInventoryProFragment(), "Scan")
                     }
                 )
-                "transfer" -> list.add(
+                list.add(
                     ActionSpec(
-                        label = if (isArabic) "فتح التحويلات" else "Open Transfers",
+                        label = if (isArabic) "الانتقال إلى استوديو التكويد" else "Open Encoding Studio",
+                        icon = Icons.Rounded.Contactless,
+                        tint = Color(0xFFD4AF37)
+                    ) {
+                        dismiss()
+                        navigateTo(MiraIdentityStudioFragment(), "Encode")
+                    }
+                )
+                val epc = activity.cleanStr("rfid_epc", "epc")
+                if (epc.isNotEmpty()) {
+                    list.add(
+                        ActionSpec(
+                            label = if (isArabic) "نسخ رمز شريحة RFID (EPC)" else "Copy RFID EPC",
+                            icon = Icons.Rounded.ContentCopy,
+                            tint = Color(0xFF10B981)
+                        ) {
+                            copyAndDismiss(epc)
+                        }
+                    )
+                }
+                val serial = activity.cleanStr("serial_number", "reference")
+                if (serial.isNotEmpty()) {
+                    list.add(
+                        ActionSpec(
+                            label = if (isArabic) "نسخ الرقم التسلسلي ($serial)" else "Copy Serial ($serial)",
+                            icon = Icons.Rounded.QrCode2,
+                            tint = Color(0xFF94A3B8)
+                        ) {
+                            copyAndDismiss(serial)
+                        }
+                    )
+                }
+            }
+
+            "scrap" -> {
+                list.add(
+                    ActionSpec(
+                        label = if (isArabic) "فتح شاشة شراء ذهب الكسر" else "Open Scrap Purchase",
+                        icon = Icons.Rounded.Scale,
+                        tint = Color(0xFFD97706),
+                        isPrimary = true
+                    ) {
+                        dismiss()
+                        navigateTo(MiraScrapPurchaseFragment(), "Scrap")
+                    }
+                )
+                val ref = activity.cleanStr("scrap_number", "reference")
+                if (ref.isNotEmpty()) {
+                    list.add(
+                        ActionSpec(
+                            label = if (isArabic) "نسخ رقم السند ($ref)" else "Copy Reference ($ref)",
+                            icon = Icons.Rounded.ContentCopy,
+                            tint = Color(0xFF94A3B8)
+                        ) {
+                            copyAndDismiss(ref)
+                        }
+                    )
+                }
+            }
+
+            "transfer" -> {
+                list.add(
+                    ActionSpec(
+                        label = if (isArabic) "فتح شاشة التحويلات بين الفروع" else "Open Branch Transfers",
                         icon = Icons.Rounded.SwapHoriz,
                         tint = Color(0xFFA855F7),
                         isPrimary = true
@@ -1050,7 +1236,83 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
                         navigateTo(MiraTransferFragment(), "Transfers")
                     }
                 )
-                else -> list.add(
+            }
+
+            "sale", "refund" -> {
+                list.add(
+                    ActionSpec(
+                        label = if (isArabic) "عرض وطباعة الفاتورة" else "View & Print Invoice",
+                        icon = Icons.Rounded.Print,
+                        tint = Color(0xFF10B981),
+                        isPrimary = true
+                    ) {
+                        val hostAct = getActivity()
+                        val fm = parentFragmentManager
+                        dismiss()
+                        val listener = actionListener
+                        if (listener != null) {
+                            listener.onPrintInvoice(activity)
+                        } else if (hostAct is UHFMainActivity) {
+                            hostAct.openReceiptFragment(activity.toString())
+                        } else if (!fm.isStateSaved) {
+                            MiraReceiptFragment.newInstance(activity.toString())
+                                .show(fm, "MiraReceiptFragment")
+                        }
+                    }
+                )
+
+                if (!isFullyRefunded) {
+                    list.add(
+                        ActionSpec(
+                            label = if (isArabic) "إجراء استرجاع للفاتورة" else "Process Invoice Refund",
+                            icon = Icons.Rounded.AssignmentReturn,
+                            tint = Color(0xFFF59E0B)
+                        ) {
+                            val hostAct = getActivity()
+                            dismiss()
+                            val listener = actionListener
+                            if (listener != null) {
+                                listener.onOpenRefund(activity)
+                            } else if (hostAct is UHFMainActivity) {
+                                val salesFragment = MiraPosFragment().apply {
+                                    arguments = Bundle().apply {
+                                        putString("refund_data_json", activity.toString())
+                                        putBoolean("auto_open_refund", true)
+                                    }
+                                }
+                                hostAct.loadFragment(salesFragment, "Sales")
+                            }
+                        }
+                    )
+                }
+
+                list.add(
+                    ActionSpec(
+                        label = if (isArabic) "الانتقال إلى سجل المبيعات" else "Open Sales History",
+                        icon = Icons.Rounded.ReceiptLong,
+                        tint = Color(0xFF38BDF8)
+                    ) {
+                        dismiss()
+                        navigateTo(MiraSalesHistoryFragment(), "SalesHistory")
+                    }
+                )
+
+                val saleNo = activity.cleanStr("sale_number", "invoice_number", "reference")
+                if (saleNo.isNotEmpty()) {
+                    list.add(
+                        ActionSpec(
+                            label = if (isArabic) "نسخ رقم الفاتورة ($saleNo)" else "Copy Invoice ($saleNo)",
+                            icon = Icons.Rounded.ContentCopy,
+                            tint = Color(0xFF94A3B8)
+                        ) {
+                            copyAndDismiss(saleNo)
+                        }
+                    )
+                }
+            }
+
+            else -> {
+                list.add(
                     ActionSpec(
                         label = if (isArabic) "عرض سجل العمليات الكامل" else "View All Operations",
                         icon = Icons.Rounded.History,
@@ -1064,30 +1326,22 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
             }
         }
 
-        list.add(
-            ActionSpec(
-                label = if (isArabic) "نسخ رقم الفاتورة / البيانات" else "Copy Reference / Details",
-                icon = Icons.Rounded.ContentCopy,
-                tint = Color(0xFF94A3B8)
-            ) {
-                try {
-                    val saleNo = activity.optString("sale_number", "")
-                    val copyText = if (saleNo.isNotEmpty()) saleNo else activity.toString(2)
-                    val clipboard = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    clipboard?.setPrimaryClip(ClipData.newPlainText("Operation", copyText))
-                    Toast.makeText(
-                        context,
-                        if (isArabic) "تم النسخ إلى الحافظة" else "Copied to clipboard",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                } catch (e: Exception) {
-                    Log.e(TAG, "copy error", e)
-                }
-                dismiss()
-            }
-        )
-
         return list
+    }
+
+    private fun copyAndDismiss(text: String) {
+        try {
+            val clipboard = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            clipboard?.setPrimaryClip(ClipData.newPlainText("Operation", text))
+            Toast.makeText(
+                context,
+                if (isArabic) "تم النسخ إلى الحافظة" else "Copied to clipboard",
+                Toast.LENGTH_SHORT
+            ).show()
+        } catch (e: Exception) {
+            Log.e(TAG, "copy error", e)
+        }
+        dismiss()
     }
 
     private fun navigateTo(fragment: Fragment, tag: String) {
@@ -1099,35 +1353,43 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
     }
 
     private fun resolveNormalizedType(actionKey: String, rawType: String, saleNo: String): String {
-        if (saleNo.isNotEmpty()) {
-            return if (actionKey.contains("REFUND") || rawType.contains("refund", true)) "refund" else "sale"
-        }
         val combined = "$actionKey $rawType".lowercase(Locale.ROOT)
         return when {
-            combined.contains("refund") -> "refund"
-            combined.contains("sale") || combined.contains("pos") -> "sale"
+            combined.contains("rfid") || combined.contains("encod") || combined.contains("gate") -> "rfid"
             combined.contains("scrap") -> "scrap"
-            combined.contains("inventory") || combined.contains("audit") -> "inventory"
             combined.contains("transfer") || combined.contains("move") -> "transfer"
-            combined.contains("rfid") || combined.contains("gate") -> "rfid"
+            combined.contains("inventory") || combined.contains("audit") -> "inventory"
+            combined.contains("refund") -> "refund"
+            combined.contains("sale") || combined.contains("pos") || saleNo.isNotEmpty() -> "sale"
             else -> "system"
+        }
+    }
+
+    private fun resolveAccentColor(normalizedType: String): Color {
+        return when (normalizedType) {
+            "rfid" -> Color(0xFF06B6D4)
+            "scrap" -> Color(0xFFD97706)
+            "transfer" -> Color(0xFFA855F7)
+            "inventory" -> Color(0xFF10B981)
+            "refund" -> Color(0xFFEF4444)
+            else -> Color(0xFFD4AF37)
         }
     }
 
     private fun resolveHeaderIcon(normalizedType: String): ImageVector {
         return when (normalizedType) {
+            "rfid" -> Icons.Rounded.Contactless
+            "scrap" -> Icons.Rounded.Scale
+            "transfer" -> Icons.Rounded.SwapHoriz
+            "inventory" -> Icons.Rounded.Inventory2
             "refund" -> Icons.Rounded.AssignmentReturn
             "sale" -> Icons.Rounded.ReceiptLong
-            "scrap" -> Icons.Rounded.Scale
-            "inventory" -> Icons.Rounded.Inventory2
-            "transfer" -> Icons.Rounded.SwapHoriz
-            "rfid" -> Icons.Rounded.Contactless
             else -> Icons.Rounded.History
         }
     }
 
     private fun formatFullTime(timestamp: String, isArabic: Boolean): String {
-        if (timestamp.isBlank()) return "—"
+        if (timestamp.isBlank() || timestamp.equals("null", true)) return "—"
         val patterns = listOf(
             "yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'",
             "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
