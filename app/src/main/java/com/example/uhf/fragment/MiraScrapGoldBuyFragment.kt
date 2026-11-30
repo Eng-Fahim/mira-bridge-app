@@ -45,7 +45,7 @@ import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.abs
 
-class MiraScrapGoldBuyFragment : Fragment() {
+class MiraScrapGoldBuyFragment : Fragment(), MiraPriceManager.PriceUpdateListener {
 
     private data class PaymentMethodOption(
         val code: String,
@@ -71,10 +71,7 @@ class MiraScrapGoldBuyFragment : Fragment() {
 
     private var priceManager: MiraPriceManager? = null
     private var isArabic: Boolean = true
-
-    // ═══════════════════════════════════════════════════════════════════
-    //  Jetpack Compose Reactive States
-    // ═══════════════════════════════════════════════════════════════════
+    private var isPriceManuallyEdited: Boolean = false
 
     private var customerNameState by mutableStateOf("")
     private var customerPhoneState by mutableStateOf("")
@@ -82,7 +79,7 @@ class MiraScrapGoldBuyFragment : Fragment() {
     private var weightTextState by mutableStateOf("")
     private var marketPriceTextState by mutableStateOf("")
     private var deductionTextState by mutableStateOf("")
-
+    private var yerRateState by mutableDoubleStateOf(0.0)
     private var availableMethodsState by mutableStateOf<List<PaymentMethodOption>>(emptyList())
     private val paymentRowsState = mutableStateListOf<PaymentRowState>()
 
@@ -114,14 +111,47 @@ class MiraScrapGoldBuyFragment : Fragment() {
 
         isArabic = checkIsArabic()
         view.layoutDirection = if (isArabic) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
-        priceManager = MiraPriceManager.getInstance(requireContext())
+        priceManager = MiraPriceManager.getInstance(requireContext()).apply {
+            addPriceUpdateListener(this@MiraScrapGoldBuyFragment)
+            refreshNow()
+        }
 
+        syncRatesAndPriceForKarat(forceUpdatePrice = true)
         loadPaymentMethods()
     }
 
-    // ═══════════════════════════════════════════════════════════════════
-    //  Payment Methods & Rates
-    // ═══════════════════════════════════════════════════════════════════
+    override fun onDestroyView() {
+        priceManager?.removePriceUpdateListener(this)
+        super.onDestroyView()
+    }
+
+    override fun onPricesUpdated() {
+        activity?.runOnUiThread {
+            if (!isAdded) return@runOnUiThread
+            syncRatesAndPriceForKarat(forceUpdatePrice = !isPriceManuallyEdited)
+        }
+    }
+
+    private fun syncRatesAndPriceForKarat(forceUpdatePrice: Boolean) {
+        val pm = priceManager ?: return
+        val usdToYer = pm.getExchangeRate(MiraPriceManager.CURRENCY_YER)
+        if (usdToYer > 0.0) {
+            yerRateState = usdToYer
+        }
+
+        val karatInt = selectedKaratState.toIntOrNull() ?: 21
+        val rawKaratPrice = pm.getGoldPricePerGram(karatInt)
+        if (rawKaratPrice > 0.0 && (forceUpdatePrice || marketPriceTextState.isBlank())) {
+            // إذا كان سعر الجرام المخزن بالدولار (أقل من 500 عادة) نحوله إلى YER باستخدام سعر الصرف المعتمد
+            val priceInYer = if (rawKaratPrice < 500.0 && yerRateState > 1.0) {
+                rawKaratPrice * yerRateState
+            } else {
+                rawKaratPrice
+            }
+            marketPriceTextState = String.format(Locale.US, "%.2f", priceInYer)
+            isPriceManuallyEdited = false
+        }
+    }
 
     private fun loadPaymentMethods() {
         Thread {
@@ -130,7 +160,6 @@ class MiraScrapGoldBuyFragment : Fragment() {
                 val ctx = context ?: return@Thread
                 val api = MiraApiClient.getInstance(ctx)
                 val response = api.getPaymentMethods()
-
                 if (response != null && response.isSuccess && response.data != null) {
                     val arr = response.data!!.optJSONArray("data")
                         ?: response.data!!.optJSONArray("methods")
@@ -168,22 +197,27 @@ class MiraScrapGoldBuyFragment : Fragment() {
     }
 
     private fun getRateToYER(currency: String): Double {
-        if ("YER".equals(currency, ignoreCase = true)) return 1.0
+        val code = currency.trim().uppercase(Locale.US)
+        if ("YER" == code) return 1.0
 
-        priceManager?.let { pm ->
-            val yerRate = pm.getExchangeRate(MiraPriceManager.CURRENCY_YER)
-            val currencyRate = pm.getExchangeRate(currency)
-
-            if (currencyRate > 10) return currencyRate
-
-            if (yerRate > 0 && currencyRate > 0) {
-                return yerRate / currencyRate
-            }
+        val pm = priceManager
+        val usdToYer = pm?.getExchangeRate(MiraPriceManager.CURRENCY_YER)?.takeIf { it > 1.0 } ?: yerRateState
+        if ("USD" == code) {
+            return if (usdToYer > 1.0) usdToYer else 0.0
         }
 
-        if ("SAR".equals(currency, ignoreCase = true)) return 141.33
-        if ("USD".equals(currency, ignoreCase = true)) return 530.0
-        return 1.0
+        if (pm != null) {
+            val directRate = pm.getExchangeRate(code)
+            if (directRate > 1.0 && usdToYer > 1.0) {
+                // إذا كان السعر المخزن بالنسبة للدولار (مثلاً 1 USD = 3.75 SAR) نحوله إلى قيمة العملة بالـ YER
+                return if (directRate < 25.0 && usdToYer > 100.0) {
+                    usdToYer / directRate
+                } else {
+                    directRate
+                }
+            }
+        }
+        return 0.0
     }
 
     private fun addPaymentRow(defaultCurrency: String = "YER", amount: Double = 0.0) {
@@ -197,10 +231,6 @@ class MiraScrapGoldBuyFragment : Fragment() {
             )
         )
     }
-
-    // ═══════════════════════════════════════════════════════════════════
-    //  Save Purchase
-    // ═══════════════════════════════════════════════════════════════════
 
     private fun savePurchase(totalGoldValue: Double, totalPaidBase: Double) {
         val weight = weightTextState.trim().toDoubleOrNull() ?: 0.0
@@ -218,6 +248,13 @@ class MiraScrapGoldBuyFragment : Fragment() {
             if (amount > 0) {
                 try {
                     val rate = getRateToYER(row.currency)
+                    if (rate <= 0.0) {
+                        toast(
+                            if (isArabic) "⚠️ سعر الصرف غير متوفر لعملة ${row.currency}"
+                            else "⚠️ Exchange rate unavailable for ${row.currency}"
+                        )
+                        return
+                    }
                     val base = amount * rate
                     val pObj = JSONObject().apply {
                         put("currency", row.currency)
@@ -252,20 +289,20 @@ class MiraScrapGoldBuyFragment : Fragment() {
             payload.put("customer_name", resolvedCustomerName)
             payload.put("customer_phone", customerPhoneState.trim())
 
-            // إرسال جميع مفاتيح الوزن المطلوبة من السيرفر لتجنب خطأ Validation
             payload.put("weight_grams", weight)
             payload.put("net_weight_grams", weight)
             payload.put("gross_weight_grams", weight)
             payload.put("stone_weight_grams", 0.0)
 
-            // العيار بصيغتي السيرفر
             payload.put("gold_karat", karatWithSuffix)
             payload.put("karat", karatWithSuffix)
 
-            // سعر الجرام والخصم بصيغتي السيرفر
             payload.put("price_per_gram", netPricePerGram)
             payload.put("market_price_per_gram", marketPrice)
             payload.put("deduction_per_gram", deduction)
+            if (yerRateState > 0.0) {
+                payload.put("exchange_rate", yerRateState)
+            }
 
             payload.put("total_amount", totalGoldValue)
             payload.put("currency", "YER")
@@ -273,6 +310,7 @@ class MiraScrapGoldBuyFragment : Fragment() {
 
             val branchesManager = MiraBranchesManager.getInstance(requireContext())
             payload.put("branch_id", branchesManager.activeBranchId)
+
             val sessionManager = SessionManager(requireContext())
             payload.put("user_id", sessionManager.userId)
         } catch (e: Exception) {
@@ -292,7 +330,6 @@ class MiraScrapGoldBuyFragment : Fragment() {
             act.runOnUiThread {
                 if (!isAdded) return@runOnUiThread
                 isSavingState = false
-
                 if (response != null && response.isSuccess && response.data != null) {
                     val dataObj = response.data!!.optJSONObject("data") ?: response.data!!
                     val purchaseId = dataObj.optInt("purchase_id", dataObj.optInt("id", 0))
@@ -335,10 +372,11 @@ class MiraScrapGoldBuyFragment : Fragment() {
 
     private fun clearFields() {
         weightTextState = ""
-        marketPriceTextState = ""
         deductionTextState = ""
         customerNameState = ""
         customerPhoneState = ""
+        isPriceManuallyEdited = false
+        syncRatesAndPriceForKarat(forceUpdatePrice = true)
 
         paymentRowsState.clear()
         addPaymentRow("YER", 0.0)
@@ -350,19 +388,13 @@ class MiraScrapGoldBuyFragment : Fragment() {
         }
     }
 
-    // ═══════════════════════════════════════════════════════════════════
-    //  Jetpack Compose UI
-    // ═══════════════════════════════════════════════════════════════════
-
     @Composable
     private fun ScrapGoldBuyScreen() {
         val colors = MiraTheme.colors
         val isAr = isArabic
-
         val weight = weightTextState.trim().toDoubleOrNull() ?: 0.0
         val marketPrice = marketPriceTextState.trim().toDoubleOrNull() ?: 0.0
         val deduction = deductionTextState.trim().toDoubleOrNull() ?: 0.0
-
         val grossBeforeDeduction = if (weight > 0 && marketPrice > 0) weight * marketPrice else 0.0
         val totalDeduction = if (weight > 0 && deduction > 0) weight * deduction else 0.0
         val totalGoldValue = if (weight > 0 && marketPrice > 0) {
@@ -407,7 +439,6 @@ class MiraScrapGoldBuyFragment : Fragment() {
                         .fillMaxSize()
                         .statusBarsPadding()
                 ) {
-                    // 1. الشريط العلوي مع زر حفظ سريع وزر تصفير
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -457,7 +488,6 @@ class MiraScrapGoldBuyFragment : Fragment() {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            // زر حفظ علوي سريع يظهر عند اكتمال البيانات
                             Button(
                                 onClick = { savePurchase(totalGoldValue, totalPaidBase) },
                                 enabled = !isSavingState && totalGoldValue > 0 && abs(remaining) < 1.0,
@@ -484,7 +514,10 @@ class MiraScrapGoldBuyFragment : Fragment() {
                             Surface(
                                 modifier = Modifier
                                     .size(38.dp)
-                                    .clickable(enabled = !isSavingState) { clearFields() },
+                                    .clickable(enabled = !isSavingState) {
+                                        priceManager?.refreshNow()
+                                        clearFields()
+                                    },
                                 shape = RoundedCornerShape(12.dp),
                                 color = colors.cardSurface,
                                 border = BorderStroke(1.dp, colors.goldPrimary.copy(alpha = 0.35f))
@@ -501,7 +534,6 @@ class MiraScrapGoldBuyFragment : Fragment() {
                         }
                     }
 
-                    // 2. بطاقة ملخص القيمة والمتبقي
                     ScrapValuationHeroCard(
                         isArabic = isAr,
                         totalGoldValue = totalGoldValue,
@@ -510,7 +542,6 @@ class MiraScrapGoldBuyFragment : Fragment() {
                         remainingColor = remainingColor
                     )
 
-                    // 3. محتوى النموذج + زر الحفظ الرئيسي فوق شريط التنقل السفلي
                     Column(
                         modifier = Modifier
                             .weight(1f)
@@ -518,7 +549,6 @@ class MiraScrapGoldBuyFragment : Fragment() {
                             .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 110.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        // أ. بيانات البائع / العميل
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(18.dp),
@@ -578,7 +608,6 @@ class MiraScrapGoldBuyFragment : Fragment() {
                             }
                         }
 
-                        // ب. تفاصيل الذهب والتسعير
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(18.dp),
@@ -589,20 +618,36 @@ class MiraScrapGoldBuyFragment : Fragment() {
                                 modifier = Modifier.padding(14.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Calculate,
-                                        contentDescription = null,
-                                        tint = colors.goldPrimary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = if (isAr) "تفاصيل الوزن والعيار والتسعير" else "Weight, Karat & Pricing",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = colors.textPrimary
-                                    )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Calculate,
+                                            contentDescription = null,
+                                            tint = colors.goldPrimary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = if (isAr) "تفاصيل الوزن والعيار والتسعير" else "Weight, Karat & Pricing",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = colors.textPrimary
+                                        )
+                                    }
+
+                                    if (yerRateState > 0.0) {
+                                        Text(
+                                            text = if (isAr) "صرف USD: ${String.format(Locale.US, "%,.0f", yerRateState)}"
+                                            else "USD Rate: ${String.format(Locale.US, "%,.0f", yerRateState)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color(0xFF10B981),
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                 }
 
                                 Text(
@@ -621,6 +666,7 @@ class MiraScrapGoldBuyFragment : Fragment() {
                                                 .weight(1f)
                                                 .clickable(enabled = !isSavingState) {
                                                     selectedKaratState = karat
+                                                    syncRatesAndPriceForKarat(forceUpdatePrice = true)
                                                 },
                                             shape = RoundedCornerShape(12.dp),
                                             color = if (selected) colors.goldPrimary.copy(alpha = 0.2f)
@@ -664,7 +710,10 @@ class MiraScrapGoldBuyFragment : Fragment() {
                                 ) {
                                     OutlinedTextField(
                                         value = marketPriceTextState,
-                                        onValueChange = { marketPriceTextState = it },
+                                        onValueChange = {
+                                            marketPriceTextState = it
+                                            isPriceManuallyEdited = true
+                                        },
                                         enabled = !isSavingState,
                                         singleLine = true,
                                         label = { Text(if (isAr) "سعر الجرام (YER)" else "Price/g (YER)") },
@@ -693,7 +742,6 @@ class MiraScrapGoldBuyFragment : Fragment() {
                             }
                         }
 
-                        // ج. قسم الدفعات متعددة العملات
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(18.dp),
@@ -771,7 +819,6 @@ class MiraScrapGoldBuyFragment : Fragment() {
                             }
                         }
 
-                        // د. زر الحفظ الرئيسي مرفوع بوضوح فوق شريط التنقل السفلي
                         Button(
                             onClick = { savePurchase(totalGoldValue, totalPaidBase) },
                             enabled = !isSavingState,
@@ -815,7 +862,6 @@ class MiraScrapGoldBuyFragment : Fragment() {
             }
         }
 
-        // نافذة النجاح وطباعة الإيصال
         successDialogDataState?.let { (purchaseId, purchaseNumber) ->
             AlertDialog(
                 onDismissRequest = {},
@@ -990,7 +1036,6 @@ class MiraScrapGoldBuyFragment : Fragment() {
         val rate = getRateToYER(row.currency)
         val amountVal = row.amountText.trim().toDoubleOrNull() ?: 0.0
         val baseEquivalent = amountVal * rate
-
         val selectedMethodObj = methods.firstOrNull { it.code == row.methodCode }
             ?: methods.firstOrNull()
             ?: PaymentMethodOption("CASH", "نقداً", "Cash", "💵")
