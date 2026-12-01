@@ -156,7 +156,7 @@ public class MiraQuickAccessGridFragment extends Fragment {
                     activity.loadFragment(new MiraSecureGateFragment(), "SecureGate");
                     break;
                 case "reports":
-                    activity.loadFragment(new MiraReportsProFragment(), "Reports");
+                    activity.loadFragment(new MiraReportsHostFragment(), "Reports");
                     break;
                 case "accounting":
                     activity.loadFragment(new MiraAccountingFragment(), "Accounting");
