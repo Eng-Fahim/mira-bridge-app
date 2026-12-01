@@ -33,7 +33,6 @@ import com.example.uhf.api.MiraApiClient;
 import com.example.uhf.manager.MiraBranchesManager;
 import com.example.uhf.manager.MiraLocalItemCache;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.text.SimpleDateFormat;
@@ -48,7 +47,7 @@ import java.util.concurrent.Executors;
 
 /**
  * MiraInventoryFragment — الجرد الفعلي عبر قارئ RFID اليدوي
- * ✅ يعتمد على UHFMainActivity.startUHFScan() / stopUHFScan()
+ * ✅ يعتمد على UHFMainActivity.startInventoryUHFScan() / stopUHFScan()
  * ✅ مطابقة فورية من MiraLocalItemCache + مزامنة عبر MiraApiClient
  * ✅ Deduplication عبر HashSet — O(1)
  */
@@ -178,6 +177,7 @@ public class MiraInventoryFragment extends Fragment {
         if (getActivity() instanceof UHFMainActivity) {
             mainActivity = (UHFMainActivity) getActivity();
             mainActivity.setActiveRfidListener(this::onRfidScanned);
+            mainActivity.setActiveInventoryBasicFragment(this);
             listenerRegistered = true;
         }
     }
@@ -200,14 +200,17 @@ public class MiraInventoryFragment extends Fragment {
         stopTimer();
         handler.removeCallbacksAndMessages(null);
 
-        if (mainActivity != null && listenerRegistered) {
-            mainActivity.setActiveRfidListener(null);
-            listenerRegistered = false;
-        }
-        if (isScanning && mainActivity != null) {
-            try {
-                mainActivity.stopUHFScan();
-            } catch (Exception ignored) {
+        if (mainActivity != null) {
+            if (listenerRegistered) {
+                mainActivity.setActiveRfidListener(null);
+                listenerRegistered = false;
+            }
+            mainActivity.setActiveInventoryBasicFragment(null);
+            if (isScanning) {
+                try {
+                    mainActivity.stopUHFScan();
+                } catch (Exception ignored) {
+                }
             }
         }
         mainActivity = null;
@@ -285,9 +288,12 @@ public class MiraInventoryFragment extends Fragment {
         startTimer();
 
         try {
-            mainActivity.startUHFScan();
+            boolean started = mainActivity.startInventoryUHFScan();
+            if (!started) {
+                mainActivity.startUHFScan();
+            }
         } catch (Exception e) {
-            Log.e(TAG, "startUHFScan error", e);
+            Log.e(TAG, "startInventoryUHFScan error", e);
         }
 
         showToastSafe(
@@ -297,7 +303,7 @@ public class MiraInventoryFragment extends Fragment {
         );
     }
 
-    private void stopInventory() {
+    public void stopInventory() {
         isScanning = false;
         boolean arabic = isArabic();
 
