@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -14,17 +15,21 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -37,12 +42,73 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.*
 
-private val ViewerBg = Color(0xFF0A101D)
-private val ViewerCard = Color(0xFF121C31)
-private val ViewerBorder = Color(0xFF1E2D4D)
-private val ViewerGold = Color(0xFFD4AF37)
-private val ViewerEmerald = Color(0xFF10B981)
-private val ViewerMuted = Color(0xFF94A3B8)
+private data class ViewerPalette(
+    val bg: Color,
+    val card: Color,
+    val cardTop: Color,
+    val border: Color,
+    val gold: Color,
+    val goldSoft: Color,
+    val emerald: Color,
+    val amber: Color,
+    val danger: Color,
+    val textPrimary: Color,
+    val textMuted: Color,
+    val fontFamily: FontFamily
+)
+
+@Composable
+private fun rememberViewerPalette(): ViewerPalette {
+    val scheme = MaterialTheme.colorScheme
+    val typo = MaterialTheme.typography
+    val resolvedFont = remember(typo) {
+        val f = typo.bodyMedium.fontFamily
+        if (f != null && f != FontFamily.Default) f else FontFamily.SansSerif
+    }
+    val isLight = scheme.background.red * 0.299f +
+        scheme.background.green * 0.587f +
+        scheme.background.blue * 0.114f > 0.5f
+
+    return remember(scheme, resolvedFont, isLight) {
+        if (isLight) {
+            ViewerPalette(
+                bg = scheme.background,
+                card = scheme.surfaceContainerLow,
+                cardTop = scheme.surfaceContainerHigh,
+                border = scheme.outlineVariant,
+                gold = scheme.primary.takeIf { it != Color.Unspecified } ?: Color(0xFFB48A32),
+                goldSoft = scheme.secondary.takeIf { it != Color.Unspecified } ?: Color(0xFFC9A84C),
+                emerald = Color(0xFF059669),
+                amber = Color(0xFFD97706),
+                danger = scheme.error.takeIf { it != Color.Unspecified } ?: Color(0xFFDC2626),
+                textPrimary = scheme.onBackground,
+                textMuted = scheme.onSurfaceVariant,
+                fontFamily = resolvedFont
+            )
+        } else {
+            ViewerPalette(
+                bg = scheme.background.takeIf { it != Color.Unspecified } ?: Color(0xFF0A101D),
+                card = scheme.surfaceContainerLow.takeIf { it != Color.Unspecified } ?: Color(0xFF121C31),
+                cardTop = scheme.surfaceContainerHigh.takeIf { it != Color.Unspecified } ?: Color(0xFF182642),
+                border = scheme.outlineVariant.takeIf { it != Color.Unspecified } ?: Color(0xFF1E2D4D),
+                gold = Color(0xFFD4AF37),
+                goldSoft = Color(0xFFC9A84C),
+                emerald = Color(0xFF10B981),
+                amber = Color(0xFFF59E0B),
+                danger = Color(0xFFEF4444),
+                textPrimary = scheme.onBackground.takeIf { it != Color.Unspecified } ?: Color(0xFFF8FAFC),
+                textMuted = scheme.onSurfaceVariant.takeIf { it != Color.Unspecified } ?: Color(0xFF94A3B8),
+                fontFamily = resolvedFont
+            )
+        }
+    }
+}
+
+private data class RecordCardModel(
+    val title: String,
+    val badge: String?,
+    val fields: List<Pair<String, String>>
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -67,13 +133,15 @@ fun ReportViewerDialog(
     onPrint: () -> Unit
 ) {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val palette = rememberViewerPalette()
 
     var fromDate by remember(viewer.type, viewer.fromDate) { mutableStateOf(viewer.fromDate) }
     var toDate by remember(viewer.type, viewer.toDate) { mutableStateOf(viewer.toDate) }
     var search by remember(viewer.type, viewer.searchFilter) { mutableStateOf(viewer.searchFilter) }
     var filter1 by remember(viewer.type, viewer.filter1) { mutableStateOf(viewer.filter1) }
     var filter2 by remember(viewer.type, viewer.filter2) { mutableStateOf(viewer.filter2) }
-    var showFilterInputs by remember { mutableStateOf(false) }
+    var showFilterInputs by remember(viewer.type) { mutableStateOf(false) }
 
     var selectedUserId by remember(viewer.type, advancedInputs.selectedUserId) {
         mutableStateOf(advancedInputs.selectedUserId)
@@ -88,55 +156,98 @@ fun ReportViewerDialog(
     var userMenuExpanded by remember { mutableStateOf(false) }
     var gateMenuExpanded by remember { mutableStateOf(false) }
 
+    val safeDismiss = remember(focusManager, onDismiss) {
+        {
+            focusManager.clearFocus(force = true)
+            onDismiss()
+        }
+    }
+
+    val recordCards = remember(viewer.formattedItems, isArabic) {
+        buildRecordCards(viewer.formattedItems, isArabic)
+    }
+
     Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        onDismissRequest = safeDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = true)
     ) {
         Surface(
             modifier = Modifier.fillMaxSize(),
-            color = ViewerBg
+            color = palette.bg
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // شريط الرأس
+                // شريط الرأس الفاخر
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(ViewerCard)
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                        .background(
+                            Brush.verticalGradient(listOf(palette.cardTop, palette.card))
+                        )
+                        .statusBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
                         text = viewer.title,
-                        color = Color.White,
+                        color = palette.textPrimary,
+                        fontFamily = palette.fontFamily,
                         fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        IconButton(onClick = onPrint) {
-                            Icon(Icons.Outlined.Print, contentDescription = null, tint = ViewerGold)
+                        IconButton(onClick = {
+                            focusManager.clearFocus(force = true)
+                            onPrint()
+                        }) {
+                            Icon(
+                                Icons.Rounded.Print,
+                                contentDescription = if (isArabic) "طباعة" else "Print",
+                                tint = palette.gold
+                            )
                         }
-                        IconButton(onClick = onExportCsv) {
-                            Icon(Icons.Outlined.TableChart, contentDescription = null, tint = ViewerEmerald)
+                        IconButton(onClick = {
+                            focusManager.clearFocus(force = true)
+                            onExportCsv()
+                        }) {
+                            Icon(
+                                Icons.Rounded.TableChart,
+                                contentDescription = "CSV",
+                                tint = palette.emerald
+                            )
                         }
-                        IconButton(onClick = onExportPdf) {
-                            Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, tint = Color(0xFFF59E0B))
+                        IconButton(onClick = {
+                            focusManager.clearFocus(force = true)
+                            onExportPdf()
+                        }) {
+                            Icon(
+                                Icons.Rounded.PictureAsPdf,
+                                contentDescription = "PDF",
+                                tint = palette.amber
+                            )
                         }
-                        IconButton(onClick = onDismiss) {
-                            Icon(Icons.Outlined.Close, contentDescription = null, tint = ViewerMuted)
+                        IconButton(onClick = safeDismiss) {
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = if (isArabic) "إغلاق" else "Close",
+                                tint = palette.textMuted
+                            )
                         }
                     }
                 }
 
-                // شريط الفلاتر والتاريخ والحقول الخاصة بكل تقرير متقدم
+                HorizontalDivider(color = palette.border, thickness = 1.dp)
+
+                // شريط التاريخ والفلاتر
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(12.dp),
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // حقول التاريخ مع DatePickerDialog
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -144,18 +255,19 @@ fun ReportViewerDialog(
                         DateSelectorField(
                             label = if (isArabic) "من تاريخ" else "From Date",
                             value = fromDate,
+                            palette = palette,
                             modifier = Modifier.weight(1f),
                             onClick = { showSystemDatePicker(context, fromDate) { fromDate = it } }
                         )
                         DateSelectorField(
                             label = if (isArabic) "إلى تاريخ" else "To Date",
                             value = toDate,
+                            palette = palette,
                             modifier = Modifier.weight(1f),
                             onClick = { showSystemDatePicker(context, toDate) { toDate = it } }
                         )
                     }
 
-                    // اختيار المستخدم الحقيقي لتقرير user_timeline
                     if (viewer.type == "user_timeline") {
                         val currentUser = advancedInputs.users.firstOrNull { it.id == selectedUserId }
                         ExposedDropdownMenuBox(
@@ -164,13 +276,15 @@ fun ReportViewerDialog(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             OutlinedTextField(
-                                value = currentUser?.let { "👤 ${it.name} (@${it.username})" }
+                                value = currentUser?.let { "${it.name} (@${it.username})" }
                                     ?: (if (isArabic) "اختر المستخدم..." else "Select User..."),
                                 onValueChange = {},
                                 readOnly = true,
+                                textStyle = LocalTextStyle.current.copy(fontFamily = palette.fontFamily),
                                 label = {
                                     Text(
-                                        if (isArabic) "المستخدم (تايم لاين)" else "User (Timeline)",
+                                        if (isArabic) "المستخدم" else "User",
+                                        fontFamily = palette.fontFamily,
                                         fontSize = 11.sp
                                     )
                                 },
@@ -181,23 +295,26 @@ fun ReportViewerDialog(
                                     .menuAnchor()
                                     .fillMaxWidth(),
                                 colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = ViewerGold,
-                                    unfocusedBorderColor = ViewerBorder,
-                                    focusedTextColor = Color.White,
-                                    unfocusedTextColor = Color.White
+                                    focusedContainerColor = palette.card,
+                                    unfocusedContainerColor = palette.card,
+                                    focusedBorderColor = palette.gold,
+                                    unfocusedBorderColor = palette.border,
+                                    focusedTextColor = palette.textPrimary,
+                                    unfocusedTextColor = palette.textPrimary
                                 )
                             )
                             ExposedDropdownMenu(
                                 expanded = userMenuExpanded,
                                 onDismissRequest = { userMenuExpanded = false },
-                                modifier = Modifier.background(ViewerCard)
+                                modifier = Modifier.background(palette.card)
                             ) {
                                 advancedInputs.users.forEach { user ->
                                     DropdownMenuItem(
                                         text = {
                                             Text(
-                                                text = "👤 ${user.name} (@${user.username})",
-                                                color = Color.White
+                                                text = "${user.name} (@${user.username})",
+                                                color = palette.textPrimary,
+                                                fontFamily = palette.fontFamily
                                             )
                                         },
                                         onClick = {
@@ -210,7 +327,6 @@ fun ReportViewerDialog(
                         }
                     }
 
-                    // اختيار البوابة الحقيقي لتقرير gate_security_index
                     if (viewer.type == "gate_security_index") {
                         val currentGate = advancedInputs.gates.firstOrNull { it.id == selectedGateId }
                         ExposedDropdownMenuBox(
@@ -219,13 +335,15 @@ fun ReportViewerDialog(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             OutlinedTextField(
-                                value = currentGate?.let { "🚪 ${it.name} (${it.gateId})" }
-                                    ?: (if (isArabic) "🚪 كل البوابات" else "🚪 All Gates"),
+                                value = currentGate?.let { "${it.name} (${it.gateId})" }
+                                    ?: (if (isArabic) "كل البوابات" else "All Gates"),
                                 onValueChange = {},
                                 readOnly = true,
+                                textStyle = LocalTextStyle.current.copy(fontFamily = palette.fontFamily),
                                 label = {
                                     Text(
                                         if (isArabic) "البوابة الأمنية" else "Security Gate",
+                                        fontFamily = palette.fontFamily,
                                         fontSize = 11.sp
                                     )
                                 },
@@ -236,22 +354,25 @@ fun ReportViewerDialog(
                                     .menuAnchor()
                                     .fillMaxWidth(),
                                 colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = ViewerGold,
-                                    unfocusedBorderColor = ViewerBorder,
-                                    focusedTextColor = Color.White,
-                                    unfocusedTextColor = Color.White
+                                    focusedContainerColor = palette.card,
+                                    unfocusedContainerColor = palette.card,
+                                    focusedBorderColor = palette.gold,
+                                    unfocusedBorderColor = palette.border,
+                                    focusedTextColor = palette.textPrimary,
+                                    unfocusedTextColor = palette.textPrimary
                                 )
                             )
                             ExposedDropdownMenu(
                                 expanded = gateMenuExpanded,
                                 onDismissRequest = { gateMenuExpanded = false },
-                                modifier = Modifier.background(ViewerCard)
+                                modifier = Modifier.background(palette.card)
                             ) {
                                 DropdownMenuItem(
                                     text = {
                                         Text(
-                                            text = if (isArabic) "🚪 كل البوابات" else "🚪 All Gates",
-                                            color = ViewerGold
+                                            text = if (isArabic) "كل البوابات" else "All Gates",
+                                            color = palette.gold,
+                                            fontFamily = palette.fontFamily
                                         )
                                     },
                                     onClick = {
@@ -263,8 +384,9 @@ fun ReportViewerDialog(
                                     DropdownMenuItem(
                                         text = {
                                             Text(
-                                                text = "🚪 ${gate.name} (${gate.gateId})",
-                                                color = Color.White
+                                                text = "${gate.name} (${gate.gateId})",
+                                                color = palette.textPrimary,
+                                                fontFamily = palette.fontFamily
                                             )
                                         },
                                         onClick = {
@@ -277,7 +399,6 @@ fun ReportViewerDialog(
                         }
                     }
 
-                    // حقل الرقم التسلسلي + زر المسح السريع لتقرير item_passport
                     if (viewer.type == "item_passport") {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -288,47 +409,50 @@ fun ReportViewerDialog(
                                 value = serialNumber,
                                 onValueChange = { serialNumber = it },
                                 singleLine = true,
+                                textStyle = LocalTextStyle.current.copy(fontFamily = palette.fontFamily),
                                 label = {
                                     Text(
-                                        if (isArabic) "الرقم التسلسلي للقطعة (Serial / RFID)" else "Item Serial Number",
+                                        if (isArabic) "الرقم التسلسلي للقطعة" else "Item Serial Number",
+                                        fontFamily = palette.fontFamily,
                                         fontSize = 11.sp
                                     )
                                 },
                                 placeholder = {
                                     Text(
                                         if (isArabic) "مثال: MR-24K-00129" else "e.g. MR-24K-00129",
-                                        color = ViewerMuted,
+                                        color = palette.textMuted,
+                                        fontFamily = palette.fontFamily,
                                         fontSize = 12.sp
                                     )
                                 },
                                 leadingIcon = {
-                                    Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, tint = ViewerGold)
+                                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, tint = palette.gold)
                                 },
                                 modifier = Modifier.weight(1f),
                                 colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = ViewerGold,
-                                    unfocusedBorderColor = ViewerBorder,
-                                    focusedTextColor = Color.White,
-                                    unfocusedTextColor = Color.White,
-                                    cursorColor = ViewerGold
+                                    focusedContainerColor = palette.card,
+                                    unfocusedContainerColor = palette.card,
+                                    focusedBorderColor = palette.gold,
+                                    unfocusedBorderColor = palette.border,
+                                    focusedTextColor = palette.textPrimary,
+                                    unfocusedTextColor = palette.textPrimary,
+                                    cursorColor = palette.gold
                                 )
                             )
-                            Surface(
+                            Box(
                                 modifier = Modifier
                                     .size(54.dp)
                                     .clip(RoundedCornerShape(12.dp))
+                                    .background(palette.gold.copy(alpha = 0.16f))
+                                    .border(1.dp, palette.gold, RoundedCornerShape(12.dp))
                                     .clickable(onClick = onScanSerialClick),
-                                shape = RoundedCornerShape(12.dp),
-                                color = ViewerGold.copy(alpha = 0.16f),
-                                border = BorderStroke(1.dp, ViewerGold)
+                                contentAlignment = Alignment.Center
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Sensors,
-                                        contentDescription = if (isArabic) "مسح سريع" else "Quick Scan",
-                                        tint = ViewerGold
-                                    )
-                                }
+                                Icon(
+                                    imageVector = Icons.Rounded.Sensors,
+                                    contentDescription = if (isArabic) "مسح سريع" else "Quick Scan",
+                                    tint = palette.gold
+                                )
                             }
                         }
                     }
@@ -337,41 +461,68 @@ fun ReportViewerDialog(
                         OutlinedTextField(
                             value = search,
                             onValueChange = { search = it },
-                            label = { Text(if (isArabic) "بحث / سيريال / عميل" else "Search / Serial", fontSize = 11.sp) },
+                            textStyle = LocalTextStyle.current.copy(fontFamily = palette.fontFamily),
+                            label = {
+                                Text(
+                                    if (isArabic) "بحث / سيريال / عميل" else "Search / Serial",
+                                    fontFamily = palette.fontFamily,
+                                    fontSize = 11.sp
+                                )
+                            },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = ViewerGold,
-                                unfocusedBorderColor = ViewerBorder,
-                                focusedTextColor = Color.White,
-                                unfocusedTextColor = Color.White
+                                focusedContainerColor = palette.card,
+                                unfocusedContainerColor = palette.card,
+                                focusedBorderColor = palette.gold,
+                                unfocusedBorderColor = palette.border,
+                                focusedTextColor = palette.textPrimary,
+                                unfocusedTextColor = palette.textPrimary
                             )
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedTextField(
                                 value = filter1,
                                 onValueChange = { filter1 = it },
-                                label = { Text(if (isArabic) "العيار / الفئة" else "Karat / Cat", fontSize = 11.sp) },
+                                textStyle = LocalTextStyle.current.copy(fontFamily = palette.fontFamily),
+                                label = {
+                                    Text(
+                                        if (isArabic) "العيار / الفئة" else "Karat / Cat",
+                                        fontFamily = palette.fontFamily,
+                                        fontSize = 11.sp
+                                    )
+                                },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f),
                                 colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = ViewerGold,
-                                    unfocusedBorderColor = ViewerBorder,
-                                    focusedTextColor = Color.White,
-                                    unfocusedTextColor = Color.White
+                                    focusedContainerColor = palette.card,
+                                    unfocusedContainerColor = palette.card,
+                                    focusedBorderColor = palette.gold,
+                                    unfocusedBorderColor = palette.border,
+                                    focusedTextColor = palette.textPrimary,
+                                    unfocusedTextColor = palette.textPrimary
                                 )
                             )
                             OutlinedTextField(
                                 value = filter2,
                                 onValueChange = { filter2 = it },
-                                label = { Text(if (isArabic) "الحالة" else "Status", fontSize = 11.sp) },
+                                textStyle = LocalTextStyle.current.copy(fontFamily = palette.fontFamily),
+                                label = {
+                                    Text(
+                                        if (isArabic) "الحالة" else "Status",
+                                        fontFamily = palette.fontFamily,
+                                        fontSize = 11.sp
+                                    )
+                                },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f),
                                 colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = ViewerGold,
-                                    unfocusedBorderColor = ViewerBorder,
-                                    focusedTextColor = Color.White,
-                                    unfocusedTextColor = Color.White
+                                    focusedContainerColor = palette.card,
+                                    unfocusedContainerColor = palette.card,
+                                    focusedBorderColor = palette.gold,
+                                    unfocusedBorderColor = palette.border,
+                                    focusedTextColor = palette.textPrimary,
+                                    unfocusedTextColor = palette.textPrimary
                                 )
                             )
                         }
@@ -383,15 +534,26 @@ fun ReportViewerDialog(
                     ) {
                         OutlinedButton(
                             onClick = { showFilterInputs = !showFilterInputs },
-                            border = BorderStroke(1.dp, ViewerBorder),
+                            border = BorderStroke(1.dp, palette.border),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Icon(Icons.Outlined.FilterList, contentDescription = null, tint = ViewerGold, modifier = Modifier.size(18.dp))
+                            Icon(
+                                Icons.Rounded.FilterList,
+                                contentDescription = null,
+                                tint = palette.gold,
+                                modifier = Modifier.size(18.dp)
+                            )
                             Spacer(Modifier.width(6.dp))
-                            Text(if (isArabic) "فلترة" else "Filter", color = Color.White, fontSize = 13.sp)
+                            Text(
+                                if (isArabic) "فلترة" else "Filter",
+                                color = palette.textPrimary,
+                                fontFamily = palette.fontFamily,
+                                fontSize = 13.sp
+                            )
                         }
                         Button(
                             onClick = {
+                                focusManager.clearFocus(force = true)
                                 onApplyFilters(
                                     fromDate,
                                     toDate,
@@ -403,26 +565,35 @@ fun ReportViewerDialog(
                                     serialNumber.trim()
                                 )
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = ViewerGold, contentColor = ViewerBg),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.gold,
+                                contentColor = palette.bg
+                            ),
                             modifier = Modifier.weight(1.4f)
                         ) {
-                            Icon(Icons.Outlined.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (isArabic) "تطبيق" else "Apply", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text(
+                                if (isArabic) "تطبيق" else "Apply",
+                                fontFamily = palette.fontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
                         }
                     }
                 }
 
-                // المحتوى أو التحميل أو الخطأ
+                // المحتوى
                 when {
                     viewer.isLoadingData -> {
                         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                CircularProgressIndicator(color = ViewerGold)
+                                CircularProgressIndicator(color = palette.gold)
                                 Spacer(Modifier.height(10.dp))
                                 Text(
                                     text = if (isArabic) "جاري تحميل بيانات التقرير..." else "Loading report data...",
-                                    color = ViewerMuted,
+                                    color = palette.textMuted,
+                                    fontFamily = palette.fontFamily,
                                     fontSize = 13.sp
                                 )
                             }
@@ -431,13 +602,14 @@ fun ReportViewerDialog(
                     viewer.errorMessage != null -> {
                         Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                             Surface(
-                                color = ViewerCard,
+                                color = palette.card,
                                 shape = RoundedCornerShape(16.dp),
-                                border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.5f))
+                                border = BorderStroke(1.dp, palette.danger.copy(alpha = 0.55f))
                             ) {
                                 Text(
-                                    text = "❌ ${viewer.errorMessage}",
-                                    color = Color(0xFFFCA5A5),
+                                    text = viewer.errorMessage,
+                                    color = palette.danger,
+                                    fontFamily = palette.fontFamily,
                                     modifier = Modifier.padding(16.dp)
                                 )
                             }
@@ -446,8 +618,8 @@ fun ReportViewerDialog(
                     else -> {
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 24.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 28.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             viewer.chartBitmap?.let { bmp ->
                                 item(key = "report_chart") {
@@ -455,8 +627,8 @@ fun ReportViewerDialog(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(16.dp)),
-                                        color = ViewerCard,
-                                        border = BorderStroke(1.dp, ViewerBorder)
+                                        color = palette.card,
+                                        border = BorderStroke(1.dp, palette.border)
                                     ) {
                                         Box(
                                             modifier = Modifier
@@ -469,48 +641,85 @@ fun ReportViewerDialog(
                                                 bitmap = bmp.asImageBitmap(),
                                                 contentDescription = viewer.title,
                                                 contentScale = ContentScale.Fit,
-                                                modifier = Modifier.height(220.dp)
+                                                modifier = Modifier
+                                                    .height(210.dp)
+                                                    .clip(RoundedCornerShape(12.dp))
                                             )
                                         }
                                     }
                                 }
                             }
 
-                            items(viewer.formattedItems) { entry ->
-                                if (entry.key == "──────────") {
-                                    HorizontalDivider(
-                                        color = ViewerGold.copy(alpha = 0.35f),
-                                        thickness = 1.dp,
-                                        modifier = Modifier.padding(vertical = 4.dp)
-                                    )
-                                } else {
-                                    Surface(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = ViewerCard,
-                                        border = BorderStroke(1.dp, ViewerBorder)
+                            items(recordCards) { card ->
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = palette.card,
+                                    border = BorderStroke(1.dp, palette.border)
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(Brush.verticalGradient(listOf(palette.cardTop.copy(alpha = 0.65f), palette.card)))
+                                            .padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                            modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Text(
-                                                text = entry.key,
-                                                color = ViewerMuted,
-                                                fontSize = 13.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                modifier = Modifier.weight(0.45f)
+                                                text = card.title,
+                                                color = palette.gold,
+                                                fontFamily = palette.fontFamily,
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.weight(1f)
                                             )
-                                            Text(
-                                                text = entry.value,
-                                                color = Color.White,
-                                                fontSize = 13.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                modifier = Modifier.weight(0.55f)
-                                            )
+                                            card.badge?.let { badgeText ->
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(palette.emerald.copy(alpha = 0.15f))
+                                                        .border(1.dp, palette.emerald.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+                                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                                ) {
+                                                    Text(
+                                                        text = badgeText,
+                                                        color = palette.emerald,
+                                                        fontFamily = palette.fontFamily,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.SemiBold
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        HorizontalDivider(color = palette.border.copy(alpha = 0.7f), thickness = 0.8.dp)
+
+                                        card.fields.forEach { (label, valStr) ->
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = label,
+                                                    color = palette.textMuted,
+                                                    fontFamily = palette.fontFamily,
+                                                    fontSize = 12.sp,
+                                                    modifier = Modifier.weight(0.45f)
+                                                )
+                                                Text(
+                                                    text = valStr,
+                                                    color = palette.textPrimary,
+                                                    fontFamily = palette.fontFamily,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    modifier = Modifier.weight(0.55f)
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -523,10 +732,59 @@ fun ReportViewerDialog(
     }
 }
 
+private fun buildRecordCards(
+    items: List<ReportModels.GenericItem>,
+    isArabic: Boolean
+): List<RecordCardModel> {
+    val hiddenKeys = setOf(
+        "branch id", "user id", "created at", "updated at", "deleted at"
+    )
+    val groups = mutableListOf<List<ReportModels.GenericItem>>()
+    val currentGroup = mutableListOf<ReportModels.GenericItem>()
+
+    for (item in items) {
+        if (item.key == "──────────") {
+            if (currentGroup.isNotEmpty()) {
+                groups.add(currentGroup.toList())
+                currentGroup.clear()
+            }
+        } else {
+            val cleanKey = item.key.trim().lowercase(Locale.US)
+            if (cleanKey !in hiddenKeys) {
+                currentGroup.add(item)
+            }
+        }
+    }
+    if (currentGroup.isNotEmpty()) {
+        groups.add(currentGroup.toList())
+    }
+
+    return groups.mapIndexed { idx, group ->
+        val titleItem = group.firstOrNull {
+            it.key.contains("رقم", true) || it.key.contains("number", true) ||
+                it.key.contains("الاسم", true) || it.key.contains("name", true) ||
+                it.key.contains("العنوان", true) || it.key.contains("title", true)
+        }
+        val statusItem = group.firstOrNull {
+            it.key.contains("الحالة", true) || it.key.contains("status", true)
+        }
+        val title = titleItem?.value?.takeIf { it.isNotBlank() && it != "غير محدد" && it != "N/A" }
+            ?: (if (isArabic) "سجل #${idx + 1}" else "Record #${idx + 1}")
+
+        val badge = statusItem?.value?.takeIf { it.isNotBlank() && it != "غير محدد" && it != "N/A" }
+
+        val remaining = group.filterNot { it === titleItem || it === statusItem }
+            .map { it.key to it.value }
+
+        RecordCardModel(title = title, badge = badge, fields = remaining)
+    }
+}
+
 @Composable
 private fun DateSelectorField(
     label: String,
     value: String,
+    palette: ViewerPalette,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
@@ -535,8 +793,8 @@ private fun DateSelectorField(
             .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(12.dp),
-        color = ViewerCard,
-        border = BorderStroke(1.dp, ViewerBorder)
+        color = palette.card,
+        border = BorderStroke(1.dp, palette.border)
     ) {
         Row(
             modifier = Modifier
@@ -546,19 +804,25 @@ private fun DateSelectorField(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Column {
-                Text(text = label, color = ViewerMuted, fontSize = 11.sp)
+                Text(
+                    text = label,
+                    color = palette.textMuted,
+                    fontFamily = palette.fontFamily,
+                    fontSize = 11.sp
+                )
                 Spacer(Modifier.height(2.dp))
                 Text(
                     text = value.ifBlank { "----/--/--" },
-                    color = Color.White,
+                    color = palette.textPrimary,
+                    fontFamily = palette.fontFamily,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold
                 )
             }
             Icon(
-                imageVector = Icons.Outlined.CalendarMonth,
+                imageVector = Icons.Rounded.CalendarMonth,
                 contentDescription = label,
-                tint = ViewerGold,
+                tint = palette.gold,
                 modifier = Modifier.size(20.dp)
             )
         }
@@ -603,32 +867,50 @@ fun QuickExportDialog(
     onPdf: () -> Unit,
     onPrint: () -> Unit
 ) {
+    val palette = rememberViewerPalette()
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = ViewerCard,
+        containerColor = palette.card,
         title = {
             Text(
                 text = if (isArabic) "تصدير وطباعة التقرير" else "Export & Print",
-                color = ViewerGold,
+                color = palette.gold,
+                fontFamily = palette.fontFamily,
                 fontWeight = FontWeight.Bold
             )
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = onCsv, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (isArabic) "📄 تصدير CSV" else "📄 Export CSV", color = Color.White)
+                    Text(
+                        if (isArabic) "تصدير CSV" else "Export CSV",
+                        color = palette.textPrimary,
+                        fontFamily = palette.fontFamily
+                    )
                 }
                 TextButton(onClick = onPdf, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (isArabic) "📑 تصدير PDF" else "📑 Export PDF", color = Color.White)
+                    Text(
+                        if (isArabic) "تصدير PDF" else "Export PDF",
+                        color = palette.textPrimary,
+                        fontFamily = palette.fontFamily
+                    )
                 }
                 TextButton(onClick = onPrint, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (isArabic) "🖨️ طباعة مباشرة" else "🖨️ Print Report", color = Color.White)
+                    Text(
+                        if (isArabic) "طباعة مباشرة" else "Print Report",
+                        color = palette.textPrimary,
+                        fontFamily = palette.fontFamily
+                    )
                 }
             }
         },
         confirmButton = {
             TextButton(onClick = onDismiss) {
-                Text(if (isArabic) "إغلاق" else "Close", color = ViewerMuted)
+                Text(
+                    if (isArabic) "إغلاق" else "Close",
+                    color = palette.textMuted,
+                    fontFamily = palette.fontFamily
+                )
             }
         }
     )
@@ -799,6 +1081,10 @@ private fun formatReportKey(key: String, isArabic: Boolean): String {
             "amount" -> return "المبلغ"
             "weight" -> return "الوزن"
             "karat", "gold_karat" -> return "العيار"
+            "sale_number", "invoice_number" -> return "رقم الفاتورة"
+            "customer_name" -> return "العميل"
+            "customer_phone" -> return "هاتف العميل"
+            "subtotal" -> return "المجموع الفرعي"
             "net_revenue_usd" -> return "صافي الإيرادات (USD)"
             "total_refunds_usd" -> return "إجمالي المرتجعات (USD)"
         }
@@ -814,7 +1100,7 @@ private fun formatReportValue(value: String, key: String, isArabic: Boolean): St
     if (lower.contains("weight")) {
         value.toDoubleOrNull()?.let { return String.format(Locale.US, "%.3f g", it) }
     }
-    if (lower.contains("amount") || lower.contains("revenue") || lower.contains("total") || lower.contains("price")) {
+    if (lower.contains("amount") || lower.contains("revenue") || lower.contains("total") || lower.contains("price") || lower.contains("subtotal")) {
         value.toDoubleOrNull()?.let { return String.format(Locale.US, "%,.2f", it) }
     }
     return value
