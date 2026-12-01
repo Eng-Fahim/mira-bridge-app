@@ -857,107 +857,64 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         }
     }
 
-    private fun fetchCompleteBranchCatalogFromServer(
+        private fun fetchCompleteBranchCatalogFromServer(
         client: MiraApiClient,
         cache: MiraLocalItemCache,
         branchId: Int
     ): List<CatalogJewelryItem> {
         val merged = LinkedHashMap<String, CatalogJewelryItem>()
+        val rawBatch = JSONArray()
+        val seenIds = HashSet<String>()
+        var page = 1
 
-        fun absorbRawJsonObject(rawObj: JSONObject) {
-            val parsed = parseCatalogJsonObject(rawObj, branchId) ?: return
-            val key = buildCanonicalItemKey(parsed)
-            if (key.isEmpty()) return
-            merged[key] = parsed
-            runCatching { cache.cacheItem(rawObj) }
-        }
+        while (page <= 100) {
+            val endpoint = "/branches/$branchId/inventory/items?page=$page&per_page=200"
+            val resp = runCatching { client.getWithAuth(endpoint) }.getOrNull()
+            if (resp == null || !resp.isSuccess || resp.data == null) break
 
-        // المسار أ: استدعاء دوال MiraApiClient المعرّفة في التطبيق
-        val candidateCalls = listOf(
-            "getBranchInventory" to arrayOf<Any>(branchId),
-            "getMyBranchInventoryItems" to arrayOf<Any>(""),
-            "getInventoryExpectedCatalog" to arrayOf<Any>(branchId, "")
-        )
-        for ((methodName, args) in candidateCalls) {
-            val method = client.javaClass.methods.firstOrNull {
-                it.name == methodName && it.parameterTypes.size == args.size
-            } ?: continue
+            val arr = extractItemsArrayFromRoot(resp.data) ?: break
+            if (arr.length() == 0) break
 
-            val resp = runCatching { method.invoke(client, *args) }.getOrNull() ?: continue
-            val dataObj = runCatching {
-                val dField = resp.javaClass.fields.firstOrNull { it.name == "data" }
-                dField?.get(resp) as? JSONObject
-            }.getOrNull() ?: continue
-
-            val arr = extractItemsArrayFromRoot(dataObj)
-            if (arr != null && arr.length() > 0) {
-                for (i in 0 until arr.length()) {
-                    arr.optJSONObject(i)?.let { absorbRawJsonObject(it) }
-                }
-            }
-        }
-
-        // المسار ب: جلب جميع الصفحات من REST API دون التوقف عند أول 50 صفاً
-        val baseUrl = resolveServerBaseUrl(client).trimEnd('/')
-        val token = resolveAuthToken(client)
-        if (baseUrl.isNotBlank()) {
-            val endpointTemplates = listOf(
-                "$baseUrl/api/v1/items?branch_id=$branchId&per_page=500&limit=500&page=%d",
-                "$baseUrl/api/v1/inventory/items?branch_id=$branchId&per_page=500&limit=500&page=%d",
-                "$baseUrl/api/v1/jewelry-items?branch_id=$branchId&per_page=500&limit=500&page=%d"
-            )
-
-            for (template in endpointTemplates) {
-                val seenInEndpoint = HashSet<String>()
-                var page = 1
-                var gotAnyPage = false
-
-                while (page <= 50) {
-                    val url = String.format(Locale.US, template, page)
-                    val (code, root) = executeAuthenticatedGet(url, token)
-                    if (code !in 200..299 || root == null) break
-
-                    val arr = extractItemsArrayFromRoot(root) ?: break
-                    if (arr.length() == 0) break
-
-                    gotAnyPage = true
-                    var newItemsAddedInThisPage = 0
-
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        val rowFingerprint = "${obj.optInt("id", 0)}_${safeJsonString(obj, "rfid_epc", "serial_number", "gtin13")}"
-                        if (seenInEndpoint.add(rowFingerprint)) {
-                            newItemsAddedInThisPage++
-                        }
-                        absorbRawJsonObject(obj)
-                    }
-
-                    // حماية ضد السيرفرات التي تتجاهل ?page=2 وتعيد نفس الصفحة الأولى
-                    if (newItemsAddedInThisPage == 0) break
-
-                    // قراءة معلومات الترقيم من meta أو pagination أو data أو root
-                    val metaObj = root.optJSONObject("meta")
-                        ?: root.optJSONObject("pagination")
-                        ?: root.optJSONObject("data")?.optJSONObject("meta")
-                        ?: root.optJSONObject("data")?.optJSONObject("pagination")
-                        ?: root.optJSONObject("data")
-                        ?: root
-
-                    val lastPage = metaObj.optInt("last_page", metaObj.optInt("total_pages", -1))
-                    val totalRows = metaObj.optInt("total", metaObj.optInt("total_items", -1))
-
-                    if (lastPage > 0 && page >= lastPage) break
-                    if (totalRows > 0 && seenInEndpoint.size >= totalRows) break
-
-                    page++
+            var addedInPage = 0
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (!obj.has("branch_id") || obj.isNull("branch_id") || obj.optInt("branch_id", 0) <= 0) {
+                    obj.put("branch_id", branchId)
                 }
 
-                if (gotAnyPage) break
+                val dedup = "${obj.optInt("id", 0)}_${safeJsonString(obj, "rfid_epc", "serial_number", "gtin13")}"
+                if (seenIds.add(dedup)) {
+                    addedInPage++
+                    rawBatch.put(obj)
+                }
+
+                val parsed = parseCatalogJsonObject(obj, branchId) ?: continue
+                val key = buildCanonicalItemKey(parsed)
+                if (key.isNotEmpty()) {
+                    merged[key] = parsed
+                }
             }
+
+            if (addedInPage == 0) break
+
+            val metaObj = resp.data.optJSONObject("meta")
+                ?: resp.data.optJSONObject("pagination")
+                ?: resp.data
+            val lastPage = metaObj.optInt("last_page", metaObj.optInt("total_pages", -1))
+            val totalRows = metaObj.optInt("total", metaObj.optInt("total_items", -1))
+
+            if (lastPage > 0 && page >= lastPage) break
+            if (totalRows > 0 && seenIds.size >= totalRows) break
+            page++
+        }
+
+        if (rawBatch.length() > 0) {
+            runCatching { cache.cacheAllItems(rawBatch) }
         }
 
         return ArrayList(merged.values)
     }
+
 
     private fun extractItemsArrayFromRoot(root: JSONObject): JSONArray? {
         val dataNode = root.optJSONObject("data")
