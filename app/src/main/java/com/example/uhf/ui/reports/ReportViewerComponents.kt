@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.uhf.R
 import com.example.uhf.charts.ReportChartGenerator
 import com.example.uhf.model.ReportModels
 import org.json.JSONArray
@@ -43,14 +44,6 @@ private val ViewerGold = androidx.compose.ui.graphics.Color(0xFFD4AF37)
 private val ViewerEmerald = androidx.compose.ui.graphics.Color(0xFF10B981)
 private val ViewerMuted = androidx.compose.ui.graphics.Color(0xFF94A3B8)
 
-data class AdvancedContextInputs(
-    val users: List<ReportModels.UserInfo> = emptyList(),
-    val gates: List<ReportModels.GateInfo> = emptyList(),
-    val selectedUserId: Int? = null,
-    val selectedGateId: Int? = null,
-    val serialNumber: String = ""
-)
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReportViewerDialog(
@@ -58,6 +51,7 @@ fun ReportViewerDialog(
     advancedInputs: AdvancedContextInputs,
     isArabic: Boolean,
     onDismiss: () -> Unit,
+    onScanSerialClick: () -> Unit,
     onApplyFilters: (
         fromDate: String,
         toDate: String,
@@ -93,10 +87,6 @@ fun ReportViewerDialog(
 
     var userMenuExpanded by remember { mutableStateOf(false) }
     var gateMenuExpanded by remember { mutableStateOf(false) }
-
-    fun openDateDialog(currentIso: String, onPicked: (String) -> Unit) {
-        showSystemDatePicker(context, currentIso, onPicked)
-    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -155,17 +145,17 @@ fun ReportViewerDialog(
                             label = if (isArabic) "من تاريخ" else "From Date",
                             value = fromDate,
                             modifier = Modifier.weight(1f),
-                            onClick = { openDateDialog(fromDate) { fromDate = it } }
+                            onClick = { showSystemDatePicker(context, fromDate) { fromDate = it } }
                         )
                         DateSelectorField(
                             label = if (isArabic) "إلى تاريخ" else "To Date",
                             value = toDate,
                             modifier = Modifier.weight(1f),
-                            onClick = { openDateDialog(toDate) { toDate = it } }
+                            onClick = { showSystemDatePicker(context, toDate) { toDate = it } }
                         )
                     }
 
-                    // حقول خاصة بتقرير user_timeline
+                    // اختيار المستخدم الحقيقي لتقرير user_timeline
                     if (viewer.type == "user_timeline") {
                         val currentUser = advancedInputs.users.firstOrNull { it.id == selectedUserId }
                         ExposedDropdownMenuBox(
@@ -220,7 +210,7 @@ fun ReportViewerDialog(
                         }
                     }
 
-                    // حقول خاصة بتقرير gate_security_index
+                    // اختيار البوابة الحقيقي لتقرير gate_security_index
                     if (viewer.type == "gate_security_index") {
                         val currentGate = advancedInputs.gates.firstOrNull { it.id == selectedGateId }
                         ExposedDropdownMenuBox(
@@ -287,37 +277,60 @@ fun ReportViewerDialog(
                         }
                     }
 
-                    // حقل الرقم التسلسلي الخاص بتقرير item_passport
+                    // حقل الرقم التسلسلي + زر المسح السريع لتقرير item_passport
                     if (viewer.type == "item_passport") {
-                        OutlinedTextField(
-                            value = serialNumber,
-                            onValueChange = { serialNumber = it },
-                            singleLine = true,
-                            label = {
-                                Text(
-                                    if (isArabic) "الرقم التسلسلي للقطعة (Serial / RFID)" else "Item Serial Number",
-                                    fontSize = 11.sp
-                                )
-                            },
-                            placeholder = {
-                                Text(
-                                    if (isArabic) "مثال: MR-24K-00129" else "e.g. MR-24K-00129",
-                                    color = ViewerMuted,
-                                    fontSize = 12.sp
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, tint = ViewerGold)
-                            },
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = ViewerGold,
-                                unfocusedBorderColor = ViewerBorder,
-                                focusedTextColor = androidx.compose.ui.graphics.Color.White,
-                                unfocusedTextColor = androidx.compose.ui.graphics.Color.White,
-                                cursorColor = ViewerGold
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = serialNumber,
+                                onValueChange = { serialNumber = it },
+                                singleLine = true,
+                                label = {
+                                    Text(
+                                        if (isArabic) "الرقم التسلسلي للقطعة (Serial / RFID)" else "Item Serial Number",
+                                        fontSize = 11.sp
+                                    )
+                                },
+                                placeholder = {
+                                    Text(
+                                        if (isArabic) "مثال: MR-24K-00129" else "e.g. MR-24K-00129",
+                                        color = ViewerMuted,
+                                        fontSize = 12.sp
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, tint = ViewerGold)
+                                },
+                                modifier = Modifier.weight(1f),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = ViewerGold,
+                                    unfocusedBorderColor = ViewerBorder,
+                                    focusedTextColor = androidx.compose.ui.graphics.Color.White,
+                                    unfocusedTextColor = androidx.compose.ui.graphics.Color.White,
+                                    cursorColor = ViewerGold
+                                )
                             )
-                        )
+                            Surface(
+                                modifier = Modifier
+                                    .size(54.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable(onClick = onScanSerialClick),
+                                shape = RoundedCornerShape(12.dp),
+                                color = ViewerGold.copy(alpha = 0.16f),
+                                border = BorderStroke(1.dp, ViewerGold)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Rfid,
+                                        contentDescription = if (isArabic) "مسح سريع" else "Quick Scan",
+                                        tint = ViewerGold
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     if (showFilterInputs) {
