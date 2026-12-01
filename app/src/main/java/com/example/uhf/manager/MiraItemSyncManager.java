@@ -146,7 +146,7 @@ public class MiraItemSyncManager {
                 }
 
                 if (collectedItems.length() > 0) {
-                    itemCache.cacheAllItems(collectedItems);
+                itemCache.replaceBranchItems(branchId, collectedItems);
                 }
                 itemCache.updateLastSyncTime();
 
