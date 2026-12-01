@@ -17,7 +17,7 @@ import com.example.uhf.fragment.MiraIdentityStudioFragment;
 import com.example.uhf.fragment.MiraInventoryDashboardFragment;
 import com.example.uhf.fragment.MiraPosFragment;
 import com.example.uhf.fragment.MiraProfileFragment;
-import com.example.uhf.fragment.MiraReportsProFragment;
+import com.example.uhf.fragment.MiraReportsHostFragment;
 import com.example.uhf.fragment.MiraSalesHistoryFragment;
 import com.example.uhf.fragment.MiraScrapGoldBuyFragment;
 import com.example.uhf.fragment.MiraSecureGateFragment;
@@ -102,7 +102,7 @@ public class DashboardUIBuilder {
             addButton(gridContainer, "سجل المبيعات", R.drawable.ic_sales_history, new MiraSalesHistoryFragment(), "SalesHistory", listener);
         }
         if (permissions.canViewReports()) {
-            addButton(gridContainer, "التقارير", R.drawable.ic_reports, new MiraReportsProFragment(), NavigationManager.TAG_REPORTS, listener);
+            addButton(gridContainer, "التقارير", R.drawable.ic_reports, new MiraReportsHostFragment(), NavigationManager.TAG_REPORTS, listener);
         }
         if (permissions.canViewGoldRates()) {
             addButton(gridContainer, "أسعار الذهب", R.drawable.ic_reports, new MiraGoldCurrencyFragment(), "GoldRates", listener);
