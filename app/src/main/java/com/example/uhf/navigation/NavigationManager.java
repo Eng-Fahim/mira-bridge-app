@@ -428,7 +428,7 @@ public Fragment createFragmentByTag(@Nullable String tag) {
         case TAG_IDENTITY_STUDIO:   return new MiraIdentityStudioFragment();
         case TAG_RADAR:             return new MiraUHFRadarLocationFragment();
         case TAG_GATES:             return new MiraSecureGateFragment();
-        case TAG_REPORTS:           return new MiraReportsProFragment();
+        case TAG_REPORTS:           return new MiraReportsHostFragment();
         case TAG_ACCOUNTING:        return new MiraAccountingFragment();
         case TAG_ADMIN_HUB:         return new MiraAdminHubFragment();
         case TAG_SALES_HISTORY:     return new MiraSalesHistoryFragment();
