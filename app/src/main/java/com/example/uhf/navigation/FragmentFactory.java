@@ -19,7 +19,7 @@ public class FragmentFactory {
             case "IdentityStudio": return new MiraIdentityStudioFragment();
             case "Radar": return new MiraUHFRadarLocationFragment();
             case "SecureGate": return new MiraSecureGateFragment();
-            case "Reports": return new MiraReportsProFragment();
+            case "Reports": return new MiraReportsHostFragment();
             case "Accounting": return new MiraAccountingFragment();
             case "AdminHub": return new MiraAdminHubFragment();
             case "SalesHistory": return new MiraSalesHistoryFragment();
