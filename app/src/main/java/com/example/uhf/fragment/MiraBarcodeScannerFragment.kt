@@ -280,7 +280,7 @@ class MiraBarcodeScannerFragment : Fragment() {
 
         try {
             isArabic = "ar".equals(Locale.getDefault().language, ignoreCase = true)
-            orgProfile = MiraOrgProfileManager.getInstance(requireConotext().applicationContext)
+            orgProfile = MiraOrgProfileManager.getInstance(requireContext().applicationContext)
 
             previewView = view.findViewById(R.id.previewView)
             scannerOverlay = view.findViewById(R.id.scannerOverlay)
