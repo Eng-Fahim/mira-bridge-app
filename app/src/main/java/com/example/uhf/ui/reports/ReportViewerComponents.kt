@@ -1,10 +1,13 @@
 package com.example.uhf.ui.reports
 
+import android.app.DatePickerDialog
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -20,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -36,24 +40,63 @@ private val ViewerBg = androidx.compose.ui.graphics.Color(0xFF0A101D)
 private val ViewerCard = androidx.compose.ui.graphics.Color(0xFF121C31)
 private val ViewerBorder = androidx.compose.ui.graphics.Color(0xFF1E2D4D)
 private val ViewerGold = androidx.compose.ui.graphics.Color(0xFFD4AF37)
+private val ViewerEmerald = androidx.compose.ui.graphics.Color(0xFF10B981)
 private val ViewerMuted = androidx.compose.ui.graphics.Color(0xFF94A3B8)
 
+data class AdvancedContextInputs(
+    val users: List<ReportModels.UserInfo> = emptyList(),
+    val gates: List<ReportModels.GateInfo> = emptyList(),
+    val selectedUserId: Int? = null,
+    val selectedGateId: Int? = null,
+    val serialNumber: String = ""
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReportViewerDialog(
     viewer: ActiveReportViewer,
+    advancedInputs: AdvancedContextInputs,
     isArabic: Boolean,
     onDismiss: () -> Unit,
-    onApplyFilters: (fromDate: String, toDate: String, search: String, f1: String, f2: String) -> Unit,
+    onApplyFilters: (
+        fromDate: String,
+        toDate: String,
+        search: String,
+        f1: String,
+        f2: String,
+        userId: Int?,
+        gateId: Int?,
+        serialNumber: String
+    ) -> Unit,
     onExportCsv: () -> Unit,
     onExportPdf: () -> Unit,
     onPrint: () -> Unit
 ) {
+    val context = LocalContext.current
+
     var fromDate by remember(viewer.type, viewer.fromDate) { mutableStateOf(viewer.fromDate) }
     var toDate by remember(viewer.type, viewer.toDate) { mutableStateOf(viewer.toDate) }
     var search by remember(viewer.type, viewer.searchFilter) { mutableStateOf(viewer.searchFilter) }
     var filter1 by remember(viewer.type, viewer.filter1) { mutableStateOf(viewer.filter1) }
     var filter2 by remember(viewer.type, viewer.filter2) { mutableStateOf(viewer.filter2) }
     var showFilterInputs by remember { mutableStateOf(false) }
+
+    var selectedUserId by remember(viewer.type, advancedInputs.selectedUserId) {
+        mutableStateOf(advancedInputs.selectedUserId)
+    }
+    var selectedGateId by remember(viewer.type, advancedInputs.selectedGateId) {
+        mutableStateOf(advancedInputs.selectedGateId)
+    }
+    var serialNumber by remember(viewer.type, advancedInputs.serialNumber) {
+        mutableStateOf(advancedInputs.serialNumber)
+    }
+
+    var userMenuExpanded by remember { mutableStateOf(false) }
+    var gateMenuExpanded by remember { mutableStateOf(false) }
+
+    fun openDateDialog(currentIso: String, onPicked: (String) -> Unit) {
+        showSystemDatePicker(context, currentIso, onPicked)
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -85,7 +128,7 @@ fun ReportViewerDialog(
                             Icon(Icons.Outlined.Print, contentDescription = null, tint = ViewerGold)
                         }
                         IconButton(onClick = onExportCsv) {
-                            Icon(Icons.Outlined.TableChart, contentDescription = null, tint = androidx.compose.ui.graphics.Color(0xFF10B981))
+                            Icon(Icons.Outlined.TableChart, contentDescription = null, tint = ViewerEmerald)
                         }
                         IconButton(onClick = onExportPdf) {
                             Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, tint = androidx.compose.ui.graphics.Color(0xFFF59E0B))
@@ -96,41 +139,183 @@ fun ReportViewerDialog(
                     }
                 }
 
-                // شريط التاريخ والبحث والتطبيق
+                // شريط الفلاتر والتاريخ والحقول الخاصة بكل تقرير متقدم
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    // حقول التاريخ مع DatePickerDialog
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        OutlinedTextField(
+                        DateSelectorField(
+                            label = if (isArabic) "من تاريخ" else "From Date",
                             value = fromDate,
-                            onValueChange = { fromDate = it },
-                            label = { Text(if (isArabic) "من تاريخ" else "From", fontSize = 11.sp) },
-                            singleLine = true,
                             modifier = Modifier.weight(1f),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = ViewerGold,
-                                unfocusedBorderColor = ViewerBorder,
-                                focusedTextColor = androidx.compose.ui.graphics.Color.White,
-                                unfocusedTextColor = androidx.compose.ui.graphics.Color.White
-                            )
+                            onClick = { openDateDialog(fromDate) { fromDate = it } }
                         )
-                        OutlinedTextField(
+                        DateSelectorField(
+                            label = if (isArabic) "إلى تاريخ" else "To Date",
                             value = toDate,
-                            onValueChange = { toDate = it },
-                            label = { Text(if (isArabic) "إلى تاريخ" else "To", fontSize = 11.sp) },
-                            singleLine = true,
                             modifier = Modifier.weight(1f),
+                            onClick = { openDateDialog(toDate) { toDate = it } }
+                        )
+                    }
+
+                    // حقول خاصة بتقرير user_timeline
+                    if (viewer.type == "user_timeline") {
+                        val currentUser = advancedInputs.users.firstOrNull { it.id == selectedUserId }
+                        ExposedDropdownMenuBox(
+                            expanded = userMenuExpanded,
+                            onExpandedChange = { userMenuExpanded = !userMenuExpanded },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            OutlinedTextField(
+                                value = currentUser?.let { "👤 ${it.name} (@${it.username})" }
+                                    ?: (if (isArabic) "اختر المستخدم..." else "Select User..."),
+                                onValueChange = {},
+                                readOnly = true,
+                                label = {
+                                    Text(
+                                        if (isArabic) "المستخدم (تايم لاين)" else "User (Timeline)",
+                                        fontSize = 11.sp
+                                    )
+                                },
+                                trailingIcon = {
+                                    ExposedDropdownMenuDefaults.TrailingIcon(expanded = userMenuExpanded)
+                                },
+                                modifier = Modifier
+                                    .menuAnchor()
+                                    .fillMaxWidth(),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = ViewerGold,
+                                    unfocusedBorderColor = ViewerBorder,
+                                    focusedTextColor = androidx.compose.ui.graphics.Color.White,
+                                    unfocusedTextColor = androidx.compose.ui.graphics.Color.White
+                                )
+                            )
+                            ExposedDropdownMenu(
+                                expanded = userMenuExpanded,
+                                onDismissRequest = { userMenuExpanded = false },
+                                modifier = Modifier.background(ViewerCard)
+                            ) {
+                                advancedInputs.users.forEach { user ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = "👤 ${user.name} (@${user.username})",
+                                                color = androidx.compose.ui.graphics.Color.White
+                                            )
+                                        },
+                                        onClick = {
+                                            selectedUserId = user.id
+                                            userMenuExpanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // حقول خاصة بتقرير gate_security_index
+                    if (viewer.type == "gate_security_index") {
+                        val currentGate = advancedInputs.gates.firstOrNull { it.id == selectedGateId }
+                        ExposedDropdownMenuBox(
+                            expanded = gateMenuExpanded,
+                            onExpandedChange = { gateMenuExpanded = !gateMenuExpanded },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            OutlinedTextField(
+                                value = currentGate?.let { "🚪 ${it.name} (${it.gateId})" }
+                                    ?: (if (isArabic) "🚪 كل البوابات" else "🚪 All Gates"),
+                                onValueChange = {},
+                                readOnly = true,
+                                label = {
+                                    Text(
+                                        if (isArabic) "البوابة الأمنية" else "Security Gate",
+                                        fontSize = 11.sp
+                                    )
+                                },
+                                trailingIcon = {
+                                    ExposedDropdownMenuDefaults.TrailingIcon(expanded = gateMenuExpanded)
+                                },
+                                modifier = Modifier
+                                    .menuAnchor()
+                                    .fillMaxWidth(),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = ViewerGold,
+                                    unfocusedBorderColor = ViewerBorder,
+                                    focusedTextColor = androidx.compose.ui.graphics.Color.White,
+                                    unfocusedTextColor = androidx.compose.ui.graphics.Color.White
+                                )
+                            )
+                            ExposedDropdownMenu(
+                                expanded = gateMenuExpanded,
+                                onDismissRequest = { gateMenuExpanded = false },
+                                modifier = Modifier.background(ViewerCard)
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (isArabic) "🚪 كل البوابات" else "🚪 All Gates",
+                                            color = ViewerGold
+                                        )
+                                    },
+                                    onClick = {
+                                        selectedGateId = null
+                                        gateMenuExpanded = false
+                                    }
+                                )
+                                advancedInputs.gates.forEach { gate ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = "🚪 ${gate.name} (${gate.gateId})",
+                                                color = androidx.compose.ui.graphics.Color.White
+                                            )
+                                        },
+                                        onClick = {
+                                            selectedGateId = gate.id
+                                            gateMenuExpanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // حقل الرقم التسلسلي الخاص بتقرير item_passport
+                    if (viewer.type == "item_passport") {
+                        OutlinedTextField(
+                            value = serialNumber,
+                            onValueChange = { serialNumber = it },
+                            singleLine = true,
+                            label = {
+                                Text(
+                                    if (isArabic) "الرقم التسلسلي للقطعة (Serial / RFID)" else "Item Serial Number",
+                                    fontSize = 11.sp
+                                )
+                            },
+                            placeholder = {
+                                Text(
+                                    if (isArabic) "مثال: MR-24K-00129" else "e.g. MR-24K-00129",
+                                    color = ViewerMuted,
+                                    fontSize = 12.sp
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, tint = ViewerGold)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = ViewerGold,
                                 unfocusedBorderColor = ViewerBorder,
                                 focusedTextColor = androidx.compose.ui.graphics.Color.White,
-                                unfocusedTextColor = androidx.compose.ui.graphics.Color.White
+                                unfocusedTextColor = androidx.compose.ui.graphics.Color.White,
+                                cursorColor = ViewerGold
                             )
                         )
                     }
@@ -193,7 +378,18 @@ fun ReportViewerDialog(
                             Text(if (isArabic) "فلترة" else "Filter", color = androidx.compose.ui.graphics.Color.White, fontSize = 13.sp)
                         }
                         Button(
-                            onClick = { onApplyFilters(fromDate, toDate, search, filter1, filter2) },
+                            onClick = {
+                                onApplyFilters(
+                                    fromDate,
+                                    toDate,
+                                    search,
+                                    filter1,
+                                    filter2,
+                                    selectedUserId,
+                                    selectedGateId,
+                                    serialNumber.trim()
+                                )
+                            },
                             colors = ButtonDefaults.buttonColors(containerColor = ViewerGold, contentColor = ViewerBg),
                             modifier = Modifier.weight(1.4f)
                         ) {
@@ -312,6 +508,78 @@ fun ReportViewerDialog(
             }
         }
     }
+}
+
+@Composable
+private fun DateSelectorField(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(12.dp),
+        color = ViewerCard,
+        border = BorderStroke(1.dp, ViewerBorder)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column {
+                Text(text = label, color = ViewerMuted, fontSize = 11.sp)
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = value.ifBlank { "----/--/--" },
+                    color = androidx.compose.ui.graphics.Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            Icon(
+                imageVector = Icons.Outlined.CalendarMonth,
+                contentDescription = label,
+                tint = ViewerGold,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+    }
+}
+
+private fun showSystemDatePicker(
+    context: Context,
+    initialIsoDate: String,
+    onDateSelected: (String) -> Unit
+) {
+    val cal = Calendar.getInstance()
+    val parts = initialIsoDate.split("-")
+    if (parts.size == 3) {
+        val y = parts[0].toIntOrNull()
+        val m = parts[1].toIntOrNull()
+        val d = parts[2].toIntOrNull()
+        if (y != null && m != null && d != null && m in 1..12 && d in 1..31) {
+            cal.set(Calendar.YEAR, y)
+            cal.set(Calendar.MONTH, m - 1)
+            cal.set(Calendar.DAY_OF_MONTH, d)
+        }
+    }
+
+    DatePickerDialog(
+        context,
+        { _, year, month, dayOfMonth ->
+            val formatted = String.format(Locale.US, "%04d-%02d-%02d", year, month + 1, dayOfMonth)
+            onDateSelected(formatted)
+        },
+        cal.get(Calendar.YEAR),
+        cal.get(Calendar.MONTH),
+        cal.get(Calendar.DAY_OF_MONTH)
+    ).show()
 }
 
 @Composable
