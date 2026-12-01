@@ -137,33 +137,33 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     private volatile boolean navigationLocked = false;
     private volatile boolean justUnlockedWithBiometric = false;
     private boolean isArabic = true;
-    private final MiraOrgProfileManager.OnProfileChangedListener orgProfileListener =this::updateAppTitle;
+    private final MiraOrgProfileManager.OnProfileChangedListener orgProfileListener = this::updateAppTitle;
     private final PermissionManager.OnPermissionsChangedListener permissionsListener = () -> {
-    mainHandler.post(() -> {
-        if (!isActivityAlive()) return;
+        mainHandler.post(() -> {
+            if (!isActivityAlive()) return;
 
-        // 1. إعادة رسم الشريط السفلي، القائمة العلوية، والتولبار الثانوي فوراً
-        refreshAllPermissionsUI();
+            // 1. إعادة رسم الشريط السفلي، القائمة العلوية، والتولبار الثانوي فوراً
+            refreshAllPermissionsUI();
 
-        // 2. إذا كان الموظف يقف حالياً داخل شاشة تم سحب صلاحيتها -> أخرجه منها فوراً
-        String currentTag = getCurrentFragmentTag();
-        if (permissionManager != null
-                && currentTag != null
-                && !permissionManager.canAccessFragment(currentTag)) {
+            // 2. إذا كان الموظف يقف حالياً داخل شاشة تم سحب صلاحيتها -> أخرجه منها فوراً
+            String currentTag = getCurrentFragmentTag();
+            if (permissionManager != null
+                    && currentTag != null
+                    && !permissionManager.canAccessFragment(currentTag)) {
+                Toast.makeText(this,
+                        isArabic ? "⚠️ تم سحب صلاحية الوصول لهذه الشاشة"
+                                : "⚠️ Access to this screen has been revoked",
+                        Toast.LENGTH_LONG).show();
+                navigateByRole();
+                return;
+            }
+
             Toast.makeText(this,
-                    isArabic ? "⚠️ تم سحب صلاحية الوصول لهذه الشاشة"
-                             : "⚠️ Access to this screen has been revoked",
-                    Toast.LENGTH_LONG).show();
-            navigateByRole();
-            return;
-        }
-
-        Toast.makeText(this,
-                isArabic ? "🔄 تم تحديث صلاحياتك تلقائياً"
-                         : "🔄 Permissions updated live",
-                Toast.LENGTH_SHORT).show();
-    });
-};
+                    isArabic ? "🔄 تم تحديث صلاحياتك تلقائياً"
+                            : "🔄 Permissions updated live",
+                    Toast.LENGTH_SHORT).show();
+        });
+    };
 
     private MiraPosFragment activePOSFragment = null;
     private MiraIdentityStudioFragment activeEncodingFragment = null;
@@ -173,7 +173,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     public int selectIndex = -1;
     public ArrayList<UHFTAGInfo> tagList = new ArrayList<>();
     public boolean loopFlag = false;
-    
 
     private boolean lastKeyboardState = false;
 
@@ -349,7 +348,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                 updateToolbarTitle();
                 com.example.uhf.manager.TopToolbarStyler.apply(this);
 
-
                 // ⚡ الضغط المطول يفتح شاشة الترخيص
                 toolbar.setOnLongClickListener(v -> {
                     try {
@@ -379,7 +377,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             branchesManager = MiraBranchesManager.getInstance(getApplicationContext());
             permissionManager = PermissionManager.getInstance(getApplicationContext());
             permissionManager.addListener(permissionsListener);
-
 
             navigationManager = new NavigationManager(
                     getSupportFragmentManager(),
@@ -781,7 +778,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             secondaryToolbarManager.setMenuForTag(tag);
             com.example.uhf.manager.TopToolbarStyler.tintMenuIcons(secondaryToolbarManager.getCurrentMenu());
 
-
             Menu menu = secondaryToolbarManager.getCurrentMenu();
             if (menu != null) {
                 applyToolbarMenuPermissions(menu);
@@ -896,6 +892,7 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                     .show();
         }, 1500);
     }
+
     // ═══════════════════════════════════════════════════════
     //  Keyboard Behavior
     // ═══════════════════════════════════════════════════════
@@ -1052,7 +1049,7 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         transferCountHandler.removeCallbacks(transferRefreshRunnable);
     }
 
-        private boolean isGateSecurityExempt() {
+    private boolean isGateSecurityExempt() {
         return permissionManager != null
                 && (permissionManager.isGateSecurity() || permissionManager.isSecurity());
     }
@@ -1088,7 +1085,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         }
     }
 
-
     private void showAutoLockDialog() {
         if (!isActivityAlive() || sessionManager == null) return;
 
@@ -1111,7 +1107,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                             sessionManager.touchActivity();
                         }
                     }
-
 
                     @Override
                     public void onLogoutRequested() {
@@ -1192,7 +1187,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             Log.w(TAG, "Error stopping scan in onPause: " + e.getMessage());
         }
     }
-
 
     @Override
     public void onConfigurationChanged(@NonNull Configuration newConfig) {
@@ -1352,6 +1346,50 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         }
     }
 
+    public void openReportsComposeScreen() {
+        try {
+            if (!isActivityAlive()) return;
+            ViewGroup rootView = findViewById(android.R.id.content);
+            if (rootView == null) return;
+
+            final String overlayTag = "mira_reports_compose_overlay";
+            View existing = rootView.findViewWithTag(overlayTag);
+            if (existing != null) {
+                rootView.removeView(existing);
+            }
+
+            ComposeView composeView = new ComposeView(this);
+            composeView.setTag(overlayTag);
+            composeView.setLayoutParams(new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+            ));
+
+            composeView.setContent(() -> {
+                MiraReportsProScreenKt.MiraReportsProScreen(
+                        isArabic,
+                        () -> {
+                            mainHandler.post(() -> {
+                                View v = rootView.findViewWithTag(overlayTag);
+                                if (v != null) {
+                                    rootView.removeView(v);
+                                }
+                            });
+                            return kotlin.Unit.INSTANCE;
+                        }
+                );
+                return kotlin.Unit.INSTANCE;
+            });
+
+            rootView.addView(composeView);
+        } catch (Throwable e) {
+            Log.e(TAG, "openReportsComposeScreen error: " + e.getMessage(), e);
+            Toast.makeText(this,
+                    isArabic ? "تعذر فتح شاشة التقارير" : "Failed to open reports screen",
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
     // ═══════════════════════════════════════════════════════
     //  الأصوات
     // ═══════════════════════════════════════════════════════
@@ -1486,7 +1524,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         applyToolbarMenuPermissions(menu);
         com.example.uhf.manager.TopToolbarStyler.tintMenuIcons(menu);
 
-
         return true;
     }
 
@@ -1532,15 +1569,14 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
 
         setMenuVisible(menu, R.id.action_locator, pm.canViewRadar());
 
-        setMenuVisible(menu, R.id.action_accounting,       pm.canViewAccounting());
-        
+        setMenuVisible(menu, R.id.action_accounting, pm.canViewAccounting());
+
         setMenuVisible(menu, R.id.action_license_status,
                 pm.isAdmin() || pm.isManager());
 
         // [REMOVED-TO-WEB] الإعداد المحاسبي والعمليات الإدارية نُقلت إلى لوحة الويب
-       // setMenuVisible(menu, R.id.action_accounting_setup, false);
+        // setMenuVisible(menu, R.id.action_accounting_setup, false);
         setMenuVisible(menu, R.id.action_accounting, false);
-
 
         setMenuVisible(menu, R.id.action_export_data, pm.canExportReports());
     }
@@ -1601,7 +1637,7 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                         Toast.LENGTH_LONG).show();
             }
             return true;
-          } else if (id == R.id.action_accounting) {
+        } else if (id == R.id.action_accounting) {
             loadFragment(new MiraDashboardFragment(), NavigationManager.TAG_DASHBOARD);
             return true;
         } else if (id == R.id.action_device_status) {
@@ -2507,7 +2543,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                 permissionManager.removeListener(permissionsListener);
             }
 
-
             SessionMonitorManager.getInstance(this).stopMonitoring();
 
             clearActiveListeners();
@@ -2532,7 +2567,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
 
         super.onDestroy();
     }
-
 
     // ═══════════════════════════════════════════════════════
     //  التفاعل مع الكيبورد
@@ -2609,30 +2643,29 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             bottomNavManager.updateTransfersBadge(count);
         }
     }
-    
+
     private void syncPermissionsInBackground() {
-    new Thread(() -> {
-        try {
-            MiraApiClient api = MiraApiClient.getInstance(getApplicationContext());
-            // المسار الذي يعيد data.mobile_capabilities و permissions_version
-            MiraApiClient.ApiResponse res = api.getCurrentUser();
-            if (res != null && res.isSuccess && res.data != null && permissionManager != null) {
-                org.json.JSONObject root = res.data;
-                org.json.JSONObject data = root.optJSONObject("data");
-                String serverVer = data != null
-                        ? data.optString("permissions_version", "")
-                        : root.optString("permissions_version", "");
+        new Thread(() -> {
+            try {
+                MiraApiClient api = MiraApiClient.getInstance(getApplicationContext());
+                // المسار الذي يعيد data.mobile_capabilities و permissions_version
+                MiraApiClient.ApiResponse res = api.getCurrentUser();
+                if (res != null && res.isSuccess && res.data != null && permissionManager != null) {
+                    org.json.JSONObject root = res.data;
+                    org.json.JSONObject data = root.optJSONObject("data");
+                    String serverVer = data != null
+                            ? data.optString("permissions_version", "")
+                            : root.optString("permissions_version", "");
 
-                if (!serverVer.isEmpty() && permissionManager.needsRefresh(serverVer)) {
-                    permissionManager.applyFromServer(root, serverVer);
+                    if (!serverVer.isEmpty() && permissionManager.needsRefresh(serverVer)) {
+                        permissionManager.applyFromServer(root, serverVer);
+                    }
                 }
+            } catch (Exception e) {
+                Log.w(TAG, "syncPermissionsInBackground skipped: " + e.getMessage());
             }
-        } catch (Exception e) {
-            Log.w(TAG, "syncPermissionsInBackground skipped: " + e.getMessage());
-        }
-    }, "LivePermSync").start();
-}
-
+        }, "LivePermSync").start();
+    }
 
     private void saveTransfersCountLocally(int count) {
         try {
@@ -2654,4 +2687,4 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             return 0;
         }
     }
-    }
+}
