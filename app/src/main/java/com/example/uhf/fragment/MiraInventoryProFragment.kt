@@ -104,6 +104,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         private const val RECONCILE_THROTTLE_MS = 75L
         private const val TRIGGER_DEBOUNCE_MS = 180L
+        private const val DEFAULT_INVENTORY_POWER_DBM = 30
     }
 
     enum class AuditFilterTab { ALL, MATCHED, MISSING, UNREGISTERED }
@@ -147,7 +148,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         val rssi: Int,
         val readCount: Int,
         val tidVerified: Boolean,
-        val location: String
+        val location: String,
+        val lastSeenMs: Long = 0L
     )
 
     data class KaratSummary(
@@ -278,6 +280,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     private var isFinalizingState by mutableStateOf(false)
     private var hasRfidHardwareState by mutableStateOf(true)
     private var isRfidReadyState by mutableStateOf(false)
+    private var activePowerDbmState by mutableIntStateOf(DEFAULT_INVENTORY_POWER_DBM)
 
     private var expectedCountState by mutableIntStateOf(0)
     private var matchedCountState by mutableIntStateOf(0)
@@ -325,6 +328,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         val ctx = requireContext()
         val arabic = resolveIsArabic(ctx)
         isArabicUiState = arabic
+        activePowerDbmState = readControlledInventoryPower(ctx.applicationContext)
         val composeDir = if (arabic) LayoutDirection.Rtl else LayoutDirection.Ltr
 
         return ComposeView(ctx).apply {
@@ -354,6 +358,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         branchIdState = getActiveBranchId()
         branchNameState = branchesManager?.activeBranchDisplayName ?: "Main Branch"
+        activePowerDbmState = readControlledInventoryPower(ctx)
 
         hasRfidHardwareState = try {
             DeviceDetector.isRfidHardwareSupported()
@@ -442,6 +447,61 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
+    //  Power Control Authority (الشاشة هي المرجع الحاكم لقدرة الجرد)
+    // ═══════════════════════════════════════════════════════════════════
+
+    private fun readControlledInventoryPower(appCtx: Context): Int {
+        return try {
+            val settings = MiraReaderSettings.getInstance(appCtx)
+            val raw = settings.inventoryPowerDbm
+            if (raw > 0) raw else DEFAULT_INVENTORY_POWER_DBM
+        } catch (_: Exception) {
+            DEFAULT_INVENTORY_POWER_DBM
+        }
+    }
+
+    private fun applyControlledPowerToHardware(newPower: Int, persistAsInventoryAuthority: Boolean) {
+        val clamped = newPower.coerceIn(5, 33)
+        activePowerDbmState = clamped
+        val appCtx = getSafeAppContext() ?: return
+
+        try {
+            val settings = MiraReaderSettings.getInstance(appCtx)
+            if (savedPowerBeforeAudit <= 0) {
+                savedPowerBeforeAudit = settings.powerDbm.takeIf { it > 0 } ?: clamped
+            }
+            if (persistAsInventoryAuthority) {
+                settings.inventoryPowerDbm = clamped
+            }
+            settings.powerDbm = clamped
+        } catch (e: Exception) {
+            Log.w(TAG, "applyControlledPowerToHardware settings warning: ${e.message}")
+        }
+
+        if (!sdkExecutor.isShutdown) {
+            sdkExecutor.execute {
+                runCatching {
+                    rfidManager?.setPower(clamped)
+                    BaseTabFragmentActivity.getSharedReader()?.setPower(clamped)
+                }
+            }
+        }
+    }
+
+    private fun openInventoryPowerDialog() {
+        val dialogCtx = activity ?: context ?: return
+        val currentControlledPower = readControlledInventoryPower(dialogCtx.applicationContext)
+        activePowerDbmState = currentControlledPower
+
+        PosPowerSettingsDialog.show(dialogCtx, isArabicUiState) { selectedPower ->
+            applyControlledPowerToHardware(
+                newPower = selectedPower,
+                persistAsInventoryAuthority = true
+            )
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
     //  RFID Reader Setup & Hardware Trigger
     // ═══════════════════════════════════════════════════════════════════
 
@@ -483,24 +543,13 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         val appCtx = getSafeAppContext() ?: return
 
         try {
-            val settings = MiraReaderSettings.getInstance(appCtx)
-            if (savedPowerBeforeAudit <= 0) {
-                savedPowerBeforeAudit = settings.powerDbm
-            }
-            val inventoryPower = settings.inventoryPowerDbm.takeIf { it > 0 } ?: 30
-            settings.powerDbm = inventoryPower
+            val controlledPower = readControlledInventoryPower(appCtx)
+            applyControlledPowerToHardware(controlledPower, persistAsInventoryAuthority = false)
 
             manager.ensureReady(object : RFIDManager.ReadyCallback {
                 override fun onReady(reader: MiraIRFIDReader) {
                     safeRun { isRfidReadyState = true }
-                    if (!sdkExecutor.isShutdown) {
-                        sdkExecutor.execute {
-                            runCatching {
-                                manager.setPower(inventoryPower)
-                                BaseTabFragmentActivity.getSharedReader()?.setPower(inventoryPower)
-                            }
-                        }
-                    }
+                    applyControlledPowerToHardware(readControlledInventoryPower(appCtx), persistAsInventoryAuthority = false)
                 }
 
                 override fun onError(reason: String) {
@@ -513,15 +562,16 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     private fun restoreOriginalPower() {
-        if (savedPowerBeforeAudit <= 0 || sdkExecutor.isShutdown) return
-        val target = savedPowerBeforeAudit
+        val restoreTarget = savedPowerBeforeAudit
         savedPowerBeforeAudit = -1
+        if (restoreTarget <= 0 || sdkExecutor.isShutdown) return
+
         sdkExecutor.execute {
             try {
                 val appCtx = getSafeAppContext() ?: return@execute
-                MiraReaderSettings.getInstance(appCtx).powerDbm = target
-                rfidManager?.setPower(target)
-                BaseTabFragmentActivity.getSharedReader()?.setPower(target)
+                MiraReaderSettings.getInstance(appCtx).powerDbm = restoreTarget
+                rfidManager?.setPower(restoreTarget)
+                BaseTabFragmentActivity.getSharedReader()?.setPower(restoreTarget)
             } catch (_: Exception) {
             }
         }
@@ -554,19 +604,29 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         val manager = rfidManager ?: return
         if (isScanningState || sdkExecutor.isShutdown) return
 
+        val appCtx = getSafeAppContext()
+        val controlledPower = if (appCtx != null) {
+            readControlledInventoryPower(appCtx)
+        } else {
+            activePowerDbmState
+        }
+
         currentScanSegmentStartMs = System.currentTimeMillis()
         isScanningState = true
+        activePowerDbmState = controlledPower
 
         sdkExecutor.execute {
             try {
-                val appCtx = getSafeAppContext()
                 if (appCtx != null) {
                     val settings = MiraReaderSettings.getInstance(appCtx)
-                    val pwr = settings.inventoryPowerDbm.takeIf { it > 0 } ?: 30
-                    runCatching {
-                        manager.setPower(pwr)
-                        BaseTabFragmentActivity.getSharedReader()?.setPower(pwr)
+                    if (savedPowerBeforeAudit <= 0) {
+                        savedPowerBeforeAudit = settings.powerDbm.takeIf { it > 0 } ?: controlledPower
                     }
+                    settings.powerDbm = controlledPower
+                }
+                runCatching {
+                    manager.setPower(controlledPower)
+                    BaseTabFragmentActivity.getSharedReader()?.setPower(controlledPower)
                 }
                 if (manager.isScanning) {
                     runCatching { manager.stopScan() }
@@ -608,13 +668,16 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     private fun stopInventoryScan() {
+        val wasScanning = isScanningState
         if (currentScanSegmentStartMs > 0L) {
             accumulatedElapsedMs += (System.currentTimeMillis() - currentScanSegmentStartMs)
             currentScanSegmentStartMs = 0L
         }
         isScanningState = false
         tagRatePerSecState = 0
-        requestRecomputeImmediate()
+        if (wasScanning) {
+            requestRecomputeImmediate()
+        }
 
         val manager = rfidManager ?: return
         if (sdkExecutor.isShutdown) {
@@ -729,7 +792,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         safeRun { isSyncingCatalogState = true }
 
-        miraExecutor?.networkExecutor?.execute {
+        val netExec = miraExecutor?.networkExecutor ?: workerExecutor
+        netExec.execute {
             try {
                 flushPendingAuditsQueue()
 
@@ -786,7 +850,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             addParsedItems(extractBranchItemsFromCache(cache, branchId))
         }
 
-        // محاولة إضافية لجلب كل قطع الفرع عبر MiraApiClient لضمان عدم نقص أي قطعة من قاعدة البيانات
         val client = apiClient ?: MiraApiClient.getInstance(appCtx)
         if (client != null) {
             addParsedItems(fetchAllCatalogItemsViaClient(client, branchId))
@@ -874,7 +937,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         var totalExpectedValueUsd = 0.0
 
         val matchedCatalogKeys = HashSet<String>(catalogSnapshot.size * 2)
-        val displayList = ArrayList<AuditDisplayItem>(catalogSnapshot.size + scannedSnapshot.size)
+        val matchedList = ArrayList<AuditDisplayItem>(catalogSnapshot.size)
+        val missingList = ArrayList<AuditDisplayItem>(catalogSnapshot.size)
         val karatMap = LinkedHashMap<String, MutableKaratAcc>()
 
         for (item in catalogSnapshot) {
@@ -908,7 +972,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 if (item.tid.isNotEmpty()) matchedCatalogKeys.add(item.tid.uppercase(Locale.US))
                 if (item.serialNo.isNotEmpty()) matchedCatalogKeys.add(item.serialNo.uppercase(Locale.US))
 
-                displayList.add(
+                matchedList.add(
                     AuditDisplayItem(
                         key = key,
                         itemId = item.itemId,
@@ -923,7 +987,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                         rssi = metric!!.rssi,
                         readCount = metric.readCount,
                         tidVerified = metric.tidVerified || item.tid.isNotEmpty(),
-                        location = item.location
+                        location = item.location,
+                        lastSeenMs = metric.lastSeenMs
                     )
                 )
             } else {
@@ -931,7 +996,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 acc.missingCount += 1
                 acc.missingValueUsd += item.priceUsd
 
-                displayList.add(
+                missingList.add(
                     AuditDisplayItem(
                         key = key,
                         itemId = item.itemId,
@@ -946,17 +1011,19 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                         rssi = 0,
                         readCount = 0,
                         tidVerified = false,
-                        location = item.location
+                        location = item.location,
+                        lastSeenMs = 0L
                     )
                 )
             }
         }
 
+        val unregList = ArrayList<AuditDisplayItem>()
         var unregisteredCount = 0
         for ((epc, metric) in scannedSnapshot) {
             if (!matchedCatalogKeys.contains(epc.uppercase(Locale.US))) {
                 unregisteredCount += 1
-                displayList.add(
+                unregList.add(
                     AuditDisplayItem(
                         key = "UNREG_$epc",
                         itemId = 0,
@@ -971,10 +1038,20 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                         rssi = metric.rssi,
                         readCount = metric.readCount,
                         tidVerified = false,
-                        location = ""
+                        location = "",
+                        lastSeenMs = metric.lastSeenMs
                     )
                 )
             }
+        }
+
+        matchedList.sortByDescending { it.lastSeenMs }
+        unregList.sortByDescending { it.lastSeenMs }
+
+        val displayList = ArrayList<AuditDisplayItem>(matchedList.size + unregList.size + missingList.size).apply {
+            addAll(matchedList)
+            addAll(unregList)
+            addAll(missingList)
         }
 
         val expectedCount = catalogSnapshot.size
@@ -1249,11 +1326,14 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 approvedReportDialogState = report
                 playAlertSound(1)
 
-                getSafeAppContext()?.sendBroadcast(
-                    Intent("com.example.uhf.REFRESH_INVENTORY").apply {
-                        setPackage(requireContext().packageName)
-                    }
-                )
+                val appCtx = getSafeAppContext()
+                if (appCtx != null) {
+                    appCtx.sendBroadcast(
+                        Intent("com.example.uhf.REFRESH_INVENTORY").apply {
+                            setPackage(appCtx.packageName)
+                        }
+                    )
+                }
 
                 if (outcome.success) {
                     showToast(
@@ -2150,6 +2230,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     isArabic = isAr,
                     branchId = branchIdState,
                     branchName = branchNameState,
+                    powerDbm = activePowerDbmState,
                     isSyncing = isSyncingCatalogState,
                     onSyncClick = { syncBranchCatalogWithServer(silent = false) },
                     onRefreshClick = { requestRecomputeImmediate() },
@@ -2248,21 +2329,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     onToggleScanClick = {
                         if (isScanningState) stopInventoryScan() else startInventoryScan()
                     },
-                    onPowerSettingsClick = {
-                        val dialogCtx = activity ?: context
-                        if (dialogCtx != null) {
-                            PosPowerSettingsDialog.show(dialogCtx, isAr) { newPower ->
-                                if (!sdkExecutor.isShutdown) {
-                                    sdkExecutor.execute {
-                                        runCatching {
-                                            rfidManager?.setPower(newPower)
-                                            BaseTabFragmentActivity.getSharedReader()?.setPower(newPower)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    onPowerSettingsClick = { openInventoryPowerDialog() }
                 )
             }
         }
@@ -2362,6 +2429,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         isArabic: Boolean,
         branchId: Int,
         branchName: String,
+        powerDbm: Int,
         isSyncing: Boolean,
         onSyncClick: () -> Unit,
         onRefreshClick: () -> Unit,
@@ -2398,7 +2466,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (isArabic) "فرع #$branchId • $branchName" else "Branch #$branchId • $branchName",
+                    text = if (isArabic) "فرع #$branchId • $branchName • ${powerDbm}dBm"
+                    else "Branch #$branchId • $branchName • ${powerDbm}dBm",
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.textSecondary,
                     maxLines = 1,
@@ -3471,19 +3540,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     fun showInventoryScannerSettings() {
-        val dialogCtx = activity ?: context ?: return
-        val appCtx = getSafeAppContext() ?: dialogCtx.applicationContext
-        PosPowerSettingsDialog.show(dialogCtx, isArabicUiState) { newPower ->
-            MiraReaderSettings.getInstance(appCtx).inventoryPowerDbm = newPower
-            if (!sdkExecutor.isShutdown) {
-                sdkExecutor.execute {
-                    runCatching {
-                        rfidManager?.setPower(newPower)
-                        BaseTabFragmentActivity.getSharedReader()?.setPower(newPower)
-                    }
-                }
-            }
-        }
+        openInventoryPowerDialog()
     }
 
     fun showInventorySessionSettings() {
@@ -3491,6 +3548,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             val appCtx = getSafeAppContext() ?: return
             val s = MiraReaderSettings.getInstance(appCtx)
             val rfLinkLabel = MiraReaderSettings.RFLINK_LABELS.getOrNull(s.rfLink) ?: "?"
+            val currentPower = readControlledInventoryPower(appCtx)
             val summary = if (isArabicUiState) {
                 buildString {
                     appendLine("📊 إعدادات جلسة المسح الحالية:")
@@ -3498,7 +3556,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     appendLine("• Q: ${s.qValue} (${if (s.qMode == 0) "ثابت" else "ديناميكي"})")
                     appendLine("• Miller: ${s.miller}   |   LinkFreq: ${s.linkFreq}")
                     appendLine("• RFLink: $rfLinkLabel")
-                    append("• القدرة: ${s.inventoryPowerDbm} dBm")
+                    append("• القدرة المعتمدة للجرد: $currentPower dBm")
                 }
             } else {
                 buildString {
@@ -3507,7 +3565,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     appendLine("• Q: ${s.qValue} (${if (s.qMode == 0) "fixed" else "dynamic"})")
                     appendLine("• Miller: ${s.miller}   |   LinkFreq: ${s.linkFreq}")
                     appendLine("• RFLink: $rfLinkLabel")
-                    append("• Power: ${s.inventoryPowerDbm} dBm")
+                    append("• Audit Power: $currentPower dBm")
                 }
             }
             showToast(summary)
