@@ -90,11 +90,12 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /**
- * MiraInventoryProFragment v2.1
- * منظومة الجرد الذكي المتكاملة لـ MIRA ID™ — نسخة نهائية منقّحة
+ * MiraInventoryProFragment v3.0
+ * بنية عالية الأداء للجرد الفوري مع مزامنة كاملة للكتالوج متعدد الصفحات
  */
 class MiraInventoryProFragment : MiraBaseFragment() {
 
@@ -105,7 +106,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         private const val KEYCODE_RFID_TRIGGER_2 = 280
         private const val KEYCODE_RFID_TRIGGER_3 = 293
 
-        private const val RECONCILE_THROTTLE_MS = 75L
+        // تحديث الواجهة كل 300ms يمنع اختناق Compose مع إبقاء العدادات لحظية للعين
+        private const val UI_SNAPSHOT_INTERVAL_MS = 300L
+        // منع إغراق قناة الصوت عند القراءة السريعة (50+ بطاقة/ثانية)
+        private const val BEEP_COOLDOWN_MS = 140L
         private const val TRIGGER_DEBOUNCE_MS = 180L
         private const val DEFAULT_INVENTORY_POWER_DBM = 27
     }
@@ -221,13 +225,16 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val reconcileScheduled = AtomicBoolean(false)
+    private val reconcileDirty = AtomicBoolean(false)
     private val isRecomputing = AtomicBoolean(false)
-    private val pendingRecomputeAfterCurrent = AtomicBoolean(false)
     private val readsInLastSecond = AtomicInteger(0)
+    private val lastBeepTimestampMs = AtomicLong(0L)
 
     @Volatile
     private var lastTriggerToggleMs: Long = 0L
+
+    @Volatile
+    private var denseSessionConfigured: Boolean = false
 
     private var sessionManager: SessionManager? = null
     private var branchesManager: MiraBranchesManager? = null
@@ -296,6 +303,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     private var showExitConfirmDialogState by mutableStateOf(false)
 
     private var tickerRunnable: Runnable? = null
+    private var snapshotLoopRunnable: Runnable? = null
 
     private fun resolveIsArabic(ctx: Context?): Boolean {
         val savedLang = ctx?.let { MiraLanguageHelper.getSavedLanguage(it) } ?: ""
@@ -371,9 +379,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         try {
             isArabicUiState = resolveIsArabic(context)
             (activity as? UHFMainActivity)?.setActiveInventoryFragment(this)
-            rfidManager?.configureDenseJewelrySession()
             warmUpRfidReaderForInventory()
-            startTicker()
+            startLoops()
         } catch (e: Exception) {
             Log.e(TAG, "onResume error", e)
         }
@@ -383,7 +390,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         super.onPause()
         try {
             stopInventoryScan()
-            stopTicker()
+            stopLoops()
             (activity as? UHFMainActivity)?.setActiveInventoryFragment(null)
         } catch (e: Exception) {
             Log.e(TAG, "onPause error", e)
@@ -401,8 +408,11 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     override fun onDestroyView() {
         try {
             stopInventoryScan()
-            stopTicker()
-            rfidManager?.clearDenseJewelrySession()
+            stopLoops()
+            if (denseSessionConfigured) {
+                rfidManager?.clearDenseJewelrySession()
+                denseSessionConfigured = false
+            }
             restoreOriginalPower()
 
             backPressedCallback?.let {
@@ -415,8 +425,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 rfidManager?.removeListener(listener)
             }
             rfidListener = null
-            reconcileScheduled.set(false)
-            pendingRecomputeAfterCurrent.set(false)
+            reconcileDirty.set(false)
             mainHandler.removeCallbacksAndMessages(null)
         } catch (e: Exception) {
             Log.e(TAG, "onDestroyView error", e)
@@ -426,12 +435,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
     override fun onDestroy() {
         super.onDestroy()
-        if (!sdkExecutor.isShutdown) {
-            sdkExecutor.shutdownNow()
-        }
-        if (!workerExecutor.isShutdown) {
-            workerExecutor.shutdownNow()
-        }
+        if (!sdkExecutor.isShutdown) sdkExecutor.shutdownNow()
+        if (!workerExecutor.isShutdown) workerExecutor.shutdownNow()
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -470,7 +475,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         if (!sdkExecutor.isShutdown) {
             sdkExecutor.execute {
                 runCatching {
-                    rfidManager?.configureDenseJewelrySession()
+                    if (!denseSessionConfigured) {
+                        rfidManager?.configureDenseJewelrySession()
+                        denseSessionConfigured = true
+                    }
                     rfidManager?.setPower(clamped)
                     BaseTabFragmentActivity.getSharedReader()?.setPower(clamped)
                 }
@@ -511,7 +519,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 }
 
                 override fun onScanStopped() {
-                    safeRun { isScanningState = false }
+                    safeRun {
+                        isScanningState = false
+                        requestRecomputeImmediate(sortItems = true)
+                    }
                 }
 
                 override fun onConnectionChanged(connected: Boolean) {
@@ -534,15 +545,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         try {
             val controlledPower = readControlledInventoryPower(appCtx)
-            applyControlledPowerToHardware(controlledPower, persistAsInventoryAuthority = false)
-
             manager.ensureReady(object : RFIDManager.ReadyCallback {
                 override fun onReady(reader: MiraIRFIDReader) {
                     safeRun { isRfidReadyState = true }
-                    applyControlledPowerToHardware(
-                        readControlledInventoryPower(appCtx),
-                        persistAsInventoryAuthority = false
-                    )
+                    applyControlledPowerToHardware(controlledPower, persistAsInventoryAuthority = false)
                 }
 
                 override fun onError(reason: String) {
@@ -610,10 +616,9 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         sdkExecutor.execute {
             try {
-                manager.configureDenseJewelrySession()
-                runCatching {
-                    manager.setPower(controlledPower)
-                    BaseTabFragmentActivity.getSharedReader()?.setPower(controlledPower)
+                if (!denseSessionConfigured) {
+                    manager.configureDenseJewelrySession()
+                    denseSessionConfigured = true
                 }
                 if (manager.isScanning) {
                     runCatching { manager.stopScan() }
@@ -623,7 +628,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                         safeRun {
                             isRfidReadyState = true
                             isScanningState = true
-                            playAlertSound(1)
+                            playThrottledBeep()
                         }
                     }
 
@@ -663,7 +668,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         isScanningState = false
         tagRatePerSecState = 0
         if (wasScanning) {
-            requestRecomputeImmediate()
+            requestRecomputeImmediate(sortItems = true)
         }
 
         val manager = rfidManager ?: return
@@ -677,7 +682,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //  Tag Ingestion & Fast Reconciliation Engine
+    //  Zero-Lag O(1) Tag Ingestion + Scheduled Snapshot Reconciliation
     // ═══════════════════════════════════════════════════════════════════
 
     fun onTagScanned(rawEpc: String?, rssi: Int = -55) {
@@ -686,14 +691,16 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         val now = System.currentTimeMillis()
         readsInLastSecond.incrementAndGet()
 
-        val catalogItem = resolveCatalogItemByCode(cleanEpc)
-        val canonicalKey = catalogItem?.let { item ->
-            buildCanonicalItemKey(item)
-        } ?: cleanEpc
+        val catalogItem = catalogByCode[cleanEpc]
+        val canonicalKey = if (catalogItem != null) {
+            buildCanonicalItemKey(catalogItem)
+        } else {
+            cleanEpc
+        }
 
         val existing = scannedMetricsByKey[canonicalKey]
         if (existing == null) {
-            scannedMetricsByKey[canonicalKey] = LiveTagMetric(
+            val newMetric = LiveTagMetric(
                 epc = catalogItem?.epc?.ifEmpty { catalogItem.serialNo.ifEmpty { cleanEpc } } ?: cleanEpc,
                 rssi = rssi,
                 readCount = 1,
@@ -701,16 +708,23 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 firstSeenMs = now,
                 lastSeenMs = now
             )
-            playAlertSound(1)
-            scheduleReconciliationUpdate()
+            val prev = scannedMetricsByKey.putIfAbsent(canonicalKey, newMetric)
+            if (prev == null) {
+                playThrottledBeep()
+                reconcileDirty.set(true)
+            } else {
+                prev.readCount += 1
+                if (rssi > prev.rssi && rssi < 0) prev.rssi = rssi
+                prev.lastSeenMs = now
+            }
         } else {
             existing.readCount += 1
             if (rssi > existing.rssi && rssi < 0) {
                 existing.rssi = rssi
             }
             existing.lastSeenMs = now
-            if (existing.readCount == 2 || existing.readCount % 8 == 0) {
-                scheduleReconciliationUpdate()
+            if (existing.readCount % 15 == 0) {
+                reconcileDirty.set(true)
             }
         }
     }
@@ -718,6 +732,15 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     fun onBarcodeScanned(rawCode: String?) {
         if (rawCode.isNullOrBlank()) return
         onTagScanned(rawCode.trim(), -40)
+        requestRecomputeImmediate(sortItems = !isScanningState)
+    }
+
+    private fun playThrottledBeep() {
+        val now = System.currentTimeMillis()
+        val last = lastBeepTimestampMs.get()
+        if (now - last >= BEEP_COOLDOWN_MS && lastBeepTimestampMs.compareAndSet(last, now)) {
+            playAlertSound(1)
+        }
     }
 
     private fun buildCanonicalItemKey(item: CatalogJewelryItem): String {
@@ -731,40 +754,28 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         return base.trim().uppercase(Locale.US)
     }
 
-    private fun scheduleReconciliationUpdate() {
-        if (reconcileScheduled.compareAndSet(false, true)) {
-            mainHandler.postDelayed({
-                reconcileScheduled.set(false)
-                requestRecomputeImmediate()
-            }, RECONCILE_THROTTLE_MS)
-        }
-    }
-
-    private fun requestRecomputeImmediate() {
+    private fun requestRecomputeImmediate(sortItems: Boolean = false) {
         if (workerExecutor.isShutdown) {
-            recomputeReconciliationState()
+            recomputeReconciliationState(sortItems)
             return
         }
         if (isRecomputing.compareAndSet(false, true)) {
             workerExecutor.execute {
                 try {
-                    do {
-                        pendingRecomputeAfterCurrent.set(false)
-                        recomputeReconciliationState()
-                    } while (pendingRecomputeAfterCurrent.get())
+                    reconcileDirty.set(false)
+                    recomputeReconciliationState(sortItems)
                 } finally {
                     isRecomputing.set(false)
                 }
             }
         } else {
-            pendingRecomputeAfterCurrent.set(true)
+            reconcileDirty.set(true)
         }
     }
 
-    private fun resolveCatalogItemByCode(code: String): CatalogJewelryItem? {
-        val upper = code.trim().uppercase(Locale.US)
-        return catalogByCode[upper]
-    }
+    // ═══════════════════════════════════════════════════════════════════
+    //  Full Multi-Page Catalog Sync & Local Cache Persistence
+    // ═══════════════════════════════════════════════════════════════════
 
     private fun loadCatalogFromLocalCache() {
         val appCtx = getSafeAppContext() ?: return
@@ -773,9 +784,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         workerExecutor.execute {
             try {
-                val itemsList = loadAllAvailableCatalogItems(appCtx, targetBranchId)
-                if (itemsList.isNotEmpty()) {
-                    applyCatalogItems(itemsList)
+                val cache = MiraLocalItemCache.getInstance(appCtx)
+                val cachedList = extractBranchItemsFromCache(cache, targetBranchId)
+                if (cachedList.isNotEmpty()) {
+                    applyCatalogItems(cachedList)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "loadCatalogFromLocalCache error", e)
@@ -795,20 +807,38 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             try {
                 flushPendingAuditsQueue()
 
+                val cache = MiraLocalItemCache.getInstance(appCtx)
                 val syncManager = MiraItemSyncManager.getInstance(appCtx)
                 invokeSyncManagerRefresh(syncManager, targetBranchId)
 
-                val refreshed = loadAllAvailableCatalogItems(appCtx, targetBranchId)
-                if (refreshed.isNotEmpty()) {
-                    applyCatalogItems(refreshed)
+                val mergedByKey = LinkedHashMap<String, CatalogJewelryItem>()
+
+                // 1. ما تم تخزينه في SQLite عبر MiraItemSyncManager
+                for (item in extractBranchItemsFromCache(cache, targetBranchId)) {
+                    val k = buildCanonicalItemKey(item)
+                    if (k.isNotEmpty()) mergedByKey[k] = item
+                }
+
+                // 2. الجلب الكامل متعدد الصفحات من السيرفر لجميع القطع النشطة بالفرع
+                val client = apiClient ?: MiraApiClient.getInstance(appCtx)
+                if (client != null) {
+                    val remoteItems = fetchCompleteBranchCatalogFromServer(client, cache, targetBranchId)
+                    for (item in remoteItems) {
+                        val k = buildCanonicalItemKey(item)
+                        if (k.isNotEmpty()) mergedByKey[k] = item
+                    }
+                }
+
+                if (mergedByKey.isNotEmpty()) {
+                    applyCatalogItems(ArrayList(mergedByKey.values))
                 }
 
                 safeRun {
                     isSyncingCatalogState = false
                     if (!silent) {
                         showToast(
-                            if (isArabicUiState) "✅ تم تحميل وتحديث قطع الفرع (${allCatalogItems.size} قطعة)"
-                            else "✅ Branch catalog loaded (${allCatalogItems.size} items)"
+                            if (isArabicUiState) "✅ تم تحديث الكتالوج بالكامل (${allCatalogItems.size} قطعة)"
+                            else "✅ Full catalog synced (${allCatalogItems.size} items)"
                         )
                     }
                 }
@@ -818,8 +848,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     isSyncingCatalogState = false
                     if (!silent) {
                         showToast(
-                            if (isArabicUiState) "⚠️ تعذرت المزامنة مع السيرفر، يتم العمل على البيانات المتاحة"
-                            else "⚠️ Server sync failed, using available items"
+                            if (isArabicUiState) "⚠️ تعذرت المزامنة مع السيرفر، يتم العمل على الكاش المحلي"
+                            else "⚠️ Server sync failed, using local cache"
                         )
                     }
                 }
@@ -827,73 +857,161 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         }
     }
 
-    private fun loadAllAvailableCatalogItems(
-        appCtx: Context,
+    private fun fetchCompleteBranchCatalogFromServer(
+        client: MiraApiClient,
+        cache: MiraLocalItemCache,
         branchId: Int
     ): List<CatalogJewelryItem> {
-        val mergedByKey = LinkedHashMap<String, CatalogJewelryItem>()
+        val merged = LinkedHashMap<String, CatalogJewelryItem>()
 
-        fun addParsedItems(list: List<CatalogJewelryItem>) {
-            for (item in list) {
-                val k = buildCanonicalItemKey(item)
-                if (k.isNotEmpty()) {
-                    mergedByKey[k] = item
+        fun absorbRawJsonObject(rawObj: JSONObject) {
+            val parsed = parseCatalogJsonObject(rawObj, branchId) ?: return
+            val key = buildCanonicalItemKey(parsed)
+            if (key.isEmpty()) return
+            merged[key] = parsed
+            runCatching { cache.cacheItem(rawObj) }
+        }
+
+        // المسار أ: استدعاء دوال MiraApiClient المعرّفة في التطبيق
+        val candidateCalls = listOf(
+            "getBranchInventory" to arrayOf<Any>(branchId),
+            "getMyBranchInventoryItems" to arrayOf<Any>(""),
+            "getInventoryExpectedCatalog" to arrayOf<Any>(branchId, "")
+        )
+        for ((methodName, args) in candidateCalls) {
+            val method = client.javaClass.methods.firstOrNull {
+                it.name == methodName && it.parameterTypes.size == args.size
+            } ?: continue
+
+            val resp = runCatching { method.invoke(client, *args) }.getOrNull() ?: continue
+            val dataObj = runCatching {
+                val dField = resp.javaClass.fields.firstOrNull { it.name == "data" }
+                dField?.get(resp) as? JSONObject
+            }.getOrNull() ?: continue
+
+            val arr = extractItemsArrayFromRoot(dataObj)
+            if (arr != null && arr.length() > 0) {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { absorbRawJsonObject(it) }
                 }
             }
         }
 
-        val cache = MiraLocalItemCache.getInstance(appCtx)
-        addParsedItems(extractBranchItemsFromCache(cache, branchId))
+        // المسار ب: جلب جميع الصفحات من REST API دون التوقف عند أول 50 صفاً
+        val baseUrl = resolveServerBaseUrl(client).trimEnd('/')
+        val token = resolveAuthToken(client)
+        if (baseUrl.isNotBlank()) {
+            val endpointTemplates = listOf(
+                "$baseUrl/api/v1/items?branch_id=$branchId&per_page=500&limit=500&page=%d",
+                "$baseUrl/api/v1/inventory/items?branch_id=$branchId&per_page=500&limit=500&page=%d",
+                "$baseUrl/api/v1/jewelry-items?branch_id=$branchId&per_page=500&limit=500&page=%d"
+            )
 
-        val client = apiClient ?: MiraApiClient.getInstance(appCtx)
-        if (client != null) {
-            addParsedItems(fetchAllCatalogItemsViaClient(client, branchId))
+            for (template in endpointTemplates) {
+                val seenInEndpoint = HashSet<String>()
+                var page = 1
+                var gotAnyPage = false
+
+                while (page <= 50) {
+                    val url = String.format(Locale.US, template, page)
+                    val (code, root) = executeAuthenticatedGet(url, token)
+                    if (code !in 200..299 || root == null) break
+
+                    val arr = extractItemsArrayFromRoot(root) ?: break
+                    if (arr.length() == 0) break
+
+                    gotAnyPage = true
+                    var newItemsAddedInThisPage = 0
+
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val rowFingerprint = "${obj.optInt("id", 0)}_${safeJsonString(obj, "rfid_epc", "serial_number", "gtin13")}"
+                        if (seenInEndpoint.add(rowFingerprint)) {
+                            newItemsAddedInThisPage++
+                        }
+                        absorbRawJsonObject(obj)
+                    }
+
+                    // حماية ضد السيرفرات التي تتجاهل ?page=2 وتعيد نفس الصفحة الأولى
+                    if (newItemsAddedInThisPage == 0) break
+
+                    // قراءة معلومات الترقيم من meta أو pagination أو data أو root
+                    val metaObj = root.optJSONObject("meta")
+                        ?: root.optJSONObject("pagination")
+                        ?: root.optJSONObject("data")?.optJSONObject("meta")
+                        ?: root.optJSONObject("data")?.optJSONObject("pagination")
+                        ?: root.optJSONObject("data")
+                        ?: root
+
+                    val lastPage = metaObj.optInt("last_page", metaObj.optInt("total_pages", -1))
+                    val totalRows = metaObj.optInt("total", metaObj.optInt("total_items", -1))
+
+                    if (lastPage > 0 && page >= lastPage) break
+                    if (totalRows > 0 && seenInEndpoint.size >= totalRows) break
+
+                    page++
+                }
+
+                if (gotAnyPage) break
+            }
         }
 
-        return ArrayList(mergedByKey.values)
+        return ArrayList(merged.values)
     }
 
-    private fun fetchAllCatalogItemsViaClient(
-        client: MiraApiClient,
-        branchId: Int
-    ): List<CatalogJewelryItem> {
-        val out = ArrayList<CatalogJewelryItem>()
-        try {
-            val candidateCalls = listOf(
-                "getBranchInventory" to arrayOf<Any>(branchId),
-                "getMyBranchInventoryItems" to arrayOf<Any>(""),
-                "getInventoryExpectedCatalog" to arrayOf<Any>(branchId, "")
-            )
-            for ((methodName, args) in candidateCalls) {
-                val method = client.javaClass.methods.firstOrNull {
-                    it.name == methodName && it.parameterTypes.size == args.size
-                } ?: continue
+    private fun extractItemsArrayFromRoot(root: JSONObject): JSONArray? {
+        val dataNode = root.optJSONObject("data")
+        return root.optJSONArray("items")
+            ?: root.optJSONArray("data")
+            ?: root.optJSONArray("products")
+            ?: root.optJSONArray("jewelry_items")
+            ?: dataNode?.optJSONArray("items")
+            ?: dataNode?.optJSONArray("data")
+            ?: dataNode?.optJSONArray("products")
+            ?: dataNode?.optJSONArray("jewelry_items")
+    }
 
-                val resp = runCatching { method.invoke(client, *args) }.getOrNull() ?: continue
-                val dataObj = runCatching {
-                    val dField = resp.javaClass.fields.firstOrNull { it.name == "data" }
-                    dField?.get(resp) as? JSONObject
-                }.getOrNull() ?: continue
-
-                val arr = dataObj.optJSONArray("items")
-                    ?: dataObj.optJSONArray("data")
-                    ?: dataObj.optJSONArray("products")
-                    ?: dataObj.optJSONObject("data")?.optJSONArray("items")
-                    ?: dataObj.optJSONObject("data")?.optJSONArray("data")
-
-                if (arr != null && arr.length() > 0) {
-                    for (i in 0 until arr.length()) {
-                        arr.optJSONObject(i)?.let { obj ->
-                            parseCatalogJsonObject(obj, branchId)?.let { out.add(it) }
-                        }
-                    }
-                    if (out.isNotEmpty()) break
+    private fun executeAuthenticatedGet(
+        urlStr: String,
+        token: String
+    ): Pair<Int, JSONObject?> {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL(urlStr)
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8000
+                readTimeout = 15000
+                setRequestProperty("Accept", "application/json")
+                if (token.isNotBlank()) {
+                    val bearer = if (token.startsWith("Bearer ", true)) token else "Bearer $token"
+                    setRequestProperty("Authorization", bearer)
                 }
             }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val rawText = if (stream != null) {
+                BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8)).use { it.readText() }
+            } else ""
+            val json = runCatching { JSONObject(rawText) }.getOrNull()
+            code to json
         } catch (e: Exception) {
-            Log.w(TAG, "fetchAllCatalogItemsViaClient warning: ${e.message}")
+            Log.w(TAG, "GET $urlStr failed: ${e.message}")
+            -1 to null
+        } finally {
+            conn?.disconnect()
         }
-        return out
+    }
+
+    private fun safeJsonString(obj: JSONObject, vararg keys: String): String {
+        for (k in keys) {
+            if (!obj.has(k) || obj.isNull(k)) continue
+            val v = obj.optString(k, "").trim()
+            if (v.isNotEmpty() && !v.equals("null", ignoreCase = true)) {
+                return v
+            }
+        }
+        return ""
     }
 
     private fun applyCatalogItems(items: List<CatalogJewelryItem>) {
@@ -916,10 +1034,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         catalogByCode.clear()
         catalogByCode.putAll(nextByCode)
 
-        requestRecomputeImmediate()
+        requestRecomputeImmediate(sortItems = !isScanningState)
     }
 
-    private fun recomputeReconciliationState() {
+    private fun recomputeReconciliationState(sortItems: Boolean) {
         val catalogSnapshot = ArrayList(allCatalogItems.values)
         val scannedSnapshot = HashMap(scannedMetricsByKey)
 
@@ -1052,8 +1170,11 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             }
         }
 
-        matchedList.sortByDescending { it.lastSeenMs }
-        unregList.sortByDescending { it.lastSeenMs }
+        // الفرز يتم فقط عند توقف المسح لمنع قفز العناصر وبطء LazyColumn أثناء المسح السريع
+        if (sortItems) {
+            matchedList.sortByDescending { it.lastSeenMs }
+            unregList.sortByDescending { it.lastSeenMs }
+        }
 
         val displayList = ArrayList<AuditDisplayItem>(matchedList.size + unregList.size + missingList.size).apply {
             addAll(matchedList)
@@ -1773,7 +1894,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         selectedFilterTabState = AuditFilterTab.ALL
         selectedKaratFilterState = null
         searchQueryState = ""
-        requestRecomputeImmediate()
+        requestRecomputeImmediate(sortItems = true)
         showToast(if (isArabicUiState) "🔄 تم تصفير الجلسة لبدء جرد جديد" else "🔄 Audit session reset")
     }
 
@@ -2151,11 +2272,12 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //  Timer & Navigation
+    //  Timer, Snapshot Loop & Navigation
     // ═══════════════════════════════════════════════════════════════════
 
-    private fun startTicker() {
-        stopTicker()
+    private fun startLoops() {
+        stopLoops()
+
         tickerRunnable = object : Runnable {
             override fun run() {
                 if (isScanningState) {
@@ -2168,11 +2290,23 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             }
         }
         mainHandler.postDelayed(tickerRunnable!!, 1000L)
+
+        snapshotLoopRunnable = object : Runnable {
+            override fun run() {
+                if (reconcileDirty.get()) {
+                    requestRecomputeImmediate(sortItems = !isScanningState)
+                }
+                mainHandler.postDelayed(this, UI_SNAPSHOT_INTERVAL_MS)
+            }
+        }
+        mainHandler.postDelayed(snapshotLoopRunnable!!, UI_SNAPSHOT_INTERVAL_MS)
     }
 
-    private fun stopTicker() {
+    private fun stopLoops() {
         tickerRunnable?.let { mainHandler.removeCallbacks(it) }
         tickerRunnable = null
+        snapshotLoopRunnable?.let { mainHandler.removeCallbacks(it) }
+        snapshotLoopRunnable = null
     }
 
     private fun getCurrentElapsedSeconds(): Long {
@@ -2267,7 +2401,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     powerDbm = activePowerDbmState,
                     isSyncing = isSyncingCatalogState,
                     onSyncClick = { syncBranchCatalogWithServer(silent = false) },
-                    onRefreshClick = { requestRecomputeImmediate() },
+                    onRefreshClick = { requestRecomputeImmediate(sortItems = true) },
                     onBackClick = { handleBackNavigation() }
                 )
 
@@ -3350,28 +3484,35 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     private fun parseCatalogJsonObject(obj: JSONObject, branchId: Int): CatalogJewelryItem? {
+        val deletedAt = safeJsonString(obj, "deleted_at")
+        if (deletedAt.isNotEmpty()) return null
+
         val itemBranch = obj.optInt("branch_id", branchId)
         if (itemBranch > 0 && itemBranch != branchId) return null
 
-        val status = obj.optString("vault_status", obj.optString("status", "in_vault")).lowercase(Locale.US)
+        val status = safeJsonString(obj, "vault_status", "status").ifEmpty { "in_stock" }.lowercase(Locale.US)
         if (status == "sold" || status == "exited" || status == "deleted") return null
 
         val id = obj.optInt("id", obj.optInt("item_id", 0))
-        val epc = obj.optString("rfid_epc", obj.optString("epc_final", obj.optString("epc", ""))).trim()
-        val tid = obj.optString("tid", obj.optString("tag_tid", "")).trim()
-        val serial = obj.optString("serial", obj.optString("serial_number", "")).trim()
-        val gtin = obj.optString("gtin", obj.optString("barcode", "")).trim()
-        val title = obj.optString(
-            "title",
-            obj.optString("item_title", if (isArabicUiState) "قطعة مجوهرات" else "Jewelry Item")
-        )
-        val karat = obj.optString("karat", obj.optString("gold_karat", "21K"))
-        val weight = obj.optDouble("weight", obj.optDouble("gross_weight", 0.0))
-        var priceUsd = obj.optDouble("retail_price_usd", obj.optDouble("price_usd", 0.0))
+        val epc = safeJsonString(obj, "rfid_epc", "epc_final", "epc")
+        val tid = safeJsonString(obj, "tag_tid", "tid")
+        val serial = safeJsonString(obj, "serial_number", "serial")
+        val gtin = safeJsonString(obj, "gtin13", "gtin", "barcode")
+        val title = safeJsonString(obj, "item_title", "title")
+            .ifEmpty { if (isArabicUiState) "قطعة مجوهرات #$id" else "Jewelry Item #$id" }
+        val karat = safeJsonString(obj, "gold_karat", "karat").ifEmpty { "21K" }
+
+        val weight = listOf("gross_weight_grams", "net_weight_grams", "weight", "gross_weight")
+            .map { obj.optDouble(it, 0.0) }
+            .firstOrNull { !it.isNaN() && it > 0.0 } ?: 0.0
+
+        var priceUsd = listOf("retail_price_usd", "retail_price", "price_usd")
+            .map { obj.optDouble(it, 0.0) }
+            .firstOrNull { !it.isNaN() && it > 0.0 } ?: 0.0
         if (priceUsd <= 0.0 && weight > 0.0) {
             priceUsd = estimateItemUsdPrice(karat, weight)
         }
-        val location = obj.optString("location", obj.optString("zone", ""))
+        val location = safeJsonString(obj, "current_location", "location", "zone")
 
         return CatalogJewelryItem(
             itemId = id,
