@@ -45,11 +45,13 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraControl
+import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
@@ -102,7 +104,7 @@ import kotlin.math.roundToInt
 
 /**
  * ═══════════════════════════════════════════════════════════════════════════
- *  MiraBarcodeScannerFragment v7.7 — Live Diopter Control & Tuned 4K Timeouts
+ *  MiraBarcodeScannerFragment v7.8 — Balanced Diopter & Telephoto-Aware Lens
  * ═══════════════════════════════════════════════════════════════════════════
  */
 class MiraBarcodeScannerFragment : Fragment() {
@@ -158,7 +160,10 @@ class MiraBarcodeScannerFragment : Fragment() {
     private var targetFocusDiopters = TARGET_MICRO_DIOPTERS
 
     @Volatile
-    private var actualFocusCm = 14
+    private var actualFocusCm = 17
+
+    @Volatile
+    private var isUsingTelephotoLens = false
 
     // ==================== Dual Scanner Engines ====================
     @Volatile
@@ -508,14 +513,15 @@ class MiraBarcodeScannerFragment : Fragment() {
 
     private fun formatDiopterReadout(diopters: Float): String {
         val cm = max(4, (100f / max(0.5f, diopters)).roundToInt())
+        val lensTag = if (isUsingTelephotoLens) " • Tele" else ""
         return if (!supportsManualDiopter && focusStrategy == FocusStrategy.MACRO_MODE) {
             if (isArabic) "🎛️ ديوبتر يدوي غير مدعوم • وضع الماكرو نشط" else "🎛️ Manual diopter N/A • Macro active"
         } else if (!supportsManualDiopter) {
             if (isArabic) "🎛️ ديوبتر يدوي غير مدعوم على هذه العدسة" else "🎛️ Manual diopter unsupported on lens"
         } else if (isArabic) {
-            String.format(Locale.US, "🎛️ تركيز يدوي: %.1fD (~%d سم)", diopters, cm)
+            String.format(Locale.US, "🎛️ تركيز يدوي: %.1fD (~%d سم)%s", diopters, cm, lensTag)
         } else {
-            String.format(Locale.US, "🎛️ Manual Focus: %.1fD (~%d cm)", diopters, cm)
+            String.format(Locale.US, "🎛️ Manual Focus: %.1fD (~%d cm)%s", diopters, cm, lensTag)
         }
     }
 
@@ -914,53 +920,98 @@ class MiraBarcodeScannerFragment : Fragment() {
         }
     }
 
-    private fun inspectBackCameraFocusCapabilities(context: Context, preserveManualDiopter: Boolean) {
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun selectBestBackCameraAndInspect(
+        context: Context,
+        provider: ProcessCameraProvider,
+        preserveManualDiopter: Boolean
+    ): CameraSelector {
         val prevDiopters = targetFocusDiopters
         val prevStrategy = focusStrategy
         focusStrategy = FocusStrategy.CONTINUOUS
         supportsManualDiopter = false
         maxLensDiopters = TARGET_MICRO_DIOPTERS
         targetFocusDiopters = TARGET_MICRO_DIOPTERS
-        actualFocusCm = 14
+        actualFocusCm = 17
+        isUsingTelephotoLens = false
 
-        try {
-            val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return
-            val backCameraId = cameraManager.cameraIdList.firstOrNull { id ->
-                cameraManager.getCameraCharacteristics(id)
-                    .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
-            } ?: return
+        val defaultSelector = CameraSelector.Builder()
+            .requireLensFacing(CameraSelector.LENS_FACING_BACK)
+            .build()
 
-            val chars = cameraManager.getCameraCharacteristics(backCameraId)
-            val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
-            val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+        return try {
+            val backInfos = provider.availableCameraInfos.filter { info ->
+                Camera2CameraInfo.from(info).getCameraCharacteristic(
+                    CameraCharacteristics.LENS_FACING
+                ) == CameraCharacteristics.LENS_FACING_BACK
+            }
+            if (backInfos.isEmpty()) return defaultSelector
 
-            if (minFocusDist != null && minFocusDist > 0f) {
-                supportsManualDiopter = true
-                maxLensDiopters = minFocusDist
+            // اختيار عدسة التيليفوتو فقط إذا كان بعدها البؤري أطول وتدعم تركيزاً قريباً عملياً (<= 40 سم)
+            val candidates = backInfos.map { info ->
+                val c2Info = Camera2CameraInfo.from(info)
+                val focal = c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_FOCAL_LENGTH) ?: 0f
+                val minDist = c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                Triple(info, focal, minDist)
             }
 
-            if (preserveManualDiopter && supportsManualDiopter && prevStrategy == FocusStrategy.FIXED_DIOPTER) {
-                focusStrategy = FocusStrategy.FIXED_DIOPTER
-                targetFocusDiopters = max(MIN_DIOPTERS, min(maxLensDiopters, prevDiopters))
-                actualFocusCm = max(4, (100f / targetFocusDiopters).roundToInt())
-            } else if (afModes?.contains(CaptureRequest.CONTROL_AF_MODE_MACRO) == true) {
-                focusStrategy = FocusStrategy.MACRO_MODE
-                if (supportsManualDiopter) {
+            val standardLens = candidates.first()
+            val telephotoLens = candidates
+                .filter { (_, focal, minDist) -> focal > standardLens.second + 1.5f && (minDist == 0f || minDist >= 2.5f) }
+                .maxByOrNull { it.second }
+
+            val chosenInfo: CameraInfo = if (telephotoLens != null) {
+                isUsingTelephotoLens = true
+                telephotoLens.first
+            } else {
+                standardLens.first
+            }
+
+            val chosenCameraId = Camera2CameraInfo.from(chosenInfo).cameraId
+            val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+            if (cameraManager != null) {
+                val chars = cameraManager.getCameraCharacteristics(chosenCameraId)
+                val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+                val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+
+                if (minFocusDist != null && minFocusDist > 0f) {
+                    supportsManualDiopter = true
+                    maxLensDiopters = minFocusDist
+                }
+
+                if (preserveManualDiopter && supportsManualDiopter && prevStrategy == FocusStrategy.FIXED_DIOPTER) {
+                    focusStrategy = FocusStrategy.FIXED_DIOPTER
+                    targetFocusDiopters = max(MIN_DIOPTERS, min(maxLensDiopters, prevDiopters))
+                    actualFocusCm = max(4, (100f / targetFocusDiopters).roundToInt())
+                } else if (afModes?.contains(CaptureRequest.CONTROL_AF_MODE_MACRO) == true) {
+                    focusStrategy = FocusStrategy.MACRO_MODE
+                    if (supportsManualDiopter) {
+                        targetFocusDiopters = max(MIN_DIOPTERS, min(TARGET_MICRO_DIOPTERS, maxLensDiopters))
+                        actualFocusCm = max(4, (100f / targetFocusDiopters).roundToInt())
+                    } else {
+                        actualFocusCm = 8
+                    }
+                } else if (supportsManualDiopter) {
+                    focusStrategy = FocusStrategy.FIXED_DIOPTER
                     targetFocusDiopters = max(MIN_DIOPTERS, min(TARGET_MICRO_DIOPTERS, maxLensDiopters))
                     actualFocusCm = max(4, (100f / targetFocusDiopters).roundToInt())
                 } else {
-                    actualFocusCm = 8
+                    focusStrategy = FocusStrategy.CONTINUOUS
+                    actualFocusCm = 18
                 }
-            } else if (supportsManualDiopter) {
-                focusStrategy = FocusStrategy.FIXED_DIOPTER
-                targetFocusDiopters = max(MIN_DIOPTERS, min(TARGET_MICRO_DIOPTERS, maxLensDiopters))
-                actualFocusCm = max(4, (100f / targetFocusDiopters).roundToInt())
-            } else {
-                focusStrategy = FocusStrategy.CONTINUOUS
-                actualFocusCm = 18
             }
+
+            CameraSelector.Builder()
+                .addCameraFilter { available ->
+                    val matched = available.filter {
+                        Camera2CameraInfo.from(it).cameraId == chosenCameraId
+                    }
+                    matched.ifEmpty { available }
+                }
+                .build()
         } catch (e: Exception) {
-            Log.w(TAG, "CameraManager capability check skipped: ${e.message}")
+            Log.w(TAG, "Back camera inspection fallback: ${e.message}")
+            defaultSelector
         }
     }
 
@@ -999,9 +1050,6 @@ class MiraBarcodeScannerFragment : Fragment() {
                 return
             }
 
-            inspectBackCameraFocusCapabilities(ctx, preserveManualDiopter = true)
-            syncDiopterSliderUi()
-
             val future = ProcessCameraProvider.getInstance(ctx)
             future.addListener({
                 try {
@@ -1010,9 +1058,12 @@ class MiraBarcodeScannerFragment : Fragment() {
                     val provider = future.get()
                     cameraProvider = provider
 
-                    val selector = CameraSelector.Builder()
-                        .requireLensFacing(CameraSelector.LENS_FACING_BACK)
-                        .build()
+                    val selector = selectBestBackCameraAndInspect(
+                        context = ctx,
+                        provider = provider,
+                        preserveManualDiopter = true
+                    )
+                    syncDiopterSliderUi()
 
                     val previewBuilder = Preview.Builder()
                         .setTargetResolution(Size(1280, 720))
@@ -1933,11 +1984,11 @@ class MiraBarcodeScannerFragment : Fragment() {
         private const val DEFAULT_INITIAL_ZOOM = 1.0f
         private const val MAX_ZOOM_FALLBACK = 2.8f
 
-        private const val MIN_DIOPTERS = 2.0f
+        private const val MIN_DIOPTERS = 1.5f
         private const val DIOPTER_SEEK_STEPS = 80
 
-        // 7.0 ديوبتر تعادل تقريباً ~14 سم (100 / 7.0)؛ تُقيد تلقائياً بـ LENS_INFO_MINIMUM_FOCUS_DISTANCE
-        private const val TARGET_MICRO_DIOPTERS = 7.0f
+        // 6.0 ديوبتر تعادل تقريباً ~17 سم (100 / 6.0) لتكون في منتصف نطاق الشريط للملصقات المجهرية
+        private const val TARGET_MICRO_DIOPTERS = 6.0f
 
         private val ZOOM_PRESETS = floatArrayOf(1.0f, 1.6f, 2.2f, 2.8f)
     }
