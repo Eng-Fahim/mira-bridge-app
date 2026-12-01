@@ -2,6 +2,7 @@ package com.example.uhf.ui.reports
 
 import android.content.Context
 import android.widget.Toast
+import androidx.activity.ComponentActivity
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -21,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -28,9 +30,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.uhf.manager.MiraBranchesManager
+import com.example.uhf.manager.MiraOrgProfileManager
+import com.example.uhf.manager.PermissionManager
 import com.example.uhf.model.ReportModels
+import com.example.uhf.repository.ReportRepository
 
 private val MiraBgDark = Color(0xFF0A101D)
 private val MiraSurfaceCard = Color(0xFF121C31)
@@ -45,23 +49,34 @@ private val MiraTextSecondary = Color(0xFF94A3B8)
 fun MiraReportsProScreen(
     context: Context = LocalContext.current,
     onNavigateBack: (() -> Unit)? = null,
-    onOpenScannerForSerial: ((onScanned: (String) -> Unit) -> Unit)? = null,
-    viewModel: ReportsViewModel = viewModel(factory = ReportsViewModel.Factory(context))
+    onOpenScannerForSerial: ((onScanned: (String) -> Unit) -> Unit)? = null
 ) {
+    val appCtx = remember(context) { context.applicationContext }
+    val viewModel = remember(appCtx) {
+        ReportsViewModel(
+            context = appCtx,
+            reportRepository = ReportRepository.getInstance(appCtx),
+            branchesManager = MiraBranchesManager.getInstance(appCtx),
+            orgProfile = MiraOrgProfileManager.getInstance(appCtx),
+            permissionManager = PermissionManager.getInstance(appCtx)
+        )
+    }
     val state by viewModel.uiState.collectAsState()
-    val lifecycleOwner = LocalLifecycleOwner.current
 
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(context, viewModel) {
+        val activity = context as? ComponentActivity
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshContextData()
             }
         }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        activity?.lifecycle?.addObserver(observer)
+        onDispose {
+            activity?.lifecycle?.removeObserver(observer)
+        }
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(viewModel) {
         viewModel.events.collect { event ->
             when (event) {
                 is ReportsUiEvent.ShowToast -> {
@@ -373,5 +388,19 @@ private fun ReportCardCompose(
                 )
             }
         }
+    }
+}
+
+fun attachMiraReportsProScreen(
+    composeView: ComposeView,
+    onNavigateBack: (() -> Unit)? = null,
+    onOpenScannerForSerial: ((onScanned: (String) -> Unit) -> Unit)? = null
+) {
+    composeView.setContent {
+        MiraReportsProScreen(
+            context = composeView.context,
+            onNavigateBack = onNavigateBack,
+            onOpenScannerForSerial = onOpenScannerForSerial
+        )
     }
 }
