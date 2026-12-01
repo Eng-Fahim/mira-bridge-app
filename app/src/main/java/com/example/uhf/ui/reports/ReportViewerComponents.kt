@@ -3,7 +3,6 @@ package com.example.uhf.ui.reports
 import android.app.DatePickerDialog
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Color
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -21,6 +20,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -37,12 +37,12 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.*
 
-private val ViewerBg = androidx.compose.ui.graphics.Color(0xFF0A101D)
-private val ViewerCard = androidx.compose.ui.graphics.Color(0xFF121C31)
-private val ViewerBorder = androidx.compose.ui.graphics.Color(0xFF1E2D4D)
-private val ViewerGold = androidx.compose.ui.graphics.Color(0xFFD4AF37)
-private val ViewerEmerald = androidx.compose.ui.graphics.Color(0xFF10B981)
-private val ViewerMuted = androidx.compose.ui.graphics.Color(0xFF94A3B8)
+private val ViewerBg = Color(0xFF0A101D)
+private val ViewerCard = Color(0xFF121C31)
+private val ViewerBorder = Color(0xFF1E2D4D)
+private val ViewerGold = Color(0xFFD4AF37)
+private val ViewerEmerald = Color(0xFF10B981)
+private val ViewerMuted = Color(0xFF94A3B8)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -108,7 +108,7 @@ fun ReportViewerDialog(
                 ) {
                     Text(
                         text = viewer.title,
-                        color = androidx.compose.ui.graphics.Color.White,
+                        color = Color.White,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.weight(1f)
@@ -121,7 +121,7 @@ fun ReportViewerDialog(
                             Icon(Icons.Outlined.TableChart, contentDescription = null, tint = ViewerEmerald)
                         }
                         IconButton(onClick = onExportPdf) {
-                            Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, tint = androidx.compose.ui.graphics.Color(0xFFF59E0B))
+                            Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, tint = Color(0xFFF59E0B))
                         }
                         IconButton(onClick = onDismiss) {
                             Icon(Icons.Outlined.Close, contentDescription = null, tint = ViewerMuted)
@@ -183,8 +183,8 @@ fun ReportViewerDialog(
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedBorderColor = ViewerGold,
                                     unfocusedBorderColor = ViewerBorder,
-                                    focusedTextColor = androidx.compose.ui.graphics.Color.White,
-                                    unfocusedTextColor = androidx.compose.ui.graphics.Color.White
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White
                                 )
                             )
                             ExposedDropdownMenu(
@@ -197,7 +197,7 @@ fun ReportViewerDialog(
                                         text = {
                                             Text(
                                                 text = "👤 ${user.name} (@${user.username})",
-                                                color = androidx.compose.ui.graphics.Color.White
+                                                color = Color.White
                                             )
                                         },
                                         onClick = {
@@ -238,8 +238,8 @@ fun ReportViewerDialog(
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedBorderColor = ViewerGold,
                                     unfocusedBorderColor = ViewerBorder,
-                                    focusedTextColor = androidx.compose.ui.graphics.Color.White,
-                                    unfocusedTextColor = androidx.compose.ui.graphics.Color.White
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White
                                 )
                             )
                             ExposedDropdownMenu(
@@ -264,7 +264,7 @@ fun ReportViewerDialog(
                                         text = {
                                             Text(
                                                 text = "🚪 ${gate.name} (${gate.gateId})",
-                                                color = androidx.compose.ui.graphics.Color.White
+                                                color = Color.White
                                             )
                                         },
                                         onClick = {
@@ -308,8 +308,8 @@ fun ReportViewerDialog(
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedBorderColor = ViewerGold,
                                     unfocusedBorderColor = ViewerBorder,
-                                    focusedTextColor = androidx.compose.ui.graphics.Color.White,
-                                    unfocusedTextColor = androidx.compose.ui.graphics.Color.White,
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White,
                                     cursorColor = ViewerGold
                                 )
                             )
@@ -324,7 +324,7 @@ fun ReportViewerDialog(
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
-                                        imageVector = Icons.Outlined.Rfid,
+                                        imageVector = Icons.Outlined.Sensors,
                                         contentDescription = if (isArabic) "مسح سريع" else "Quick Scan",
                                         tint = ViewerGold
                                     )
@@ -343,8 +343,8 @@ fun ReportViewerDialog(
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = ViewerGold,
                                 unfocusedBorderColor = ViewerBorder,
-                                focusedTextColor = androidx.compose.ui.graphics.Color.White,
-                                unfocusedTextColor = androidx.compose.ui.graphics.Color.White
+                                focusedTextColor = Color.White,
+                                unfocusedTextColor = Color.White
                             )
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -357,8 +357,8 @@ fun ReportViewerDialog(
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedBorderColor = ViewerGold,
                                     unfocusedBorderColor = ViewerBorder,
-                                    focusedTextColor = androidx.compose.ui.graphics.Color.White,
-                                    unfocusedTextColor = androidx.compose.ui.graphics.Color.White
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White
                                 )
                             )
                             OutlinedTextField(
@@ -370,8 +370,8 @@ fun ReportViewerDialog(
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedBorderColor = ViewerGold,
                                     unfocusedBorderColor = ViewerBorder,
-                                    focusedTextColor = androidx.compose.ui.graphics.Color.White,
-                                    unfocusedTextColor = androidx.compose.ui.graphics.Color.White
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White
                                 )
                             )
                         }
@@ -388,7 +388,7 @@ fun ReportViewerDialog(
                         ) {
                             Icon(Icons.Outlined.FilterList, contentDescription = null, tint = ViewerGold, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (isArabic) "فلترة" else "Filter", color = androidx.compose.ui.graphics.Color.White, fontSize = 13.sp)
+                            Text(if (isArabic) "فلترة" else "Filter", color = Color.White, fontSize = 13.sp)
                         }
                         Button(
                             onClick = {
@@ -433,11 +433,11 @@ fun ReportViewerDialog(
                             Surface(
                                 color = ViewerCard,
                                 shape = RoundedCornerShape(16.dp),
-                                border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(0xFFEF4444).copy(alpha = 0.5f))
+                                border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.5f))
                             ) {
                                 Text(
                                     text = "❌ ${viewer.errorMessage}",
-                                    color = androidx.compose.ui.graphics.Color(0xFFFCA5A5),
+                                    color = Color(0xFFFCA5A5),
                                     modifier = Modifier.padding(16.dp)
                                 )
                             }
@@ -506,7 +506,7 @@ fun ReportViewerDialog(
                                             )
                                             Text(
                                                 text = entry.value,
-                                                color = androidx.compose.ui.graphics.Color.White,
+                                                color = Color.White,
                                                 fontSize = 13.sp,
                                                 fontWeight = FontWeight.SemiBold,
                                                 modifier = Modifier.weight(0.55f)
@@ -550,7 +550,7 @@ private fun DateSelectorField(
                 Spacer(Modifier.height(2.dp))
                 Text(
                     text = value.ifBlank { "----/--/--" },
-                    color = androidx.compose.ui.graphics.Color.White,
+                    color = Color.White,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -616,13 +616,13 @@ fun QuickExportDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = onCsv, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (isArabic) "📄 تصدير CSV" else "📄 Export CSV", color = androidx.compose.ui.graphics.Color.White)
+                    Text(if (isArabic) "📄 تصدير CSV" else "📄 Export CSV", color = Color.White)
                 }
                 TextButton(onClick = onPdf, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (isArabic) "📑 تصدير PDF" else "📑 Export PDF", color = androidx.compose.ui.graphics.Color.White)
+                    Text(if (isArabic) "📑 تصدير PDF" else "📑 Export PDF", color = Color.White)
                 }
                 TextButton(onClick = onPrint, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (isArabic) "🖨️ طباعة مباشرة" else "🖨️ Print Report", color = androidx.compose.ui.graphics.Color.White)
+                    Text(if (isArabic) "🖨️ طباعة مباشرة" else "🖨️ Print Report", color = Color.White)
                 }
             }
         },
@@ -686,10 +686,10 @@ private fun buildChartForReportType(type: String, data: JSONObject, isArabic: Bo
                     ?: data.optJSONArray("breakdown_by_karat")
                     ?: data.optJSONArray("reorder_items")
                 val palette = intArrayOf(
-                    Color.parseColor("#D4AF37"),
-                    Color.parseColor("#E5C87E"),
-                    Color.parseColor("#10B981"),
-                    Color.parseColor("#0EA5E9")
+                    android.graphics.Color.parseColor("#D4AF37"),
+                    android.graphics.Color.parseColor("#E5C87E"),
+                    android.graphics.Color.parseColor("#10B981"),
+                    android.graphics.Color.parseColor("#0EA5E9")
                 )
                 val list = mutableListOf<ReportChartGenerator.ChartData>()
                 if (breakdown != null) {
@@ -716,10 +716,10 @@ private fun buildChartForReportType(type: String, data: JSONObject, isArabic: Bo
             "sales" -> {
                 val payments = data.optJSONArray("payment_breakdown") ?: return null
                 val palette = intArrayOf(
-                    Color.parseColor("#10B981"),
-                    Color.parseColor("#0EA5E9"),
-                    Color.parseColor("#D4AF37"),
-                    Color.parseColor("#A855F7")
+                    android.graphics.Color.parseColor("#10B981"),
+                    android.graphics.Color.parseColor("#0EA5E9"),
+                    android.graphics.Color.parseColor("#D4AF37"),
+                    android.graphics.Color.parseColor("#A855F7")
                 )
                 val list = mutableListOf<ReportChartGenerator.ChartData>()
                 for (i in 0 until payments.length()) {
