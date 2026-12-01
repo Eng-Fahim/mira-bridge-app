@@ -106,7 +106,7 @@ import kotlin.math.roundToInt
 
 /**
  * ═══════════════════════════════════════════════════════════════════════════
- *  MiraBarcodeScannerFragment v8.0 — MIRA ID™ Precision Optical HUD & Glass Dock
+ *  MiraBarcodeScannerFragment v8.0.1 — MIRA ID™ Precision Optical HUD & Glass Dock
  * ═══════════════════════════════════════════════════════════════════════════
  */
 class MiraBarcodeScannerFragment : Fragment() {
@@ -1304,7 +1304,8 @@ class MiraBarcodeScannerFragment : Fragment() {
 
             val candidates = backInfos.map { info ->
                 val c2Info = Camera2CameraInfo.from(info)
-                val focal = c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_FOCAL_LENGTH) ?: 0f
+                val focalLengths = c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                val focal = focalLengths?.maxOrNull() ?: 0f
                 val minDist = c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
                 Triple(info, focal, minDist)
             }
