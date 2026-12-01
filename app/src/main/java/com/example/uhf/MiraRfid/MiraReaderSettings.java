@@ -702,6 +702,46 @@ public class MiraReaderSettings {
         return r;
     }
 
+        /**
+     * 🎯 تطبيق إعدادات الجرد الشامل (قدرة عالية 27 dBm + قراءة مستمرة)
+     */
+    public ApplyResult applyForInventory(RFIDWithUHFUART reader) {
+        if (reader == null) {
+            ApplyResult r = new ApplyResult(0, 0);
+            r.warnings.add("reader == null");
+            return r;
+        }
+        // مزامنة القوة العامة مع قوة الجرد مؤقتاً قبل التطبيق
+        int invPower = getInventoryPowerDbm();
+        prefs.edit().putInt("power", invPower).apply();
+        ApplyResult res = applyToReader(reader);
+        try {
+            reader.setPower(invPower);
+        } catch (Exception ignored) {}
+        Log.i(TAG, "📦 applyForInventory (" + invPower + " dBm): " + res);
+        return res;
+    }
+
+    /**
+     * 🛒 تطبيق إعدادات البيع والتحقق POS (قدرة قريبة 7 dBm لمنع قراءة القطع المجاورة)
+     */
+    public ApplyResult applyForPos(RFIDWithUHFUART reader) {
+        if (reader == null) {
+            ApplyResult r = new ApplyResult(0, 0);
+            r.warnings.add("reader == null");
+            return r;
+        }
+        int posPower = getPosPowerDbm();
+        prefs.edit().putInt("power", posPower).apply();
+        ApplyResult res = applyToReader(reader);
+        try {
+            reader.setPower(posPower);
+        } catch (Exception ignored) {}
+        Log.i(TAG, "🛒 applyForPos (" + posPower + " dBm): " + res);
+        return res;
+    }
+
+
     // ═══════════════════════════════════════════════════════════════
     //  🔄 إعادة الضبط — سلوكان منفصلان
     // ═══════════════════════════════════════════════════════════════
