@@ -15,7 +15,9 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
@@ -104,7 +106,7 @@ import kotlin.math.roundToInt
 
 /**
  * ═══════════════════════════════════════════════════════════════════════════
- *  MiraBarcodeScannerFragment v7.8 — Balanced Diopter & Telephoto-Aware Lens
+ *  MiraBarcodeScannerFragment v8.0 — MIRA ID™ Precision Optical HUD & Glass Dock
  * ═══════════════════════════════════════════════════════════════════════════
  */
 class MiraBarcodeScannerFragment : Fragment() {
@@ -126,14 +128,19 @@ class MiraBarcodeScannerFragment : Fragment() {
     private var tvScanStatus: TextView? = null
     private var tvScannedData: TextView? = null
     private var tvZoomLevel: TextView? = null
-    private var tvDistanceHint: TextView? = null
-    private var tvDiopterReadout: TextView? = null
-    private var diopterSeekBar: SeekBar? = null
     private var btnClose: ImageButton? = null
     private var btnFlash: ImageButton? = null
+
+    // MIRA ID™ v8.0 Optical HUD Views
+    private var microReticleView: MicroReticleView? = null
+    private var tvDiopterReadout: TextView? = null
+    private var tvLensBadge: TextView? = null
+    private var diopterSeekBar: SeekBar? = null
     private var btnAntiGlareChip: TextView? = null
+    private var btnAutoFocusChip: TextView? = null
 
     private val zoomChipViews = mutableListOf<TextView>()
+    private val distancePresetChips = mutableListOf<Pair<TextView, Int>>() // Pair(ChipView, TargetCm)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     // ==================== Camera ====================
@@ -149,6 +156,9 @@ class MiraBarcodeScannerFragment : Fragment() {
 
     @Volatile
     private var focusStrategy = FocusStrategy.CONTINUOUS
+
+    @Volatile
+    private var defaultAutoStrategy = FocusStrategy.CONTINUOUS
 
     @Volatile
     private var supportsManualDiopter = false
@@ -291,7 +301,7 @@ class MiraBarcodeScannerFragment : Fragment() {
             }
 
             applyLanguageAndDirection(view)
-            injectMicroControlOverlay(view)
+            injectLuxuryOpticalHud(view)
 
             btnClose?.setOnClickListener { closeScanner() }
             btnFlash?.setOnClickListener { toggleFlash() }
@@ -331,44 +341,210 @@ class MiraBarcodeScannerFragment : Fragment() {
         }
     }
 
-    private fun injectMicroControlOverlay(root: View) {
+    // ═══════════════════════════════════════════════════════════════════
+    //  MIRA ID™ v8.0 Unified Glass HUD & Central Gold Micro-Reticle
+    // ═══════════════════════════════════════════════════════════════════
+
+    private fun injectLuxuryOpticalHud(root: View) {
         val container = root as? ViewGroup ?: return
         try {
             val ctx = requireContext()
             zoomChipViews.clear()
+            distancePresetChips.clear()
 
-            val barWrapper = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
+            // إخفاء مؤشر الزوم المكرر في التخطيط القديم إن وُجد لتوحيد الواجهة
+            tvZoomLevel?.visibility = View.GONE
+
+            // 1) مؤشر التصويب الذهبي المركزي (يطابق منطقة القص 28% ROI)
+            val reticle = MicroReticleView(ctx).apply {
+                isClickable = false
+                isFocusable = false
+            }
+            microReticleView = reticle
+            if (container is FrameLayout) {
+                container.addView(
+                    reticle,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+            } else {
+                container.addView(reticle)
             }
 
-            val diopterBox = LinearLayout(ctx).apply {
+            // 2) كبسولة علوية مدمجة: مضاد الوهج + شارة العدسة النشطة
+            val topBar = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(5), dp(10), dp(5))
+                background = GradientDrawable().apply {
+                    setColor(COLOR_GLASS_NAVY)
+                    cornerRadius = dp(22).toFloat()
+                    setStroke(dp(1), COLOR_GOLD_BORDER)
+                }
+            }
+
+            val antiGlareChip = TextView(ctx).apply {
+                textSize = 11.5f
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(4), dp(10), dp(4))
+                setTextColor(COLOR_CYAN)
+                setOnClickListener { v ->
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    exposureLevelStep = (exposureLevelStep + 1) % 3
+                    applyExposureStep()
+                    updateAntiGlareButtonText()
+                }
+            }
+            btnAntiGlareChip = antiGlareChip
+            updateAntiGlareButtonText()
+            topBar.addView(antiGlareChip)
+
+            val topDivider = View(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(1), dp(14)).apply {
+                    setMargins(dp(6), 0, dp(6), 0)
+                }
+                setBackgroundColor(COLOR_GOLD_BORDER)
+            }
+            topBar.addView(topDivider)
+
+            val lensBadge = TextView(ctx).apply {
+                text = "1x Wide"
+                textSize = 11f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(COLOR_GOLD)
+                setPadding(dp(6), dp(4), dp(6), dp(4))
+            }
+            tvLensBadge = lensBadge
+            topBar.addView(lensBadge)
+
+            if (container is FrameLayout) {
+                val topParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    topMargin = dp(18)
+                }
+                container.addView(topBar, topParams)
+            } else {
+                container.addView(topBar)
+            }
+
+            // 3) لوحة التحكم الزجاجية الموحدة في الأسفل (Glass Control Dock)
+            val glassDock = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(dp(12), dp(8), dp(12), dp(8))
+                setPadding(dp(14), dp(10), dp(14), dp(12))
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#D90A1124"))
-                    cornerRadius = dp(18).toFloat()
-                    setStroke(dp(1), Color.parseColor("#6638BDF8"))
+                    setColor(COLOR_GLASS_NAVY_HEAVY)
+                    cornerRadius = dp(24).toFloat()
+                    setStroke(dp(1), COLOR_GOLD_BORDER)
                 }
+                elevation = dp(8).toFloat()
+            }
+
+            // صف 1: أزرار الزوم (1x • 1.6x • 2.2x • 2.8x)
+            val zoomRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            for (zoomFactor in ZOOM_PRESETS) {
+                val chip = TextView(ctx).apply {
+                    text = String.format(Locale.US, "%.1fx", zoomFactor).replace(".0x", "x")
+                    textSize = 12f
+                    setTypeface(null, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(14), dp(5), dp(14), dp(5))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        setMargins(dp(3), 0, dp(3), 0)
+                    }
+                    setOnClickListener { v ->
+                        v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        applyZoomRatio(zoomFactor, true)
+                        if (focusStrategy != FocusStrategy.FIXED_DIOPTER) {
+                            triggerCenterAutoFocus()
+                        }
+                    }
+                }
+                zoomChipViews.add(chip)
+                zoomRow.addView(chip)
+            }
+            glassDock.addView(zoomRow)
+
+            // خط فاصل ذهبي رفيع
+            val dockDivider = View(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(1)
+                ).apply {
+                    topMargin = dp(8)
+                    bottomMargin = dp(8)
+                }
+                setBackgroundColor(Color.parseColor("#2E3B55"))
+            }
+            glassDock.addView(dockDivider)
+
+            // صف 2: قراءة الديوبتر الحية + زر العودة للتركيز التلقائي (Auto AF)
+            val diopterHeaderRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
             }
 
             val readoutTv = TextView(ctx).apply {
                 text = formatDiopterReadout(targetFocusDiopters)
                 textSize = 11.5f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#38BDF8"))
-                gravity = Gravity.CENTER
+                setTextColor(COLOR_CYAN)
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    1f
+                )
             }
             tvDiopterReadout = readoutTv
-            diopterBox.addView(readoutTv)
+            diopterHeaderRow.addView(readoutTv)
 
+            val autoChip = TextView(ctx).apply {
+                text = if (isArabic) "تلقائي AF" else "Auto AF"
+                textSize = 11f
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(4), dp(10), dp(4))
+                setOnClickListener { v ->
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    switchToAutoFocusMode()
+                }
+            }
+            btnAutoFocusChip = autoChip
+            diopterHeaderRow.addView(autoChip)
+
+            glassDock.addView(diopterHeaderRow)
+
+            // صف 3: شريط التمرير المخصص بمقبض ذهبي فاخر
             val slider = SeekBar(ctx).apply {
                 max = DIOPTER_SEEK_STEPS
                 progress = diopterToProgress(targetFocusDiopters)
-                layoutParams = LinearLayout.LayoutParams(dp(240), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = dp(4)
+                splitTrack = false
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(2)
+                    bottomMargin = dp(4)
                 }
+                applyLuxuryGoldSeekBarStyle(this)
                 setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                     override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                         if (!fromUser) return
@@ -390,111 +566,147 @@ class MiraBarcodeScannerFragment : Fragment() {
                 })
             }
             diopterSeekBar = slider
-            diopterBox.addView(slider)
+            glassDock.addView(slider)
 
-            val diopterLp = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(8)
-            }
-            barWrapper.addView(diopterBox, diopterLp)
-
-            val antiGlareChip = TextView(ctx).apply {
-                textSize = 11.5f
-                setTypeface(null, Typeface.BOLD)
-                gravity = Gravity.CENTER
-                setPadding(dp(14), dp(6), dp(14), dp(6))
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#CC0F172A"))
-                    cornerRadius = dp(20).toFloat()
-                    setStroke(dp(1), Color.parseColor("#8838BDF8"))
-                }
-                setTextColor(Color.parseColor("#38BDF8"))
-                setOnClickListener { v ->
-                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                    exposureLevelStep = (exposureLevelStep + 1) % 3
-                    applyExposureStep()
-                    updateAntiGlareButtonText()
-                }
-            }
-            btnAntiGlareChip = antiGlareChip
-            updateAntiGlareButtonText()
-
-            val glareLp = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(6)
-            }
-            barWrapper.addView(antiGlareChip, glareLp)
-
-            val hintLabel = TextView(ctx).apply {
-                text = buildDistanceHintText()
-                setTextColor(Color.parseColor("#E2E8F0"))
-                textSize = 11f
-                gravity = Gravity.CENTER
-                setPadding(dp(12), dp(2), dp(12), dp(6))
-            }
-            tvDistanceHint = hintLabel
-            barWrapper.addView(hintLabel)
-
-            val pillRow = LinearLayout(ctx).apply {
+            // صف 4: أزرار المسافات السريعة بلمسة إبهام واحدة (12cm • 17cm • 25cm • 40cm)
+            val presetsRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
-                setPadding(dp(8), dp(6), dp(8), dp(6))
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#CC0A1124"))
-                    cornerRadius = dp(28).toFloat()
-                    setStroke(dp(1), Color.parseColor("#66D4AF37"))
-                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
             }
 
-            for (zoomFactor in ZOOM_PRESETS) {
-                val chip = TextView(ctx).apply {
-                    text = String.format(Locale.US, "%.1fx", zoomFactor).replace(".0x", "x")
-                    textSize = 12f
+            for (cmTarget in QUICK_DISTANCE_CM_PRESETS) {
+                val presetChip = TextView(ctx).apply {
+                    text = formatDistanceChipLabel(cmTarget)
+                    textSize = 11f
                     setTypeface(null, Typeface.BOLD)
                     gravity = Gravity.CENTER
-                    setPadding(dp(14), dp(6), dp(14), dp(6))
+                    setPadding(dp(8), dp(5), dp(8), dp(5))
                     layoutParams = LinearLayout.LayoutParams(
+                        0,
                         ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
+                        1f
                     ).apply {
                         setMargins(dp(3), 0, dp(3), 0)
                     }
                     setOnClickListener { v ->
                         v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                        applyZoomRatio(zoomFactor, true)
-                        if (focusStrategy != FocusStrategy.FIXED_DIOPTER) {
-                            triggerCenterAutoFocus()
-                        }
+                        applyQuickDistanceCm(cmTarget)
                     }
                 }
-                zoomChipViews.add(chip)
-                pillRow.addView(chip)
+                distancePresetChips.add(Pair(presetChip, cmTarget))
+                presetsRow.addView(presetChip)
             }
-
-            barWrapper.addView(pillRow)
+            glassDock.addView(presetsRow)
 
             if (container is FrameLayout) {
-                val params = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                val dockParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
                     gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                    bottomMargin = dp(24)
+                    setMargins(dp(14), 0, dp(14), dp(16))
                 }
-                container.addView(barWrapper, params)
+                container.addView(glassDock, dockParams)
             } else {
-                container.addView(barWrapper)
+                container.addView(glassDock)
             }
 
             syncDiopterSliderUi()
             updateZoomChipsSelection(DEFAULT_INITIAL_ZOOM)
+            updateFocusModeChipsSelection()
         } catch (e: Exception) {
-            Log.w(TAG, "injectMicroControlOverlay error: ${e.message}")
+            Log.w(TAG, "injectLuxuryOpticalHud error: ${e.message}")
         }
+    }
+
+    private fun applyLuxuryGoldSeekBarStyle(seekBar: SeekBar) {
+        try {
+            val trackBg = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(4).toFloat()
+                setColor(Color.parseColor("#1E293B"))
+                setSize(-1, dp(5))
+            }
+            val trackProgressFill = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(COLOR_CYAN, COLOR_GOLD)
+            ).apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(4).toFloat()
+                setSize(-1, dp(5))
+            }
+            val clipProgress = ClipDrawable(trackProgressFill, Gravity.START, ClipDrawable.HORIZONTAL)
+            val layerDrawable = LayerDrawable(arrayOf(trackBg, clipProgress)).apply {
+                setId(0, android.R.id.background)
+                setId(1, android.R.id.progress)
+            }
+            seekBar.progressDrawable = layerDrawable
+
+            val goldThumb = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(COLOR_GOLD)
+                setStroke(dp(2), Color.parseColor("#0A101D"))
+                setSize(dp(18), dp(18))
+            }
+            seekBar.thumb = goldThumb
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun formatDistanceChipLabel(requestedCm: Int): String {
+        val rawDiopters = 100f / max(1, requestedCm).toFloat()
+        val effectiveDiopters = max(MIN_DIOPTERS, min(max(MIN_DIOPTERS + 0.5f, maxLensDiopters), rawDiopters))
+        val effectiveCm = max(4, (100f / effectiveDiopters).roundToInt())
+        return if (isArabic) "${effectiveCm} سم" else "${effectiveCm}cm"
+    }
+
+    private fun applyQuickDistanceCm(requestedCm: Int) {
+        if (!supportsManualDiopter) {
+            showHintSafe(
+                if (isArabic) "⚠️ هذه العدسة لا تدعم ضبط الديوبتر يدوياً" else "⚠️ Lens does not support manual diopter",
+                COLOR_READY
+            )
+            return
+        }
+        val desiredDiopters = 100f / max(1, requestedCm).toFloat()
+        val upper = max(MIN_DIOPTERS + 0.5f, maxLensDiopters)
+        val clamped = max(MIN_DIOPTERS, min(upper, desiredDiopters))
+        diopterSeekBar?.progress = diopterToProgress(clamped)
+        applyManualDiopterFocus(clamped, updateUiOnly = false)
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun switchToAutoFocusMode() {
+        focusStrategy = defaultAutoStrategy
+        actualFocusCm = if (focusStrategy == FocusStrategy.MACRO_MODE) 8 else 16
+        tvDiopterReadout?.text = formatDiopterReadout(targetFocusDiopters)
+        updateFocusModeChipsSelection()
+        refreshDistanceUi()
+
+        val c2 = camera2Control
+        if (c2 != null && isCameraBound) {
+            try {
+                val afMode = if (focusStrategy == FocusStrategy.MACRO_MODE) {
+                    CaptureRequest.CONTROL_AF_MODE_MACRO
+                } else {
+                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                }
+                val options = CaptureRequestOptions.Builder()
+                    .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, afMode)
+                    .build()
+                c2.setCaptureRequestOptions(options)
+                triggerCenterAutoFocus()
+            } catch (e: Exception) {
+                Log.w(TAG, "Switch to AF failed: ${e.message}")
+            }
+        }
+
+        mainHandler.removeCallbacks(periodicFocusRunnable)
+        mainHandler.postDelayed(periodicFocusRunnable, 1500L)
     }
 
     private fun diopterToProgress(diopters: Float): Int {
@@ -513,15 +725,16 @@ class MiraBarcodeScannerFragment : Fragment() {
 
     private fun formatDiopterReadout(diopters: Float): String {
         val cm = max(4, (100f / max(0.5f, diopters)).roundToInt())
-        val lensTag = if (isUsingTelephotoLens) " • Tele" else ""
         return if (!supportsManualDiopter && focusStrategy == FocusStrategy.MACRO_MODE) {
-            if (isArabic) "🎛️ ديوبتر يدوي غير مدعوم • وضع الماكرو نشط" else "🎛️ Manual diopter N/A • Macro active"
+            if (isArabic) "🎯 وضع الماكرو التلقائي نشط" else "🎯 Auto Macro Active"
         } else if (!supportsManualDiopter) {
-            if (isArabic) "🎛️ ديوبتر يدوي غير مدعوم على هذه العدسة" else "🎛️ Manual diopter unsupported on lens"
+            if (isArabic) "🎯 تركيز تلقائي مستمر (AF)" else "🎯 Continuous Auto Focus"
+        } else if (focusStrategy != FocusStrategy.FIXED_DIOPTER) {
+            if (isArabic) "🎯 تركيز تلقائي نشط • حرّك للضبط اليدوي" else "🎯 Auto Focus • Slide for manual"
         } else if (isArabic) {
-            String.format(Locale.US, "🎛️ تركيز يدوي: %.1fD (~%d سم)%s", diopters, cm, lensTag)
+            String.format(Locale.US, "🎛️ تركيز يدوي: %.1fD (~%d سم)", diopters, cm)
         } else {
-            String.format(Locale.US, "🎛️ Manual Focus: %.1fD (~%d cm)%s", diopters, cm, lensTag)
+            String.format(Locale.US, "🎛️ Manual Focus: %.1fD (~%d cm)", diopters, cm)
         }
     }
 
@@ -533,6 +746,60 @@ class MiraBarcodeScannerFragment : Fragment() {
             diopterSeekBar?.alpha = if (enabled) 1.0f else 0.45f
             diopterSeekBar?.progress = diopterToProgress(targetFocusDiopters)
             tvDiopterReadout?.text = formatDiopterReadout(targetFocusDiopters)
+            tvLensBadge?.text = if (isUsingTelephotoLens) "Telephoto" else "Main Lens"
+
+            for ((chip, cmTarget) in distancePresetChips) {
+                chip.text = formatDistanceChipLabel(cmTarget)
+                chip.isEnabled = enabled
+                chip.alpha = if (enabled) 1.0f else 0.45f
+            }
+            updateFocusModeChipsSelection()
+        }
+    }
+
+    private fun updateFocusModeChipsSelection() {
+        try {
+            val isManual = focusStrategy == FocusStrategy.FIXED_DIOPTER && supportsManualDiopter
+
+            btnAutoFocusChip?.let { autoBtn ->
+                val active = !isManual
+                autoBtn.background = GradientDrawable().apply {
+                    cornerRadius = dp(14).toFloat()
+                    if (active) {
+                        setColor(COLOR_CYAN)
+                    } else {
+                        setColor(Color.parseColor("#162238"))
+                        setStroke(dp(1), Color.parseColor("#334155"))
+                    }
+                }
+                autoBtn.setTextColor(
+                    if (active) Color.parseColor("#060B19")
+                    else Color.parseColor("#94A3B8")
+                )
+            }
+
+            for ((chip, cmTarget) in distancePresetChips) {
+                val targetD = max(
+                    MIN_DIOPTERS,
+                    min(max(MIN_DIOPTERS + 0.5f, maxLensDiopters), 100f / max(1, cmTarget).toFloat())
+                )
+                val isSelected = isManual && abs(targetFocusDiopters - targetD) < 0.45f
+
+                chip.background = GradientDrawable().apply {
+                    cornerRadius = dp(12).toFloat()
+                    if (isSelected) {
+                        setColor(COLOR_GOLD)
+                    } else {
+                        setColor(Color.parseColor("#131D31"))
+                        setStroke(dp(1), Color.parseColor("#2A3954"))
+                    }
+                }
+                chip.setTextColor(
+                    if (isSelected) Color.parseColor("#060B19")
+                    else Color.parseColor("#E2E8F0")
+                )
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -552,6 +819,7 @@ class MiraBarcodeScannerFragment : Fragment() {
         focusStrategy = FocusStrategy.FIXED_DIOPTER
         mainHandler.removeCallbacks(periodicFocusRunnable)
         tvDiopterReadout?.text = formatDiopterReadout(clamped)
+        updateFocusModeChipsSelection()
         refreshDistanceUi()
 
         if (updateUiOnly) return
@@ -583,28 +851,28 @@ class MiraBarcodeScannerFragment : Fragment() {
                     if (continuousBatchMode) {
                         "ثبّت المسافة $actualFocusCm سم (%.1fD) • مسح متتالي".format(Locale.US, targetFocusDiopters)
                     } else {
-                        "ثبّت المسافة $actualFocusCm سم (%.1fD) • زوم حتى 2.8x".format(Locale.US, targetFocusDiopters)
+                        "ضع الكود داخل المربع الذهبي على بُعد $actualFocusCm سم".format(Locale.US)
                     }
                 } else {
                     if (continuousBatchMode) {
                         "Hold $actualFocusCm cm (%.1fD) • Batch Scan".format(Locale.US, targetFocusDiopters)
                     } else {
-                        "Hold $actualFocusCm cm (%.1fD) • Zoom up to 2.8x".format(Locale.US, targetFocusDiopters)
+                        "Center code inside gold reticle at $actualFocusCm cm"
                     }
                 }
             }
             FocusStrategy.MACRO_MODE -> {
                 if (isArabic) {
-                    "وضع الماكرو نشط • قرّب تدريجياً مع الحفاظ على الوضوح"
+                    "وضع الماكرو نشط • ضع الكود داخل المربع الذهبي"
                 } else {
-                    "Macro mode active • Adjust distance for sharp focus"
+                    "Macro active • Align micro-code in gold reticle"
                 }
             }
             FocusStrategy.CONTINUOUS -> {
                 if (isArabic) {
-                    "أبعد الكاميرا 15-20 سم واضبط الزوم بين 1.6x و2.2x"
+                    "ضع الكود داخل المربع الذهبي واضبط الزوم حسب الحجم"
                 } else {
-                    "Hold 15-20 cm away • Keep zoom around 1.6x-2.2x"
+                    "Center code in gold reticle • Adjust zoom as needed"
                 }
             }
         }
@@ -613,7 +881,6 @@ class MiraBarcodeScannerFragment : Fragment() {
     private fun refreshDistanceUi() {
         mainHandler.post {
             if (isViewDestroyed) return@post
-            tvDistanceHint?.text = buildDistanceHintText()
             if (isScanning) {
                 tvScanStatus?.apply {
                     text = "🎯 ${buildDistanceHintText()}"
@@ -626,10 +893,17 @@ class MiraBarcodeScannerFragment : Fragment() {
     private fun updateAntiGlareButtonText() {
         val chip = btnAntiGlareChip ?: return
         chip.text = when (exposureLevelStep) {
-            1 -> if (isArabic) "🌗 مضاد وهج البطاقات (نشط)" else "🌗 Anti-Glare Mode (Active)"
-            2 -> if (isArabic) "🌑 إزالة انعكاس الذهب والليزر" else "🌑 Gold/Laser Glare Shield"
-            else -> if (isArabic) "☀️ إضاءة قياسية" else "☀️ Standard Exposure"
+            1 -> if (isArabic) "🌗 مضاد وهج (-1 EV)" else "🌗 Anti-Glare (-1 EV)"
+            2 -> if (isArabic) "🌑 درع الذهب (-2 EV)" else "🌑 Gold Shield (-2 EV)"
+            else -> if (isArabic) "☀️ إضاءة قياسية" else "☀️ Standard EV"
         }
+        chip.setTextColor(
+            when (exposureLevelStep) {
+                1 -> COLOR_CYAN
+                2 -> COLOR_GOLD
+                else -> Color.parseColor("#E2E8F0")
+            }
+        )
     }
 
     private fun applyExposureStep() {
@@ -659,11 +933,11 @@ class MiraBarcodeScannerFragment : Fragment() {
                 val isSelected = abs(activeZoom - preset) < 0.3f
 
                 chip.background = GradientDrawable().apply {
-                    cornerRadius = dp(20).toFloat()
+                    cornerRadius = dp(16).toFloat()
                     if (isSelected) {
                         setColor(COLOR_GOLD)
                     } else {
-                        setColor(Color.TRANSPARENT)
+                        setColor(Color.parseColor("#131D31"))
                     }
                 }
                 chip.setTextColor(
@@ -680,6 +954,86 @@ class MiraBarcodeScannerFragment : Fragment() {
             Math.round(value * resources.displayMetrics.density)
         } catch (_: Exception) {
             value
+        }
+    }
+
+    /**
+     * مؤشر تصويب مركزي ذهبي يوضح للمستخدم منطقة الفحص عالية الدقة (28% ROI)
+     */
+    private inner class MicroReticleView(context: Context) : View(context) {
+        private var isSuccessHighlight = false
+
+        private val cornerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = COLOR_GOLD
+            style = Paint.Style.STROKE
+            strokeWidth = dp(3).toFloat()
+            strokeCap = Paint.Cap.ROUND
+        }
+
+        private val innerFramePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#4438BDF8")
+            style = Paint.Style.STROKE
+            strokeWidth = dp(1).toFloat()
+        }
+
+        private val crosshairPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#AA38BDF8")
+            style = Paint.Style.STROKE
+            strokeWidth = dp(1).toFloat()
+        }
+
+        fun flashSuccess() {
+            isSuccessHighlight = true
+            invalidate()
+            postDelayed({
+                isSuccessHighlight = false
+                invalidate()
+            }, 420L)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (width <= 0 || height <= 0) return
+
+            val cx = width * 0.5f
+            val cy = height * 0.43f // متمركز في مساحة المعاينة فوق لوحة التحكم السفلية
+            val boxSize = min(width, height) * 0.34f
+            val half = boxSize * 0.5f
+            val bracketLen = boxSize * 0.22f
+
+            val left = cx - half
+            val top = cy - half
+            val right = cx + half
+            val bottom = cy + half
+
+            cornerPaint.color = if (isSuccessHighlight) COLOR_SUCCESS else COLOR_GOLD
+            innerFramePaint.color = if (isSuccessHighlight) {
+                Color.parseColor("#8810B981")
+            } else {
+                Color.parseColor("#4438BDF8")
+            }
+
+            // إطار داخلي خفيف لمنطقة الكود المجهري
+            canvas.drawRect(left, top, right, bottom, innerFramePaint)
+
+            // الزوايا الذهبية الأربع
+            // أعلى يسار
+            canvas.drawLine(left, top + bracketLen, left, top, cornerPaint)
+            canvas.drawLine(left, top, left + bracketLen, top, cornerPaint)
+            // أعلى يمين
+            canvas.drawLine(right - bracketLen, top, right, top, cornerPaint)
+            canvas.drawLine(right, top, right, top + bracketLen, cornerPaint)
+            // أسفل يسار
+            canvas.drawLine(left, bottom - bracketLen, left, bottom, cornerPaint)
+            canvas.drawLine(left, bottom, left + bracketLen, bottom, cornerPaint)
+            // أسفل يمين
+            canvas.drawLine(right - bracketLen, bottom, right, bottom, cornerPaint)
+            canvas.drawLine(right, bottom, right, bottom - bracketLen, cornerPaint)
+
+            // علامة + دقيقة في المنتصف
+            val crossHalf = dp(7).toFloat()
+            canvas.drawLine(cx - crossHalf, cy, cx + crossHalf, cy, crosshairPaint)
+            canvas.drawLine(cx, cy - crossHalf, cx, cy + crossHalf, crosshairPaint)
         }
     }
 
@@ -848,9 +1202,9 @@ class MiraBarcodeScannerFragment : Fragment() {
             }
             tvScanStatus?.apply {
                 text = if (isArabic) {
-                    "🎯 وجّه الكاميرا نحو الكود المجهري"
+                    "🎯 وجّه الكود المجهري داخل الإطار الذهبي"
                 } else {
-                    "🎯 Point camera at the micro-code"
+                    "🎯 Align micro-code inside gold frame"
                 }
                 setTextColor(COLOR_READY)
             }
@@ -929,6 +1283,7 @@ class MiraBarcodeScannerFragment : Fragment() {
         val prevDiopters = targetFocusDiopters
         val prevStrategy = focusStrategy
         focusStrategy = FocusStrategy.CONTINUOUS
+        defaultAutoStrategy = FocusStrategy.CONTINUOUS
         supportsManualDiopter = false
         maxLensDiopters = TARGET_MICRO_DIOPTERS
         targetFocusDiopters = TARGET_MICRO_DIOPTERS
@@ -947,7 +1302,6 @@ class MiraBarcodeScannerFragment : Fragment() {
             }
             if (backInfos.isEmpty()) return defaultSelector
 
-            // اختيار عدسة التيليفوتو فقط إذا كان بعدها البؤري أطول وتدعم تركيزاً قريباً عملياً (<= 40 سم)
             val candidates = backInfos.map { info ->
                 val c2Info = Camera2CameraInfo.from(info)
                 val focal = c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_FOCAL_LENGTH) ?: 0f
@@ -979,11 +1333,14 @@ class MiraBarcodeScannerFragment : Fragment() {
                     maxLensDiopters = minFocusDist
                 }
 
+                val hasMacro = afModes?.contains(CaptureRequest.CONTROL_AF_MODE_MACRO) == true
+                defaultAutoStrategy = if (hasMacro) FocusStrategy.MACRO_MODE else FocusStrategy.CONTINUOUS
+
                 if (preserveManualDiopter && supportsManualDiopter && prevStrategy == FocusStrategy.FIXED_DIOPTER) {
                     focusStrategy = FocusStrategy.FIXED_DIOPTER
                     targetFocusDiopters = max(MIN_DIOPTERS, min(maxLensDiopters, prevDiopters))
                     actualFocusCm = max(4, (100f / targetFocusDiopters).roundToInt())
-                } else if (afModes?.contains(CaptureRequest.CONTROL_AF_MODE_MACRO) == true) {
+                } else if (hasMacro) {
                     focusStrategy = FocusStrategy.MACRO_MODE
                     if (supportsManualDiopter) {
                         targetFocusDiopters = max(MIN_DIOPTERS, min(TARGET_MICRO_DIOPTERS, maxLensDiopters))
@@ -1592,6 +1949,7 @@ class MiraBarcodeScannerFragment : Fragment() {
         mainHandler.post {
             if (!isViewDestroyed) {
                 try {
+                    microReticleView?.flashSuccess()
                     tvScanStatus?.apply {
                         text = if (continuousBatchMode) {
                             if (isArabic) {
@@ -1893,6 +2251,7 @@ class MiraBarcodeScannerFragment : Fragment() {
         mainHandler.removeCallbacksAndMessages(null)
         unregisterHardware2DScannerReceiver()
         zoomChipViews.clear()
+        distancePresetChips.clear()
 
         try {
             scanLine?.animate()?.cancel()
@@ -1930,12 +2289,14 @@ class MiraBarcodeScannerFragment : Fragment() {
         tvScanStatus = null
         tvScannedData = null
         tvZoomLevel = null
-        tvDistanceHint = null
+        microReticleView = null
         tvDiopterReadout = null
+        tvLensBadge = null
         diopterSeekBar = null
         btnClose = null
         btnFlash = null
         btnAntiGlareChip = null
+        btnAutoFocusChip = null
 
         super.onDestroyView()
     }
@@ -1977,8 +2338,12 @@ class MiraBarcodeScannerFragment : Fragment() {
         private const val BATCH_SCAN_COOLDOWN_MS = 1050L
 
         private val COLOR_READY = Color.parseColor("#38BDF8")
+        private val COLOR_CYAN = Color.parseColor("#38BDF8")
         private val COLOR_SUCCESS = Color.parseColor("#10B981")
         private val COLOR_GOLD = Color.parseColor("#D4AF37")
+        private val COLOR_GOLD_BORDER = Color.parseColor("#66D4AF37")
+        private val COLOR_GLASS_NAVY = Color.parseColor("#CC0A101D")
+        private val COLOR_GLASS_NAVY_HEAVY = Color.parseColor("#E60A101D")
 
         private const val MIN_ZOOM = 1.0f
         private const val DEFAULT_INITIAL_ZOOM = 1.0f
@@ -1991,5 +2356,6 @@ class MiraBarcodeScannerFragment : Fragment() {
         private const val TARGET_MICRO_DIOPTERS = 6.0f
 
         private val ZOOM_PRESETS = floatArrayOf(1.0f, 1.6f, 2.2f, 2.8f)
+        private val QUICK_DISTANCE_CM_PRESETS = intArrayOf(12, 17, 25, 40)
     }
 }
