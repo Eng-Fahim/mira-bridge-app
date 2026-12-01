@@ -12,13 +12,14 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * ✅ MiraLocalItemCache v2.1 — مخزن محلي آمن للخيوط وعالي الأداء
+ * MiraLocalItemCache v2.2 — مخزن محلي آمن للخيوط مع فهرسة موحّدة وعزل الفروع
  */
 public class MiraLocalItemCache {
 
@@ -38,8 +39,6 @@ public class MiraLocalItemCache {
     private final Handler debounceHandler = new Handler(Looper.getMainLooper());
     private final Runnable pendingSaveTask = this::saveCacheNow;
 
-    // ==================== Singleton ====================
-
     public static MiraLocalItemCache getInstance(Context context) {
         if (instance == null) {
             synchronized (MiraLocalItemCache.class) {
@@ -56,7 +55,10 @@ public class MiraLocalItemCache {
         loadCache();
     }
 
-    // ==================== Load ====================
+    private String normalizeKey(String raw) {
+        if (raw == null) return "";
+        return raw.trim().toUpperCase(Locale.ROOT);
+    }
 
     private void loadCache() {
         try {
@@ -77,13 +79,17 @@ public class MiraLocalItemCache {
 
             Log.d(TAG, "✅ Loaded " + uniqueItems.size()
                     + " unique items (indexed: " + itemCache.size() + ")");
-
         } catch (Exception e) {
             Log.e(TAG, "loadCache error: " + e.getMessage(), e);
         }
     }
 
-    // ==================== Register Item ====================
+    private void indexValue(String rawValue, JSONObject item) {
+        String clean = rawValue != null ? rawValue.trim() : "";
+        if (clean.isEmpty()) return;
+        itemCache.put(clean, item);
+        itemCache.put(clean.toUpperCase(Locale.ROOT), item);
+    }
 
     private void registerItem(JSONObject item) {
         if (item == null) return;
@@ -98,35 +104,33 @@ public class MiraLocalItemCache {
             String barcode = item.optString("barcode", "").trim();
             String id = item.optString("id",
                     item.optString("item_id", "")).trim();
+            int branchId = item.optInt("branch_id", 0);
 
-            String primaryKey = !epc.isEmpty() ? epc
-                    : (!serial.isEmpty() ? "SN:" + serial
-                    : (!id.isEmpty() ? "ID:" + id
+            String baseKey = !epc.isEmpty() ? "EPC:" + epc.toUpperCase(Locale.ROOT)
+                    : (!serial.isEmpty() ? "SN:" + serial.toUpperCase(Locale.ROOT)
+                    : (!id.isEmpty() ? "ID:" + id.toUpperCase(Locale.ROOT)
                     : "UNKNOWN:" + System.identityHashCode(item)));
 
+            String primaryKey = branchId > 0 ? ("B" + branchId + ":" + baseKey) : baseKey;
             uniqueItems.put(primaryKey, item);
 
-            if (!epc.isEmpty()) itemCache.put(epc, item);
-            if (!rfidEpc.isEmpty() && !rfidEpc.equals(epc)) {
-                itemCache.put(rfidEpc, item);
-            }
-            if (!serial.isEmpty()) itemCache.put(serial, item);
-            if (!gtin.isEmpty()) itemCache.put(gtin, item);
-            if (!barcode.isEmpty()) itemCache.put(barcode, item);
-            if (!id.isEmpty()) itemCache.put(id, item);
+            indexValue(epc, item);
+            indexValue(rfidEpc, item);
+            indexValue(serial, item);
+            indexValue(gtin, item);
+            indexValue(barcode, item);
+            indexValue(id, item);
 
         } catch (Exception e) {
             Log.e(TAG, "registerItem error: " + e.getMessage());
         }
     }
 
-    // ==================== Cache Operations ====================
-
     public void cacheItem(String code, JSONObject item) {
         if (item == null) return;
         try {
             if (code != null && !code.trim().isEmpty()) {
-                itemCache.put(code.trim(), item);
+                indexValue(code, item);
             }
             registerItem(item);
             scheduleSave();
@@ -152,24 +156,69 @@ public class MiraLocalItemCache {
         }
     }
 
-    // ==================== Lookup ====================
+    public void replaceBranchItems(int branchId, JSONArray items) {
+        if (branchId <= 0) {
+            cacheAllItems(items);
+            return;
+        }
+        try {
+            clearBranch(branchId);
+            if (items != null) {
+                for (int i = 0; i < items.length(); i++) {
+                    JSONObject item = items.optJSONObject(i);
+                    if (item != null) {
+                        if (!item.has("branch_id") || item.optInt("branch_id", 0) <= 0) {
+                            item.put("branch_id", branchId);
+                        }
+                        registerItem(item);
+                    }
+                }
+            }
+            scheduleSave();
+        } catch (Exception e) {
+            Log.e(TAG, "replaceBranchItems error: " + e.getMessage(), e);
+        }
+    }
+
+    public void clearBranch(int branchId) {
+        if (branchId <= 0) return;
+        List<String> keysToRemove = new ArrayList<>();
+        for (Map.Entry<String, JSONObject> entry : uniqueItems.entrySet()) {
+            JSONObject obj = entry.getValue();
+            if (obj != null && obj.optInt("branch_id", 0) == branchId) {
+                keysToRemove.add(entry.getKey());
+            }
+        }
+        for (String k : keysToRemove) {
+            uniqueItems.remove(k);
+        }
+
+        List<String> indexKeysToRemove = new ArrayList<>();
+        for (Map.Entry<String, JSONObject> entry : itemCache.entrySet()) {
+            JSONObject obj = entry.getValue();
+            if (obj != null && obj.optInt("branch_id", 0) == branchId) {
+                indexKeysToRemove.add(entry.getKey());
+            }
+        }
+        for (String k : indexKeysToRemove) {
+            itemCache.remove(k);
+        }
+    }
 
     public JSONObject findItemComprehensive(String code) {
         try {
             if (code == null || code.trim().isEmpty()) return null;
             String cleanCode = code.trim();
+            String upperCode = cleanCode.toUpperCase(Locale.ROOT);
 
             JSONObject direct = itemCache.get(cleanCode);
             if (direct != null) return direct;
 
-            for (Map.Entry<String, JSONObject> entry : itemCache.entrySet()) {
-                if (entry.getKey().equalsIgnoreCase(cleanCode)) {
-                    return entry.getValue();
-                }
-            }
+            JSONObject upperMatch = itemCache.get(upperCode);
+            if (upperMatch != null) return upperMatch;
 
             for (JSONObject item : uniqueItems.values()) {
-                if (matchesAnyField(item, cleanCode)) {
+                if (matchesAnyField(item, upperCode)) {
                     return item;
                 }
             }
@@ -180,20 +229,20 @@ public class MiraLocalItemCache {
         }
     }
 
-    private boolean matchesAnyField(JSONObject item, String code) {
-        String epc = item.optString("epc", "");
-        String serial = item.optString("serial", item.optString("serial_number", ""));
-        String gtin = item.optString("gtin", item.optString("gtin13", ""));
-        String barcode = item.optString("barcode", "");
-        String rfidEpc = item.optString("rfid_epc", "");
-        String id = item.optString("id", item.optString("item_id", ""));
+    private boolean matchesAnyField(JSONObject item, String upperCode) {
+        String epc = normalizeKey(item.optString("epc", ""));
+        String serial = normalizeKey(item.optString("serial", item.optString("serial_number", "")));
+        String gtin = normalizeKey(item.optString("gtin", item.optString("gtin13", "")));
+        String barcode = normalizeKey(item.optString("barcode", ""));
+        String rfidEpc = normalizeKey(item.optString("rfid_epc", ""));
+        String id = normalizeKey(item.optString("id", item.optString("item_id", "")));
 
-        return code.equalsIgnoreCase(epc)
-                || code.equalsIgnoreCase(serial)
-                || code.equalsIgnoreCase(gtin)
-                || code.equalsIgnoreCase(barcode)
-                || code.equalsIgnoreCase(rfidEpc)
-                || code.equalsIgnoreCase(id);
+        return upperCode.equals(epc)
+                || upperCode.equals(serial)
+                || upperCode.equals(gtin)
+                || upperCode.equals(barcode)
+                || upperCode.equals(rfidEpc)
+                || upperCode.equals(id);
     }
 
     private boolean matchesBranch(JSONObject item, int branchId) {
@@ -206,17 +255,23 @@ public class MiraLocalItemCache {
         return findItemComprehensive(code);
     }
 
-    // ==================== Specialized Finders ====================
-
     public JSONObject findByEpc(String epc, int branchId) {
         if (epc == null || epc.trim().isEmpty()) return null;
         String clean = epc.trim();
+        String upper = clean.toUpperCase(Locale.ROOT);
+
         JSONObject item = itemCache.get(clean);
         if (item != null && matchesBranch(item, branchId)) return item;
 
-        for (Map.Entry<String, JSONObject> e : itemCache.entrySet()) {
-            if (e.getKey().equalsIgnoreCase(clean) && matchesBranch(e.getValue(), branchId)) {
-                return e.getValue();
+        item = itemCache.get(upper);
+        if (item != null && matchesBranch(item, branchId)) return item;
+
+        for (JSONObject candidate : uniqueItems.values()) {
+            if (!matchesBranch(candidate, branchId)) continue;
+            String cEpc = normalizeKey(candidate.optString("epc", ""));
+            String cRfidEpc = normalizeKey(candidate.optString("rfid_epc", ""));
+            if (upper.equals(cEpc) || upper.equals(cRfidEpc)) {
+                return candidate;
             }
         }
         return null;
@@ -224,38 +279,36 @@ public class MiraLocalItemCache {
 
     public JSONObject findBySerialNumber(String serial, int branchId) {
         if (serial == null || serial.trim().isEmpty()) return null;
-        String clean = serial.trim();
+        String upper = serial.trim().toUpperCase(Locale.ROOT);
         for (JSONObject item : uniqueItems.values()) {
             if (!matchesBranch(item, branchId)) continue;
-            String s = item.optString("serial", item.optString("serial_number", ""));
-            if (s.equalsIgnoreCase(clean)) return item;
+            String s = normalizeKey(item.optString("serial", item.optString("serial_number", "")));
+            if (upper.equals(s)) return item;
         }
         return null;
     }
 
     public JSONObject findByGtin(String gtin, int branchId) {
         if (gtin == null || gtin.trim().isEmpty()) return null;
-        String clean = gtin.trim();
+        String upper = gtin.trim().toUpperCase(Locale.ROOT);
         for (JSONObject item : uniqueItems.values()) {
             if (!matchesBranch(item, branchId)) continue;
-            String g = item.optString("gtin", item.optString("gtin13", ""));
-            if (g.equalsIgnoreCase(clean)) return item;
+            String g = normalizeKey(item.optString("gtin", item.optString("gtin13", "")));
+            if (upper.equals(g)) return item;
         }
         return null;
     }
 
     public JSONObject findByBarcode(String barcode, int branchId) {
         if (barcode == null || barcode.trim().isEmpty()) return null;
-        String clean = barcode.trim();
+        String upper = barcode.trim().toUpperCase(Locale.ROOT);
         for (JSONObject item : uniqueItems.values()) {
             if (!matchesBranch(item, branchId)) continue;
-            String b = item.optString("barcode", "");
-            if (b.equalsIgnoreCase(clean)) return item;
+            String b = normalizeKey(item.optString("barcode", ""));
+            if (upper.equals(b)) return item;
         }
         return null;
     }
-
-    // ==================== Status Updates ====================
 
     public void markItemAsSold(String epc) {
         if (epc == null || epc.trim().isEmpty()) return;
@@ -270,6 +323,7 @@ public class MiraLocalItemCache {
                 item.put("vault_status", "sold");
                 item.put("last_update", System.currentTimeMillis());
             }
+            registerItem(item);
             scheduleSave();
         } catch (Exception e) {
             Log.e(TAG, "markItemAsSold error: " + e.getMessage(), e);
@@ -293,14 +347,13 @@ public class MiraLocalItemCache {
                     item.put("is_refunded", true);
                     item.put("last_update", System.currentTimeMillis());
                 }
+                registerItem(item);
                 scheduleSave();
             }
         } catch (Exception e) {
             Log.e(TAG, "markItemAsAvailable error: " + e.getMessage(), e);
         }
     }
-
-    // ==================== Save (Debounced + Background) ====================
 
     private void scheduleSave() {
         debounceHandler.removeCallbacks(pendingSaveTask);
@@ -326,8 +379,6 @@ public class MiraLocalItemCache {
             }
         });
     }
-
-    // ==================== Utility ====================
 
     public List<JSONObject> getAllItems(int branchId) {
         if (branchId <= 0) {
