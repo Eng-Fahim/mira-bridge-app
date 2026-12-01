@@ -8,12 +8,17 @@ import com.example.uhf.api.MiraApiClient;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * MiraItemSyncManager v2.1 — مزامنة آمنة للكتالوج والبحث المحلي للجرد ونقاط البيع
+ * MiraItemSyncManager v2.2 — مزامنة كاملة متعددة الصفحات للكتالوج والبحث المحلي للجرد ونقاط البيع
  */
 public class MiraItemSyncManager {
 
@@ -25,6 +30,7 @@ public class MiraItemSyncManager {
     private final MiraLocalItemCache itemCache;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean isSyncing = new AtomicBoolean(false);
+    private final CopyOnWriteArrayList<SyncCallback> pendingCallbacks = new CopyOnWriteArrayList<>();
 
     public interface SyncCallback {
         void onSyncComplete(int itemCount);
@@ -62,53 +68,81 @@ public class MiraItemSyncManager {
     }
 
     public void syncAllItems(int branchId, SyncCallback callback) {
+        if (callback != null) {
+            pendingCallbacks.add(callback);
+        }
+
         if (!isSyncing.compareAndSet(false, true)) {
-            Log.d(TAG, "Already syncing, skipping duplicate request");
+            Log.d(TAG, "Sync already in progress — queued callback for branch=" + branchId);
             return;
         }
 
         executor.execute(() -> {
             try {
-                Log.d(TAG, "🔄 Starting full item sync for branch=" + branchId);
+                Log.d(TAG, "🔄 Starting full multi-page item sync for branch=" + branchId);
 
                 JSONArray collectedItems = new JSONArray();
+                Set<String> seenKeys = new HashSet<>();
                 int page = 1;
-                int perPage = 200;
-                boolean hasMore = true;
+                final int perPage = 200;
+                final int maxPages = 100;
 
-                while (hasMore) {
+                while (page <= maxPages) {
                     String endpoint = "/branches/" + branchId
                             + "/inventory/items?page=" + page
                             + "&per_page=" + perPage;
 
                     MiraApiClient.ApiResponse response = apiClient.getWithAuth(endpoint);
 
-                    if (response != null && response.isSuccess && response.data != null) {
-                        JSONArray pageItems = response.data.optJSONArray("items");
-                        if (pageItems == null) {
-                            pageItems = response.data.optJSONArray("data");
-                        }
-
-                        if (pageItems != null && pageItems.length() > 0) {
-                            for (int i = 0; i < pageItems.length(); i++) {
-                                JSONObject obj = pageItems.optJSONObject(i);
-                                if (obj != null) {
-                                    collectedItems.put(obj);
-                                }
-                            }
-                            page++;
-                            if (pageItems.length() < perPage) {
-                                hasMore = false;
-                            }
-                        } else {
-                            hasMore = false;
-                        }
-                    } else {
+                    if (response == null || !response.isSuccess || response.data == null) {
                         String err = (response != null && response.error != null)
                                 ? response.error
                                 : "Failed to sync items on page " + page;
                         throw new Exception(err);
                     }
+
+                    JSONArray pageItems = extractItemsArray(response.data);
+                    if (pageItems == null || pageItems.length() == 0) {
+                        break;
+                    }
+
+                    int newlyAddedInPage = 0;
+                    for (int i = 0; i < pageItems.length(); i++) {
+                        JSONObject obj = pageItems.optJSONObject(i);
+                        if (obj == null) continue;
+
+                        if (!obj.has("branch_id") || obj.isNull("branch_id") || obj.optInt("branch_id", 0) <= 0) {
+                            obj.put("branch_id", branchId);
+                        }
+
+                        String uniqueKey = buildDedupKey(obj, page, i);
+                        if (seenKeys.add(uniqueKey)) {
+                            collectedItems.put(obj);
+                            newlyAddedInPage++;
+                        }
+                    }
+
+                    // حماية من التكرار إذا تجاهل السيرفر معامل page وأعاد نفس الصفحة الأولى
+                    if (newlyAddedInPage == 0) {
+                        break;
+                    }
+
+                    JSONObject meta = extractMetaObject(response.data);
+                    int lastPage = (meta != null)
+                            ? meta.optInt("last_page", meta.optInt("total_pages", -1))
+                            : -1;
+                    int totalItems = (meta != null)
+                            ? meta.optInt("total", meta.optInt("total_items", -1))
+                            : -1;
+
+                    if (lastPage > 0 && page >= lastPage) {
+                        break;
+                    }
+                    if (totalItems > 0 && collectedItems.length() >= totalItems) {
+                        break;
+                    }
+
+                    page++;
                 }
 
                 if (collectedItems.length() > 0) {
@@ -117,21 +151,96 @@ public class MiraItemSyncManager {
                 itemCache.updateLastSyncTime();
 
                 int totalSynced = collectedItems.length();
-                Log.d(TAG, "✅ Synced " + totalSynced + " items for branch=" + branchId);
+                Log.d(TAG, "✅ Synced " + totalSynced + " items across " + page + " page(s) for branch=" + branchId);
 
-                if (callback != null) {
-                    callback.onSyncComplete(totalSynced);
-                }
+                notifySyncComplete(totalSynced);
 
             } catch (Exception e) {
                 Log.e(TAG, "syncAllItems error: " + e.getMessage(), e);
-                if (callback != null) {
-                    callback.onSyncError(e.getMessage() != null ? e.getMessage() : "Sync error");
-                }
+                notifySyncError(e.getMessage() != null ? e.getMessage() : "Sync error");
             } finally {
                 isSyncing.set(false);
             }
         });
+    }
+
+    private JSONArray extractItemsArray(JSONObject root) {
+        JSONArray arr = root.optJSONArray("items");
+        if (arr != null) return arr;
+
+        arr = root.optJSONArray("data");
+        if (arr != null) return arr;
+
+        JSONObject nestedData = root.optJSONObject("data");
+        if (nestedData != null) {
+            arr = nestedData.optJSONArray("items");
+            if (arr != null) return arr;
+            arr = nestedData.optJSONArray("data");
+            if (arr != null) return arr;
+        }
+        return null;
+    }
+
+    private JSONObject extractMetaObject(JSONObject root) {
+        JSONObject meta = root.optJSONObject("meta");
+        if (meta != null) return meta;
+
+        meta = root.optJSONObject("pagination");
+        if (meta != null) return meta;
+
+        JSONObject nestedData = root.optJSONObject("data");
+        if (nestedData != null) {
+            meta = nestedData.optJSONObject("meta");
+            if (meta != null) return meta;
+            meta = nestedData.optJSONObject("pagination");
+            if (meta != null) return meta;
+            if (nestedData.has("last_page") || nestedData.has("total")) {
+                return nestedData;
+            }
+        }
+
+        if (root.has("last_page") || root.has("total")) {
+            return root;
+        }
+        return null;
+    }
+
+    private String buildDedupKey(JSONObject obj, int page, int index) {
+        int id = obj.optInt("id", obj.optInt("item_id", 0));
+        if (id > 0) return "ID_" + id;
+
+        String epc = obj.optString("rfid_epc", "").trim();
+        if (!epc.isEmpty() && !"null".equalsIgnoreCase(epc)) return "EPC_" + epc;
+
+        String serial = obj.optString("serial_number", "").trim();
+        if (!serial.isEmpty() && !"null".equalsIgnoreCase(serial)) return "SER_" + serial;
+
+        String gtin = obj.optString("gtin13", "").trim();
+        if (!gtin.isEmpty() && !"null".equalsIgnoreCase(gtin)) return "GTIN_" + gtin;
+
+        return "ROW_" + page + "_" + index;
+    }
+
+    private void notifySyncComplete(int totalSynced) {
+        List<SyncCallback> snapshot = new ArrayList<>(pendingCallbacks);
+        pendingCallbacks.clear();
+        for (SyncCallback cb : snapshot) {
+            try {
+                cb.onSyncComplete(totalSynced);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void notifySyncError(String error) {
+        List<SyncCallback> snapshot = new ArrayList<>(pendingCallbacks);
+        pendingCallbacks.clear();
+        for (SyncCallback cb : snapshot) {
+            try {
+                cb.onSyncError(error);
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     public void findItem(String code, ItemLookupCallback callback) {
