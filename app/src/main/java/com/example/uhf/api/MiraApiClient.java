@@ -550,10 +550,24 @@ public class MiraApiClient {
                                       boolean requiresAuth,
                                       int connectTimeout,
                                       int readTimeout) {
+        return executeWithPrefix(API_PREFIX, method, endpoint, payload,
+                requiresAuth, connectTimeout, readTimeout);
+    }
+
+    private ApiResponse executeWithPrefix(String prefix,
+                                          String method,
+                                          String endpoint,
+                                          JSONObject payload,
+                                          boolean requiresAuth,
+                                          int connectTimeout,
+                                          int readTimeout) {
         HttpURLConnection conn = null;
         try {
             String cleanEndpoint = endpoint.startsWith("/") ? endpoint.substring(1) : endpoint;
-            String fullUrl = apiUrl + cleanEndpoint;
+            String cleanPrefix = (prefix != null && !prefix.isEmpty())
+                    ? (prefix.endsWith("/") ? prefix : prefix + "/")
+                    : "";
+            String fullUrl = normalizeBaseUrl(baseUrl) + cleanPrefix + cleanEndpoint;
             conn = openSecureConnection(fullUrl);
 
             conn.setRequestMethod(method);
@@ -577,7 +591,7 @@ public class MiraApiClient {
         } catch (java.net.UnknownHostException | java.net.ConnectException | java.net.SocketTimeoutException e) {
             return networkError(getFriendlyErrorMessage(e));
         } catch (Exception e) {
-            Log.e(TAG, "executeRequest error: " + e.getMessage(), e);
+            Log.e(TAG, "executeWithPrefix error: " + e.getMessage(), e);
             return networkError(getFriendlyErrorMessage(e));
         } finally {
             if (conn != null) conn.disconnect();
@@ -796,36 +810,8 @@ public class MiraApiClient {
     }
 
     private ApiResponse accountingRequest(String method, String endpoint, JSONObject payload) {
-        HttpURLConnection conn = null;
-        try {
-            String cleanEndpoint = endpoint.startsWith("/") ? endpoint.substring(1) : endpoint;
-            String fullUrl = normalizeBaseUrl(baseUrl) + ACCOUNTING_PREFIX + "/" + cleanEndpoint;
-            conn = openSecureConnection(fullUrl);
-
-            conn.setRequestMethod(method);
-            applyStandardHeaders(conn, true, true);
-            conn.setConnectTimeout(DEFAULT_CONNECT_TIMEOUT);
-            conn.setReadTimeout(DEFAULT_READ_TIMEOUT);
-
-            if (payload != null) {
-                conn.setDoOutput(true);
-                byte[] input = payload.toString().getBytes(StandardCharsets.UTF_8);
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(input, 0, input.length);
-                }
-            }
-
-            return buildResponse(conn);
-
-        } catch (SecurityException se) {
-            Log.e(TAG, "SECURITY: accounting refused non-HTTPS");
-            return networkError("يُشترط اتصال HTTPS آمن");
-        } catch (Exception e) {
-            Log.e(TAG, "accountingRequest error: " + e.getClass().getSimpleName());
-            return networkError(getFriendlyErrorMessage(e));
-        } finally {
-            if (conn != null) conn.disconnect();
-        }
+        return executeWithPrefix(ACCOUNTING_PREFIX, method, endpoint, payload,
+                true, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT);
     }
 
     // ==================== المصادقة ====================
@@ -934,10 +920,24 @@ public class MiraApiClient {
                 String authToken = response.data.optString("token", "");
 
                 if (!newApiKey.isEmpty() || !authToken.isEmpty()) {
-                    if (!newApiKey.isEmpty()) sessionManager.saveApiKey(newApiKey);
-                    if (newGateId != null && !newGateId.isEmpty()) sessionManager.saveGateId(newGateId);
-                    if (!authToken.isEmpty()) sessionManager.saveAuthToken(authToken);
-                    refreshCredentialsAsync();
+                    if (!newApiKey.isEmpty()) {
+                        sessionManager.saveApiKey(newApiKey);
+                        serverConfig.setApiKey(newApiKey);
+                    }
+                    if (newGateId != null && !newGateId.isEmpty()) {
+                        sessionManager.saveGateId(newGateId);
+                        serverConfig.setGateId(newGateId);
+                        try {
+                            MiraGatesSettings.getInstance(context).setDeviceGateId(newGateId);
+                        } catch (Exception ignored) {}
+                    }
+                    if (!authToken.isEmpty()) {
+                        sessionManager.saveAuthToken(authToken);
+                        try {
+                            serverConfig.saveSession(newApiKey, newGateId, authToken);
+                        } catch (Exception ignored) {}
+                    }
+                    refreshCredentials();
                 }
             } else {
                 invalidateTokenCache();
@@ -3591,4 +3591,4 @@ public class MiraApiClient {
             return t;
         }
     }
-        }
+}
