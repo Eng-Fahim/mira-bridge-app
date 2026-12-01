@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
@@ -46,10 +47,13 @@ private data class ViewerPalette(
     val bg: Color,
     val card: Color,
     val cardTop: Color,
+    val chipBg: Color,
     val border: Color,
     val gold: Color,
     val goldSoft: Color,
+    val goldGlow: Color,
     val emerald: Color,
+    val cyan: Color,
     val amber: Color,
     val danger: Color,
     val textPrimary: Color,
@@ -75,10 +79,13 @@ private fun rememberViewerPalette(): ViewerPalette {
                 bg = scheme.background,
                 card = scheme.surfaceContainerLow,
                 cardTop = scheme.surfaceContainerHigh,
+                chipBg = scheme.surfaceContainer,
                 border = scheme.outlineVariant,
                 gold = scheme.primary.takeIf { it != Color.Unspecified } ?: Color(0xFFB48A32),
                 goldSoft = scheme.secondary.takeIf { it != Color.Unspecified } ?: Color(0xFFC9A84C),
+                goldGlow = scheme.primary,
                 emerald = Color(0xFF059669),
+                cyan = Color(0xFF0284C7),
                 amber = Color(0xFFD97706),
                 danger = scheme.error.takeIf { it != Color.Unspecified } ?: Color(0xFFDC2626),
                 textPrimary = scheme.onBackground,
@@ -90,10 +97,13 @@ private fun rememberViewerPalette(): ViewerPalette {
                 bg = scheme.background.takeIf { it != Color.Unspecified } ?: Color(0xFF0A101D),
                 card = scheme.surfaceContainerLow.takeIf { it != Color.Unspecified } ?: Color(0xFF121C31),
                 cardTop = scheme.surfaceContainerHigh.takeIf { it != Color.Unspecified } ?: Color(0xFF182642),
+                chipBg = scheme.surfaceContainer.takeIf { it != Color.Unspecified } ?: Color(0xFF0E1626),
                 border = scheme.outlineVariant.takeIf { it != Color.Unspecified } ?: Color(0xFF1E2D4D),
                 gold = Color(0xFFD4AF37),
                 goldSoft = Color(0xFFC9A84C),
+                goldGlow = Color(0xFFF3D26B),
                 emerald = Color(0xFF10B981),
+                cyan = Color(0xFF0EA5E9),
                 amber = Color(0xFFF59E0B),
                 danger = Color(0xFFEF4444),
                 textPrimary = scheme.onBackground.takeIf { it != Color.Unspecified } ?: Color(0xFFF8FAFC),
@@ -106,6 +116,7 @@ private fun rememberViewerPalette(): ViewerPalette {
 
 private data class RecordCardModel(
     val title: String,
+    val highlightValue: String?,
     val badge: String?,
     val fields: List<Pair<String, String>>
 )
@@ -176,7 +187,7 @@ fun ReportViewerDialog(
             color = palette.bg
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // شريط الرأس الفاخر
+                // شريط الرأس الفاخر بأزرار منظمة
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -188,54 +199,81 @@ fun ReportViewerDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        text = viewer.title,
-                        color = palette.textPrimary,
-                        fontFamily = palette.fontFamily,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.weight(1f)
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        IconButton(onClick = {
-                            focusManager.clearFocus(force = true)
-                            onPrint()
-                        }) {
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(palette.gold.copy(alpha = 0.14f))
+                                .border(1.dp, palette.gold.copy(alpha = 0.4f), RoundedCornerShape(11.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
                             Icon(
-                                Icons.Rounded.Print,
-                                contentDescription = if (isArabic) "طباعة" else "Print",
-                                tint = palette.gold
+                                imageVector = Icons.Rounded.Analytics,
+                                contentDescription = null,
+                                tint = palette.gold,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
-                        IconButton(onClick = {
-                            focusManager.clearFocus(force = true)
-                            onExportCsv()
-                        }) {
-                            Icon(
-                                Icons.Rounded.TableChart,
-                                contentDescription = "CSV",
-                                tint = palette.emerald
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = viewer.title,
+                                color = palette.textPrimary,
+                                fontFamily = palette.fontFamily,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "$fromDate  •  $toDate",
+                                color = palette.goldSoft,
+                                fontFamily = palette.fontFamily,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        IconButton(onClick = {
-                            focusManager.clearFocus(force = true)
-                            onExportPdf()
-                        }) {
-                            Icon(
-                                Icons.Rounded.PictureAsPdf,
-                                contentDescription = "PDF",
-                                tint = palette.amber
-                            )
-                        }
-                        IconButton(onClick = safeDismiss) {
-                            Icon(
-                                Icons.Rounded.Close,
-                                contentDescription = if (isArabic) "إغلاق" else "Close",
-                                tint = palette.textMuted
-                            )
-                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ViewerToolbarBtn(
+                            icon = Icons.Rounded.Print,
+                            tint = palette.gold,
+                            palette = palette,
+                            onClick = {
+                                focusManager.clearFocus(force = true)
+                                onPrint()
+                            }
+                        )
+                        ViewerToolbarBtn(
+                            icon = Icons.Rounded.TableChart,
+                            tint = palette.emerald,
+                            palette = palette,
+                            onClick = {
+                                focusManager.clearFocus(force = true)
+                                onExportCsv()
+                            }
+                        )
+                        ViewerToolbarBtn(
+                            icon = Icons.Rounded.PictureAsPdf,
+                            tint = palette.amber,
+                            palette = palette,
+                            onClick = {
+                                focusManager.clearFocus(force = true)
+                                onExportPdf()
+                            }
+                        )
+                        ViewerToolbarBtn(
+                            icon = Icons.Rounded.Close,
+                            tint = palette.textMuted,
+                            palette = palette,
+                            onClick = safeDismiss
+                        )
                     }
                 }
 
@@ -535,6 +573,7 @@ fun ReportViewerDialog(
                         OutlinedButton(
                             onClick = { showFilterInputs = !showFilterInputs },
                             border = BorderStroke(1.dp, palette.border),
+                            shape = RoundedCornerShape(11.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(
@@ -565,6 +604,7 @@ fun ReportViewerDialog(
                                     serialNumber.trim()
                                 )
                             },
+                            shape = RoundedCornerShape(11.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = palette.gold,
                                 contentColor = palette.bg
@@ -621,35 +661,105 @@ fun ReportViewerDialog(
                             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 28.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
+                            // شريط ملخص سريع لعدد السجلات
+                            item(key = "summary_strip") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(palette.chipBg)
+                                        .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(palette.emerald)
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = if (isArabic)
+                                                "عدد السجلات: ${recordCards.size}"
+                                            else
+                                                "Records: ${recordCards.size}",
+                                            color = palette.textPrimary,
+                                            fontFamily = palette.fontFamily,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                    Text(
+                                        text = if (isArabic) "عرض تفصيلي منظم" else "Structured View",
+                                        color = palette.goldSoft,
+                                        fontFamily = palette.fontFamily,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+
+                            // الرسم البياني داخل حاوية فاخرة
                             viewer.chartBitmap?.let { bmp ->
                                 item(key = "report_chart") {
                                     Surface(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(16.dp)),
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(18.dp),
                                         color = palette.card,
-                                        border = BorderStroke(1.dp, palette.border)
+                                        border = BorderStroke(1.dp, palette.gold.copy(alpha = 0.35f))
                                     ) {
-                                        Box(
+                                        Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .horizontalScroll(rememberScrollState())
-                                                .padding(10.dp),
-                                            contentAlignment = Alignment.Center
+                                                .background(
+                                                    Brush.verticalGradient(listOf(palette.cardTop, palette.card))
+                                                )
+                                                .padding(12.dp)
                                         ) {
-                                            Image(
-                                                bitmap = bmp.asImageBitmap(),
-                                                contentDescription = viewer.title,
-                                                contentScale = ContentScale.Fit,
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = if (isArabic) "التحليل البياني" else "Visual Analytics",
+                                                    color = palette.goldGlow,
+                                                    fontFamily = palette.fontFamily,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                                Icon(
+                                                    imageVector = Icons.Rounded.PieChart,
+                                                    contentDescription = null,
+                                                    tint = palette.emerald,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                            Spacer(Modifier.height(8.dp))
+                                            Box(
                                                 modifier = Modifier
-                                                    .height(210.dp)
-                                                    .clip(RoundedCornerShape(12.dp))
-                                            )
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(14.dp))
+                                                    .background(Color.White.copy(alpha = 0.96f))
+                                                    .horizontalScroll(rememberScrollState())
+                                                    .padding(8.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Image(
+                                                    bitmap = bmp.asImageBitmap(),
+                                                    contentDescription = viewer.title,
+                                                    contentScale = ContentScale.Fit,
+                                                    modifier = Modifier.height(210.dp)
+                                                )
+                                            }
                                         }
                                     }
                                 }
                             }
 
+                            // بطاقات الفواتير والسجلات المصممة
                             items(recordCards) { card ->
                                 Surface(
                                     modifier = Modifier.fillMaxWidth(),
@@ -660,7 +770,11 @@ fun ReportViewerDialog(
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .background(Brush.verticalGradient(listOf(palette.cardTop.copy(alpha = 0.65f), palette.card)))
+                                            .background(
+                                                Brush.verticalGradient(
+                                                    listOf(palette.cardTop.copy(alpha = 0.7f), palette.card)
+                                                )
+                                            )
                                             .padding(14.dp),
                                         verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
@@ -669,25 +783,39 @@ fun ReportViewerDialog(
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Text(
-                                                text = card.title,
-                                                color = palette.gold,
-                                                fontFamily = palette.fontFamily,
-                                                fontSize = 14.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                modifier = Modifier.weight(1f)
-                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = card.title,
+                                                    color = palette.goldGlow,
+                                                    fontFamily = palette.fontFamily,
+                                                    fontSize = 14.sp,
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                card.highlightValue?.let { totalVal ->
+                                                    Spacer(Modifier.height(2.dp))
+                                                    Text(
+                                                        text = totalVal,
+                                                        color = palette.emerald,
+                                                        fontFamily = palette.fontFamily,
+                                                        fontSize = 14.sp,
+                                                        fontWeight = FontWeight.Bold
+                                                    )
+                                                }
+                                            }
+
                                             card.badge?.let { badgeText ->
                                                 Box(
                                                     modifier = Modifier
                                                         .clip(RoundedCornerShape(8.dp))
-                                                        .background(palette.emerald.copy(alpha = 0.15f))
-                                                        .border(1.dp, palette.emerald.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
-                                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                                        .background(palette.gold.copy(alpha = 0.14f))
+                                                        .border(1.dp, palette.gold.copy(alpha = 0.42f), RoundedCornerShape(8.dp))
+                                                        .padding(horizontal = 9.dp, vertical = 3.dp)
                                                 ) {
                                                     Text(
                                                         text = badgeText,
-                                                        color = palette.emerald,
+                                                        color = palette.goldGlow,
                                                         fontFamily = palette.fontFamily,
                                                         fontSize = 11.sp,
                                                         fontWeight = FontWeight.SemiBold
@@ -696,29 +824,35 @@ fun ReportViewerDialog(
                                             }
                                         }
 
-                                        HorizontalDivider(color = palette.border.copy(alpha = 0.7f), thickness = 0.8.dp)
+                                        if (card.fields.isNotEmpty()) {
+                                            HorizontalDivider(color = palette.border.copy(alpha = 0.75f), thickness = 0.8.dp)
 
-                                        card.fields.forEach { (label, valStr) ->
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    text = label,
-                                                    color = palette.textMuted,
-                                                    fontFamily = palette.fontFamily,
-                                                    fontSize = 12.sp,
-                                                    modifier = Modifier.weight(0.45f)
-                                                )
-                                                Text(
-                                                    text = valStr,
-                                                    color = palette.textPrimary,
-                                                    fontFamily = palette.fontFamily,
-                                                    fontSize = 13.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    modifier = Modifier.weight(0.55f)
-                                                )
+                                            card.fields.forEach { (label, valStr) ->
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(palette.chipBg.copy(alpha = 0.55f))
+                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text(
+                                                        text = label,
+                                                        color = palette.textMuted,
+                                                        fontFamily = palette.fontFamily,
+                                                        fontSize = 12.sp,
+                                                        modifier = Modifier.weight(0.44f)
+                                                    )
+                                                    Text(
+                                                        text = valStr,
+                                                        color = palette.textPrimary,
+                                                        fontFamily = palette.fontFamily,
+                                                        fontSize = 12.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        modifier = Modifier.weight(0.56f)
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -729,6 +863,31 @@ fun ReportViewerDialog(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ViewerToolbarBtn(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    tint: Color,
+    palette: ViewerPalette,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.chipBg)
+            .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(18.dp)
+        )
     }
 }
 
@@ -768,15 +927,31 @@ private fun buildRecordCards(
         val statusItem = group.firstOrNull {
             it.key.contains("الحالة", true) || it.key.contains("status", true)
         }
+        val highlightItem = group.firstOrNull {
+            it.key.contains("الإجمالي", true) || it.key.contains("total", true) ||
+                it.key.contains("صافي", true) || it.key.contains("المجموع الفرعي", true) ||
+                it.key.contains("subtotal", true)
+        }
+
         val title = titleItem?.value?.takeIf { it.isNotBlank() && it != "غير محدد" && it != "N/A" }
             ?: (if (isArabic) "سجل #${idx + 1}" else "Record #${idx + 1}")
 
         val badge = statusItem?.value?.takeIf { it.isNotBlank() && it != "غير محدد" && it != "N/A" }
+        val highlight = highlightItem?.let {
+            if (it.value.isNotBlank() && it.value != "غير محدد" && it.value != "N/A")
+                "${it.key}: ${it.value}"
+            else null
+        }
 
-        val remaining = group.filterNot { it === titleItem || it === statusItem }
+        val remaining = group.filterNot { it === titleItem || it === statusItem || it === highlightItem }
             .map { it.key to it.value }
 
-        RecordCardModel(title = title, badge = badge, fields = remaining)
+        RecordCardModel(
+            title = title,
+            highlightValue = highlight,
+            badge = badge,
+            fields = remaining
+        )
     }
 }
 
