@@ -36,6 +36,8 @@ import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.fragment.app.Fragment;
+import androidx.compose.ui.platform.ComposeView;
+import com.example.uhf.ui.reports.MiraReportsProScreenKt;
 import androidx.lifecycle.ProcessLifecycleOwner;
 import androidx.localbroadcastmanager.content.LocalBroadcastManager;
 
@@ -56,7 +58,6 @@ import com.example.uhf.fragment.MiraQuickAccessSettingsFragment;
 import com.example.uhf.fragment.MiraReaderControlFragment;
 import com.example.uhf.fragment.MiraReaderSetupFragment;
 import com.example.uhf.fragment.MiraReceiptFragment;
-import com.example.uhf.fragment.MiraReportsProFragment;
 import com.example.uhf.fragment.MiraRfidSettingsFragment;
 import com.example.uhf.fragment.MiraSecureGateFragment;
 import com.example.uhf.fragment.MiraServerConfigFragment;
@@ -1580,7 +1581,7 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         //     return true;
         // }
         } else if (id == R.id.action_export_data) {
-            loadFragment(new MiraReportsProFragment(), "Reports");
+            openReportsComposeScreen();
             return true;
         } else if (id == R.id.action_locator) {
             loadFragment(new MiraUHFLocatorFragment(), "Locator");
