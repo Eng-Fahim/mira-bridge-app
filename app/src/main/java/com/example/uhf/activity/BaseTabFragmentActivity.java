@@ -16,23 +16,22 @@ import android.view.MenuItem;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
-//import androidx.appcompat.app.AppCompatActivity;
-import com.example.uhf.ui.BaseActivity;
-
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.fragment.app.Fragment;
 
 import com.example.uhf.BuildConfig;
-import com.example.uhf.R;
-import com.example.uhf.fragment.KeyDwonFragment;
-import com.example.uhf.tools.DeviceDetector;
-import com.example.uhf.tools.UIHelper;
-import com.example.uhf.tools.MemoryManager;
-import com.example.uhf.utils.MiraDialogHelper;
-import com.example.uhf.MiraRfid.RFIDManager;
 import com.example.uhf.MiraRfid.MiraIRFIDReader;
 import com.example.uhf.MiraRfid.MiraReaderSettings;
+import com.example.uhf.MiraRfid.RFIDManager;
+import com.example.uhf.R;
+import com.example.uhf.fragment.KeyDwonFragment;
+import com.example.uhf.fragment.MiraInventoryProFragment;
+import com.example.uhf.tools.DeviceDetector;
+import com.example.uhf.tools.MemoryManager;
+import com.example.uhf.tools.UIHelper;
+import com.example.uhf.ui.BaseActivity;
+import com.example.uhf.utils.MiraDialogHelper;
 import com.rscja.deviceapi.RFIDWithUHFUART;
 import com.rscja.utility.StringUtility;
 
@@ -43,37 +42,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * ═══════════════════════════════════════════════════════════════════════════
- *  BaseTabFragmentActivity v4.1 — "Consumer-only" لـ RFIDManager
- * ═══════════════════════════════════════════════════════════════════════════
- *
- * [v4.0]
- *  ✅ التهيئة مفوّضة بالكامل إلى RFIDManager (ensureReady)
- *  ✅ publishSharedReader() / getSharedReader()
- *  ✅ isRfidDevicePresent() → RFIDManager.isReady()
- *
- * [v4.1] ← جديد
- *  ✅ onResume() — إعادة تطبيق أحدث إعدادات MIRA على القارئ المشترك
- *     تلقائياً عند عودة أي شاشة (Fragment). هذا يضمن أن شاشة الجرد
- *     تستخدم أحدث الإعدادات حتى لو تم تغييرها من شاشة أخرى.
- *  ✅ applyReaderSettingsToSharedReader() — دالة عامة static للاستخدام
- *     اليدوي من أي مكان عند الحاجة.
+ * BaseTabFragmentActivity v4.2 — متوافق بالكامل مع مسار الجرد MiraInventoryProFragment
  */
 public class BaseTabFragmentActivity extends BaseActivity {
 
-//public class BaseTabFragmentActivity extends AppCompatActivity {
-
     private static final String TAG = "BaseTabFragmentActivity";
 
-    // ═══════════════════════════════════════════════════════════
-    //  القارئ المشترك
-    // ═══════════════════════════════════════════════════════════
     private static final AtomicReference<RFIDWithUHFUART> sSharedReader =
             new AtomicReference<>(null);
 
     private static volatile Context sAppContext;
 
-    // 🆕 v4.1 — throttle لمنع تطبيق متكرر عند التنقل السريع
     private static volatile long sLastSettingsApplyTime = 0;
     private static final long SETTINGS_APPLY_THROTTLE_MS = 500;
 
@@ -105,30 +84,19 @@ public class BaseTabFragmentActivity extends BaseActivity {
         } catch (Exception ignored) {}
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  🆕 v4.1 — تطبيق الإعدادات على القارئ المشترك
-    // ═══════════════════════════════════════════════════════════
-    /**
-     * ✅ تُطبّق أحدث إعدادات MIRA مباشرة على SDK القارئ المشترك.
-     *
-     * ملاحظة: ChainwayReader يسجّل نفسه كمستمع لـ MiraReaderSettings
-     * في Constructor، لذلك أي تغيير إعدادات يُطبَّق تلقائياً.
-     * هذه الدالة تضمن التطبيق عند onResume كطبقة أمان إضافية.
-     *
-     * @return true إذا تم التطبيق أو كان القارئ غير جاهز
-     */
     public static boolean applyReaderSettingsToSharedReader() {
-        // 1) هل لدينا سياق؟
+        return applyReaderSettingsToSharedReader(false);
+    }
+
+    public static boolean applyReaderSettingsToSharedReader(boolean force) {
         if (sAppContext == null) return false;
 
-        // 2) throttle — منع التطبيق المتكرر السريع
         long now = System.currentTimeMillis();
-        if (now - sLastSettingsApplyTime < SETTINGS_APPLY_THROTTLE_MS) {
+        if (!force && (now - sLastSettingsApplyTime < SETTINGS_APPLY_THROTTLE_MS)) {
             return true;
         }
         sLastSettingsApplyTime = now;
 
-        // 3) تطبيق مباشر على SDK المشترك
         RFIDWithUHFUART sdk = getSharedReader();
         if (sdk == null) {
             Log.d(TAG, "applyReaderSettings: no shared reader yet");
@@ -139,7 +107,7 @@ public class BaseTabFragmentActivity extends BaseActivity {
             MiraReaderSettings settings = MiraReaderSettings.getInstance(sAppContext);
             if (settings != null) {
                 MiraReaderSettings.ApplyResult r = settings.applyToReader(sdk);
-                Log.i(TAG, "🔧 Settings applied on resume: " + r);
+                Log.i(TAG, "🔧 Settings applied: " + r);
                 return r.isSuccess();
             }
         } catch (Exception e) {
@@ -147,8 +115,6 @@ public class BaseTabFragmentActivity extends BaseActivity {
         }
         return false;
     }
-
-    // ==================== Lifecycle Fields ====================
 
     @Deprecated
     public RFIDWithUHFUART mReader;
@@ -167,9 +133,6 @@ public class BaseTabFragmentActivity extends BaseActivity {
         139, 280, 291, 293, 294, 311, 312, 313, 315, 591, 593, 594, 596
     };
 
-    // ═══════════════════════════════════════════════════════════
-    //  onCreate
-    // ═══════════════════════════════════════════════════════════
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -192,19 +155,16 @@ public class BaseTabFragmentActivity extends BaseActivity {
         }
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  🆕 v4.1 — onResume: إعادة تطبيق الإعدادات تلقائياً
-    // ═══════════════════════════════════════════════════════════
     @Override
     protected void onResume() {
         super.onResume();
-        Log.d(TAG, "▶️ onResume — applying latest MIRA settings");
+        Log.d(TAG, "▶️ onResume — syncing reader settings");
 
-        // تطبيق الإعدادات على القارئ المشترك
-        boolean ok = applyReaderSettingsToSharedReader();
-        Log.d(TAG, "   └─ Settings applied: " + ok);
+        if (!(currentFragment instanceof MiraInventoryProFragment)) {
+            boolean ok = applyReaderSettingsToSharedReader(false);
+            Log.d(TAG, "   └─ Settings applied: " + ok);
+        }
 
-        // إعادة مزامنة mReader (للتوافق العكسي)
         mReader = getSharedReader();
     }
 
@@ -217,14 +177,14 @@ public class BaseTabFragmentActivity extends BaseActivity {
                 public void onReady(MiraIRFIDReader reader) {
                     Log.i(TAG, "✅ RFIDManager.ensureReady → READY");
 
-                    // 🆕 v4.1 — طبّق الإعدادات فور الجاهزية
-                    applyReaderSettingsToSharedReader();
+                    if (!(currentFragment instanceof MiraInventoryProFragment)) {
+                        applyReaderSettingsToSharedReader(true);
+                    }
 
                     mainHandler.post(() -> {
                         if (isDestroyed.get()) return;
                         mReader = getSharedReader();
-                        Log.i(TAG, "   └─ mReader synced: "
-                                + (mReader != null));
+                        Log.i(TAG, "   └─ mReader synced: " + (mReader != null));
                     });
                 }
 
@@ -243,9 +203,6 @@ public class BaseTabFragmentActivity extends BaseActivity {
         }
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  onDestroy
-    // ═══════════════════════════════════════════════════════════
     @Override
     protected void onDestroy() {
         isDestroyed.set(true);
@@ -284,10 +241,10 @@ public class BaseTabFragmentActivity extends BaseActivity {
         }
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  Permissions
-    // ═══════════════════════════════════════════════════════════
     private void checkStoragePermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return;
+        }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE)
                 != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(this,
@@ -306,10 +263,6 @@ public class BaseTabFragmentActivity extends BaseActivity {
             if (!granted) Log.w(TAG, "Storage permission denied");
         }
     }
-
-    // ═══════════════════════════════════════════════════════════
-    //  Public Accessors
-    // ═══════════════════════════════════════════════════════════
 
     public boolean isReaderReady() {
         if (isDestroyed.get()) return false;
@@ -336,9 +289,11 @@ public class BaseTabFragmentActivity extends BaseActivity {
         }
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  Key Handling
-    // ═══════════════════════════════════════════════════════════
+    private boolean isActiveInventoryProFragment() {
+        return currentFragment instanceof MiraInventoryProFragment
+                && currentFragment.isAdded()
+                && !currentFragment.isRemoving();
+    }
 
     private boolean isScanKey(int keyCode) {
         for (int code : SCAN_KEY_CODES) {
@@ -381,7 +336,9 @@ public class BaseTabFragmentActivity extends BaseActivity {
             }
         }
 
-        stopRfidScanSafely();
+        if (!isActiveInventoryProFragment()) {
+            stopRfidScanSafely();
+        }
         return true;
     }
 
@@ -407,10 +364,6 @@ public class BaseTabFragmentActivity extends BaseActivity {
             Log.e(TAG, "❌ stopRfidScanSafely error: " + e.getMessage(), e);
         }
     }
-
-    // ═══════════════════════════════════════════════════════════
-    //  Menus
-    // ═══════════════════════════════════════════════════════════
 
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
@@ -459,9 +412,6 @@ public class BaseTabFragmentActivity extends BaseActivity {
         return false;
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  UHF Version
-    // ═══════════════════════════════════════════════════════════
     public void getUHFVersion() {
         final RFIDWithUHFUART reader = getReader();
         if (reader == null || isDestroyed.get()) {
