@@ -8,17 +8,13 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
-import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.Rect
 import android.graphics.Typeface
-import android.graphics.YuvImage
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CaptureRequest
 import android.media.AudioManager
@@ -77,7 +73,7 @@ import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.Result
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
-import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import java.util.EnumMap
 import java.util.Locale
 import java.util.concurrent.ExecutorService
@@ -90,7 +86,7 @@ import kotlin.math.min
 
 /**
  * ═══════════════════════════════════════════════════════════════════════════
- *  MiraBarcodeScannerFragment v7.1 — Kotlin Ultra-Micro & Harsh Conditions
+ *  MiraBarcodeScannerFragment v7.2 — Sharp Micro-Code & Low-Glare Scanner
  * ═══════════════════════════════════════════════════════════════════════════
  */
 class MiraBarcodeScannerFragment : Fragment() {
@@ -169,7 +165,7 @@ class MiraBarcodeScannerFragment : Fragment() {
 
     // ==================== Zoom & Focus ====================
     @Volatile
-    private var currentZoom = 1.0f
+    private var currentZoom = DEFAULT_INITIAL_ZOOM
 
     @Volatile
     private var maxSupportedZoom = MAX_ZOOM_FALLBACK
@@ -189,7 +185,7 @@ class MiraBarcodeScannerFragment : Fragment() {
         override fun run() {
             if (!isViewDestroyed && isScanning && isCameraBound) {
                 triggerCenterAutoFocus()
-                mainHandler.postDelayed(this, 2200L)
+                mainHandler.postDelayed(this, 3500L)
             }
         }
     }
@@ -326,15 +322,15 @@ class MiraBarcodeScannerFragment : Fragment() {
             val hintLabel = TextView(ctx).apply {
                 text = if (isArabic) {
                     if (continuousBatchMode) {
-                        "مسح متتالي للأكواد • امسح القطع تباعاً"
+                        "أبعد الكاميرا قليلاً (12-18 سم) وثبّت البؤرة • مسح متتالي"
                     } else {
-                        "ضع الباركود أو QR داخل الإطار • اختر التكبير للأكواد المجهرية"
+                        "أبعد الكاميرا 12-18 سم للمحافظة على وضوح البؤرة • تجنب التقريب المفرط"
                     }
                 } else {
                     if (continuousBatchMode) {
-                        "Batch Scan • Scan items continuously"
+                        "Hold 12-18 cm away for sharp focus • Batch Scan"
                     } else {
-                        "Align Barcode/QR in frame • Select zoom for micro-codes"
+                        "Hold 12-18 cm away for sharp focus • Avoid excessive zoom"
                     }
                 }
                 setTextColor(Color.parseColor("#E2E8F0"))
@@ -432,7 +428,7 @@ class MiraBarcodeScannerFragment : Fragment() {
             for (i in 0 until count) {
                 val chip = zoomChipViews[i]
                 val preset = ZOOM_PRESETS[i]
-                val isSelected = abs(activeZoom - preset) < 0.55f
+                val isSelected = abs(activeZoom - preset) < 0.35f
 
                 chip.background = GradientDrawable().apply {
                     cornerRadius = dp(20).toFloat()
@@ -565,7 +561,7 @@ class MiraBarcodeScannerFragment : Fragment() {
                 startScanAnimation()
             }
             mainHandler.removeCallbacks(periodicFocusRunnable)
-            mainHandler.postDelayed(periodicFocusRunnable, 1200L)
+            mainHandler.postDelayed(periodicFocusRunnable, 1800L)
         } catch (e: Exception) {
             Log.e(TAG, "Error in onResume: ${e.message}", e)
         }
@@ -621,9 +617,9 @@ class MiraBarcodeScannerFragment : Fragment() {
             }
             tvScanStatus?.apply {
                 text = if (isArabic) {
-                    "🎯 وجّه الكاميرا نحو الباركود أو رمز QR"
+                    "🎯 وجّه الكاميرا من مسافة 12-18 سم واضغط للمركزة"
                 } else {
-                    "🎯 Point camera at Barcode or QR"
+                    "🎯 Hold 12-18 cm away • Tap to lock focus"
                 }
                 setTextColor(COLOR_READY)
             }
@@ -725,10 +721,6 @@ class MiraBarcodeScannerFragment : Fragment() {
                             CaptureRequest.EDGE_MODE,
                             CaptureRequest.EDGE_MODE_HIGH_QUALITY
                         )
-                        ext.setCaptureRequestOption(
-                            CaptureRequest.CONTROL_SCENE_MODE,
-                            CaptureRequest.CONTROL_SCENE_MODE_BARCODE
-                        )
                     } catch (_: Exception) {
                     }
 
@@ -753,7 +745,7 @@ class MiraBarcodeScannerFragment : Fragment() {
                     try {
                         val zoomRatioMax = boundCamera.cameraInfo.zoomState.value?.maxZoomRatio
                         if (zoomRatioMax != null) {
-                            maxSupportedZoom = min(8.5f, zoomRatioMax)
+                            maxSupportedZoom = min(MAX_ZOOM_FALLBACK, zoomRatioMax)
                         }
                     } catch (_: Exception) {
                     }
@@ -767,7 +759,7 @@ class MiraBarcodeScannerFragment : Fragment() {
                     applyZoomRatio(DEFAULT_INITIAL_ZOOM, false)
 
                     mainHandler.removeCallbacks(periodicFocusRunnable)
-                    mainHandler.postDelayed(periodicFocusRunnable, 1000L)
+                    mainHandler.postDelayed(periodicFocusRunnable, 1500L)
                 } catch (e: Exception) {
                     Log.e(TAG, "Error starting camera: ${e.message}", e)
                     showErrorAndClose()
@@ -808,7 +800,7 @@ class MiraBarcodeScannerFragment : Fragment() {
                         val focus = FocusMeteringAction.Builder(
                             pv.meteringPointFactory.createPoint(event.x, event.y),
                             FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
-                        ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+                        ).setAutoCancelDuration(4, TimeUnit.SECONDS).build()
                         ctrl.startFocusAndMetering(focus)
                         showHintSafe(
                             if (isArabic) "🎯 تم قفل البؤرة" else "🎯 Focus Locked",
@@ -831,7 +823,7 @@ class MiraBarcodeScannerFragment : Fragment() {
             val autofocus = FocusMeteringAction.Builder(
                 pv.meteringPointFactory.createPoint(0.5f, 0.5f),
                 FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
-            ).setAutoCancelDuration(2, TimeUnit.SECONDS).build()
+            ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
             ctrl.startFocusAndMetering(autofocus)
         } catch (_: Exception) {
         }
@@ -852,7 +844,7 @@ class MiraBarcodeScannerFragment : Fragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //  4-Stage Image Pipeline (Full-Frame First + Stride-Safe ROI)
+    //  Fast Sharp Pipeline (Full-Frame First + Direct Y-Crop Fallback)
     // ═══════════════════════════════════════════════════════════════════
 
     @Suppress("UnsafeOptInUsageError")
@@ -875,9 +867,9 @@ class MiraBarcodeScannerFragment : Fragment() {
             val rotation = imageProxy.imageInfo.rotationDegrees
             val currentFrame = ++frameCounter
 
-            // 1. المسح المباشر للإطار الكامل أولاً (سريع جداً ولا يستهلك المخازن قبل القراءة)
+            // 1. المسح السريع المباشر على الإطار الكامل دون نسخ أو ضغط
             val fullImage = InputImage.fromMediaImage(mediaImage, rotation)
-            val fullResults = Tasks.await(scanner.process(fullImage))
+            val fullResults = Tasks.await(scanner.process(fullImage), 450L, TimeUnit.MILLISECONDS)
             for (b in fullResults) {
                 val raw = b.rawValue
                 if (!raw.isNullOrEmpty()) {
@@ -887,14 +879,15 @@ class MiraBarcodeScannerFragment : Fragment() {
                 }
             }
 
-            // 2. قصّ المنطقة المركزية (ROI) مع احترام RowStride/PixelStride للأكواد المجهرية
-            val roiBitmap = extractCenterMicroBitmap(mediaImage, rotation)
-            if (roiBitmap != null) {
-                try {
-                    val enhancedBitmap = enhanceMicroContrast(roiBitmap)
+            // 2. قص المنطقة المركزية من قناة الإضاءة Y مباشرة دون ضغط JPEG وسيط
+            if (currentFrame % 2 == 0L) {
+                val centerGrayBitmap = extractCenterGrayBitmap(mediaImage, rotation)
+                if (centerGrayBitmap != null) {
                     try {
                         val mlResults = Tasks.await(
-                            scanner.process(InputImage.fromBitmap(enhancedBitmap, 0))
+                            scanner.process(InputImage.fromBitmap(centerGrayBitmap, 0)),
+                            450L,
+                            TimeUnit.MILLISECONDS
                         )
                         for (b in mlResults) {
                             val raw = b.rawValue
@@ -905,7 +898,7 @@ class MiraBarcodeScannerFragment : Fragment() {
                             }
                         }
 
-                        val zxingResult = decodeWithZxing(enhancedBitmap)
+                        val zxingResult = decodeWithZxing(centerGrayBitmap)
                         val zxingText = zxingResult?.text
                         if (!zxingText.isNullOrEmpty()) {
                             val fmt = mapZxingFormatToMlKit(zxingResult.barcodeFormat)
@@ -914,59 +907,25 @@ class MiraBarcodeScannerFragment : Fragment() {
                             return
                         }
 
-                        // 3. الثنائية التكيفية (Adaptive Binarization) للأكواد الباهتة/المحفورة بالليزر
-                        if (currentFrame % 2 == 0L) {
-                            val binarizedBitmap = applyAdaptiveBinarization(roiBitmap)
+                        // 3. تحسين التباين فقط كل 4 إطارات عند الحاجة
+                        if (currentFrame % 4 == 0L) {
+                            val enhanced = enhanceMicroContrast(centerGrayBitmap)
                             try {
-                                val binMl = Tasks.await(
-                                    scanner.process(InputImage.fromBitmap(binarizedBitmap, 0))
-                                )
-                                for (b in binMl) {
-                                    val raw = b.rawValue
-                                    if (!raw.isNullOrEmpty()) {
-                                        closeOnce()
-                                        onBarcodeDetected(raw, b.format, true)
-                                        return
-                                    }
-                                }
-
-                                val binZxing = decodeWithZxing(binarizedBitmap)
-                                val binText = binZxing?.text
-                                if (!binText.isNullOrEmpty()) {
-                                    val fmt = mapZxingFormatToMlKit(binZxing.barcodeFormat)
+                                val enhZxing = decodeWithZxing(enhanced)
+                                val enhText = enhZxing?.text
+                                if (!enhText.isNullOrEmpty()) {
+                                    val fmt = mapZxingFormatToMlKit(enhZxing.barcodeFormat)
                                     closeOnce()
-                                    onBarcodeDetected(binText, fmt, true)
+                                    onBarcodeDetected(enhText, fmt, true)
                                     return
                                 }
                             } finally {
-                                if (!binarizedBitmap.isRecycled) binarizedBitmap.recycle()
-                            }
-                        }
-
-                        // 4. عكس الألوان للأكواد السلبية (أبيض على خلفية داكنة)
-                        if (currentFrame % 3 == 0L) {
-                            val invertedBitmap = invertBitmapColors(enhancedBitmap)
-                            try {
-                                val invMl = Tasks.await(
-                                    scanner.process(InputImage.fromBitmap(invertedBitmap, 0))
-                                )
-                                for (b in invMl) {
-                                    val raw = b.rawValue
-                                    if (!raw.isNullOrEmpty()) {
-                                        closeOnce()
-                                        onBarcodeDetected(raw, b.format, true)
-                                        return
-                                    }
-                                }
-                            } finally {
-                                if (!invertedBitmap.isRecycled) invertedBitmap.recycle()
+                                if (!enhanced.isRecycled) enhanced.recycle()
                             }
                         }
                     } finally {
-                        if (!enhancedBitmap.isRecycled) enhancedBitmap.recycle()
+                        if (!centerGrayBitmap.isRecycled) centerGrayBitmap.recycle()
                     }
-                } finally {
-                    if (!roiBitmap.isRecycled) roiBitmap.recycle()
                 }
             }
         } catch (e: Exception) {
@@ -976,183 +935,68 @@ class MiraBarcodeScannerFragment : Fragment() {
         }
     }
 
-    private fun extractCenterMicroBitmap(image: Image, rotationDegrees: Int): Bitmap? {
+    private fun extractCenterGrayBitmap(image: Image, rotationDegrees: Int): Bitmap? {
         return try {
-            val nv21 = yuv420888ToNv21(image) ?: return null
+            val yPlane = image.planes.firstOrNull() ?: return null
+            val buffer: ByteBuffer = yPlane.buffer.duplicate().apply { rewind() }
+            val rowStride = yPlane.rowStride
+            val pixelStride = yPlane.pixelStride
             val width = image.width
             val height = image.height
 
-            val cropW = (width * 0.50f).toInt()
-            val cropH = (height * 0.50f).toInt()
+            val cropW = max(120, (width * 0.45f).toInt())
+            val cropH = max(120, (height * 0.45f).toInt())
             val left = (width - cropW) / 2
             val top = (height - cropH) / 2
-            val cropRect = Rect(left, top, left + cropW, top + cropH)
 
-            val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
-            val out = ByteArrayOutputStream()
-            yuvImage.compressToJpeg(cropRect, 96, out)
-            val jpegBytes = out.toByteArray()
-
-            val cropped = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) ?: return null
-
-            val matrix = Matrix().apply {
-                if (rotationDegrees != 0) {
-                    postRotate(rotationDegrees.toFloat())
+            val argb = IntArray(cropW * cropH)
+            for (r in 0 until cropH) {
+                val srcY = top + r
+                val rowStart = srcY * rowStride
+                val dstRow = r * cropW
+                for (c in 0 until cropW) {
+                    val srcX = left + c
+                    val idx = rowStart + srcX * pixelStride
+                    val yVal = if (idx >= 0 && idx < buffer.limit()) {
+                        buffer.get(idx).toInt() and 0xFF
+                    } else {
+                        128
+                    }
+                    argb[dstRow + c] = (0xFF shl 24) or (yVal shl 16) or (yVal shl 8) or yVal
                 }
-                postScale(2.0f, 2.0f)
             }
 
-            val upscaled = Bitmap.createBitmap(
-                cropped, 0, 0, cropped.width, cropped.height, matrix, true
-            )
-            if (upscaled != cropped) {
-                cropped.recycle()
+            val cropped = Bitmap.createBitmap(cropW, cropH, Bitmap.Config.ARGB_8888).apply {
+                setPixels(argb, 0, cropW, 0, 0, cropW, cropH)
             }
-            upscaled
-        } catch (_: Exception) {
-            null
-        }
-    }
 
-    private fun yuv420888ToNv21(image: Image): ByteArray? {
-        return try {
-            val width = image.width
-            val height = image.height
-            val ySize = width * height
-            val uvSize = width * height / 2
-            val nv21 = ByteArray(ySize + uvSize)
-
-            val yPlane = image.planes[0]
-            val uPlane = image.planes[1]
-            val vPlane = image.planes[2]
-
-            val yBuffer = yPlane.buffer.duplicate().apply { rewind() }
-            val uBuffer = uPlane.buffer.duplicate().apply { rewind() }
-            val vBuffer = vPlane.buffer.duplicate().apply { rewind() }
-
-            val yRowStride = yPlane.rowStride
-            val yPixelStride = yPlane.pixelStride
-
-            var pos = 0
-            if (yRowStride == width && yPixelStride == 1) {
-                yBuffer.get(nv21, 0, ySize)
-                pos = ySize
+            if (rotationDegrees == 0) {
+                cropped
             } else {
-                for (row in 0 until height) {
-                    val rowStart = row * yRowStride
-                    for (col in 0 until width) {
-                        nv21[pos++] = yBuffer.get(rowStart + col * yPixelStride)
-                    }
+                val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+                val rotated = Bitmap.createBitmap(
+                    cropped, 0, 0, cropped.width, cropped.height, matrix, false
+                )
+                if (rotated != cropped) {
+                    cropped.recycle()
                 }
+                rotated
             }
-
-            val uvHeight = height / 2
-            val uvWidth = width / 2
-            val vRowStride = vPlane.rowStride
-            val vPixelStride = vPlane.pixelStride
-            val uRowStride = uPlane.rowStride
-            val uPixelStride = uPlane.pixelStride
-
-            for (row in 0 until uvHeight) {
-                val vRowStart = row * vRowStride
-                val uRowStart = row * uRowStride
-                for (col in 0 until uvWidth) {
-                    val vIndex = vRowStart + col * vPixelStride
-                    val uIndex = uRowStart + col * uPixelStride
-                    if (vIndex < vBuffer.limit() && uIndex < uBuffer.limit() && pos + 1 < nv21.size) {
-                        nv21[pos++] = vBuffer.get(vIndex)
-                        nv21[pos++] = uBuffer.get(uIndex)
-                    }
-                }
-            }
-            nv21
         } catch (_: Exception) {
             null
-        }
-    }
-
-    private fun applyAdaptiveBinarization(src: Bitmap): Bitmap {
-        val w = src.width
-        val h = src.height
-        val pixels = IntArray(w * h)
-        src.getPixels(pixels, 0, w, 0, 0, w, h)
-
-        val gray = IntArray(w * h)
-        val integral = LongArray(w * h)
-
-        for (y in 0 until h) {
-            var rowSum = 0L
-            val rowOffset = y * w
-            for (x in 0 until w) {
-                val c = pixels[rowOffset + x]
-                val lum = (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
-                gray[rowOffset + x] = lum
-                rowSum += lum.toLong()
-                integral[rowOffset + x] = if (y == 0) rowSum else (integral[(y - 1) * w + x] + rowSum)
-            }
-        }
-
-        val s = max(8, w / 16)
-        val s2 = s / 2
-        val thresholdPercent = 88L
-
-        for (y in 0 until h) {
-            val y1 = max(0, y - s2)
-            val y2 = min(h - 1, y + s2)
-            val rowOffset = y * w
-
-            for (x in 0 until w) {
-                val x1 = max(0, x - s2)
-                val x2 = min(w - 1, x + s2)
-                val count = ((x2 - x1 + 1) * (y2 - y1 + 1)).toLong()
-
-                val sum = integral[y2 * w + x2] -
-                    (if (y1 > 0) integral[(y1 - 1) * w + x2] else 0L) -
-                    (if (x1 > 0) integral[y2 * w + (x1 - 1)] else 0L) +
-                    (if (y1 > 0 && x1 > 0) integral[(y1 - 1) * w + (x1 - 1)] else 0L)
-
-                val idx = rowOffset + x
-                pixels[idx] = if (gray[idx].toLong() * count * 100L < sum * thresholdPercent) {
-                    Color.BLACK
-                } else {
-                    Color.WHITE
-                }
-            }
-        }
-
-        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
-            setPixels(pixels, 0, w, 0, 0, w, h)
         }
     }
 
     private fun enhanceMicroContrast(src: Bitmap): Bitmap {
         val dest = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(dest)
-        val contrast = 1.65f
+        val contrast = 1.45f
         val translate = (-0.5f * contrast + 0.5f) * 255f
         val cm = ColorMatrix(
             floatArrayOf(
                 contrast, 0f, 0f, 0f, translate,
                 0f, contrast, 0f, 0f, translate,
                 0f, 0f, contrast, 0f, translate,
-                0f, 0f, 0f, 1f, 0f
-            )
-        )
-        val paint = Paint().apply {
-            colorFilter = ColorMatrixColorFilter(cm)
-        }
-        canvas.drawBitmap(src, 0f, 0f, paint)
-        return dest
-    }
-
-    private fun invertBitmapColors(src: Bitmap): Bitmap {
-        val dest = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(dest)
-        val cm = ColorMatrix(
-            floatArrayOf(
-                -1f, 0f, 0f, 0f, 255f,
-                0f, -1f, 0f, 0f, 255f,
-                0f, 0f, -1f, 0f, 255f,
                 0f, 0f, 0f, 1f, 0f
             )
         )
@@ -1214,9 +1058,9 @@ class MiraBarcodeScannerFragment : Fragment() {
                 if (showHudHint && isScanning) {
                     tvScanStatus?.apply {
                         text = if (isArabic) {
-                            String.format(Locale.US, "🔍 تكبير %.1fx", finalZoom)
+                            String.format(Locale.US, "🔍 تكبير %.1fx (أبعد الكاميرا للتركيز)", finalZoom)
                         } else {
-                            String.format(Locale.US, "🔍 Zoom %.1fx", finalZoom)
+                            String.format(Locale.US, "🔍 Zoom %.1fx (Pull back for focus)", finalZoom)
                         }
                         setTextColor(COLOR_READY)
                     }
@@ -1319,11 +1163,10 @@ class MiraBarcodeScannerFragment : Fragment() {
         }
     }
 
-        private fun extractCleanCodePayload(raw: String): String {
+    private fun extractCleanCodePayload(raw: String): String {
         return try {
             var cleaned = raw.trim()
 
-            // إزالة ترويسة AIM القياسية إن وجدت (مثل ]d2 لـ GS1 DataMatrix أو ]Q3 لـ QR)
             if (cleaned.startsWith("]d") || cleaned.startsWith("]Q") ||
                 cleaned.startsWith("]e") || cleaned.startsWith("]C") ||
                 cleaned.startsWith("]D") || cleaned.startsWith("]A")
@@ -1331,7 +1174,6 @@ class MiraBarcodeScannerFragment : Fragment() {
                 cleaned = cleaned.substring(3).trim()
             }
 
-            // 1) روابط QR مثل https://id.ibreg.org/p/MIRA-SN-1001
             if (cleaned.startsWith("http://") || cleaned.startsWith("https://")) {
                 val queryIdx = cleaned.indexOf("code=")
                 if (queryIdx != -1) {
@@ -1348,7 +1190,6 @@ class MiraBarcodeScannerFragment : Fragment() {
                 }
             }
 
-            // 2) GS1 DataMatrix سواء بالأقواس (01)...(21)... أو بالصيغة الخام 01<14رقم>21<SERIAL>
             val normalizedGs1 = cleaned
                 .replace('\u001D', '|')
                 .replace("(01)", "|01")
@@ -1367,7 +1208,6 @@ class MiraBarcodeScannerFragment : Fragment() {
             raw
         }
     }
-
 
     private fun forwardToPOS(data: String) {
         try {
@@ -1608,7 +1448,7 @@ class MiraBarcodeScannerFragment : Fragment() {
         camera = null
 
         scaleDetector = null
-        currentZoom = 1.0f
+        currentZoom = DEFAULT_INITIAL_ZOOM
         candidateCode = null
         candidateConfirmations = 0
 
@@ -1666,9 +1506,9 @@ class MiraBarcodeScannerFragment : Fragment() {
         private val COLOR_GOLD = Color.parseColor("#D4AF37")
 
         private const val MIN_ZOOM = 1.0f
-        private const val DEFAULT_INITIAL_ZOOM = 2.0f
-        private const val MAX_ZOOM_FALLBACK = 6.5f
+        private const val DEFAULT_INITIAL_ZOOM = 1.5f
+        private const val MAX_ZOOM_FALLBACK = 3.5f
 
-        private val ZOOM_PRESETS = floatArrayOf(1.0f, 2.3f, 3.6f, 5.2f)
+        private val ZOOM_PRESETS = floatArrayOf(1.0f, 1.5f, 2.2f, 3.0f)
     }
 }
