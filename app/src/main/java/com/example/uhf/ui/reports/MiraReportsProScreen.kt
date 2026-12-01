@@ -39,6 +39,8 @@ import com.example.uhf.manager.MiraOrgProfileManager
 import com.example.uhf.manager.PermissionManager
 import com.example.uhf.model.ReportModels
 import com.example.uhf.repository.ReportRepository
+import android.view.View
+import android.view.ViewGroup
 
 private data class MiraReportsThemePalette(
     val bgDark: Color,
