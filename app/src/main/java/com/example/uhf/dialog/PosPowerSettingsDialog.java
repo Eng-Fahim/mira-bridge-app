@@ -18,12 +18,15 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
 /**
  * ═══════════════════════════════════════════════════════════════════════════
- *  PosPowerSettingsDialog — إعداد قوة قراءة POS / UHF
+ *  PosPowerSettingsDialog — إعداد قوة القراءة للجرد / POS / UHF
  * ═══════════════════════════════════════════════════════════════════════════
  */
 public final class PosPowerSettingsDialog {
 
     private static final String TAG = "PosPowerSettingsDialog";
+    private static final int MIN_POWER_DBM = 5;
+    private static final int MAX_POWER_DBM = 33;
+    private static final int DEFAULT_INVENTORY_POWER_DBM = 30;
 
     public interface OnPowerChangedListener {
         void onPowerChanged(int newPowerDbm);
@@ -35,12 +38,20 @@ public final class PosPowerSettingsDialog {
                             boolean isArabic,
                             @NonNull OnPowerChangedListener onChanged) {
 
-        MiraReaderSettings settings = MiraReaderSettings.getInstance(ctx);
-        int min = MiraReaderSettings.MIN_POS_POWER_DBM;
-        int max = Math.max(min + 1, MiraReaderSettings.MAX_POS_POWER_DBM);
-        final int savedValue = Math.max(min, Math.min(max, settings.getPosPowerDbm()));
+        MiraReaderSettings settings = MiraReaderSettings.getInstance(ctx.getApplicationContext());
+        int min = Math.max(MIN_POWER_DBM, MiraReaderSettings.MIN_POS_POWER_DBM);
+        int max = Math.min(MAX_POWER_DBM, Math.max(min + 1, MiraReaderSettings.MAX_POS_POWER_DBM));
 
-        // تغليف السياق بثيم MaterialComponents لمنع InflateException مع MaterialButton و MaterialAlertDialogBuilder
+        int currentInvPower = settings.getInventoryPowerDbm();
+        int basePower = currentInvPower > 0 ? currentInvPower : settings.getPosPowerDbm();
+        final int savedValue = Math.max(min, Math.min(max, basePower > 0 ? basePower : DEFAULT_INVENTORY_POWER_DBM));
+        final int defaultValue = Math.max(
+                min,
+                Math.min(max, MiraReaderSettings.DEF_POS_POWER_DBM > 0
+                        ? MiraReaderSettings.DEF_POS_POWER_DBM
+                        : DEFAULT_INVENTORY_POWER_DBM)
+        );
+
         Context themedCtx = new ContextThemeWrapper(
                 ctx,
                 com.google.android.material.R.style.Theme_MaterialComponents_DayNight_Dialog_Alert
@@ -65,10 +76,11 @@ public final class PosPowerSettingsDialog {
             seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
                 @Override
                 public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
-                    int value = min + progress;
+                    int value = Math.max(min, Math.min(max, min + progress));
                     currentValue[0] = value;
                     updateLabels(tvValue, tvRange, tvHint, value, isArabic);
                 }
+
                 @Override public void onStartTrackingTouch(SeekBar sb) {}
                 @Override public void onStopTrackingTouch(SeekBar sb) {}
             });
@@ -78,12 +90,11 @@ public final class PosPowerSettingsDialog {
 
         if (btnReset != null) {
             btnReset.setOnClickListener(v -> {
-                int def = Math.max(min, Math.min(max, MiraReaderSettings.DEF_POS_POWER_DBM));
                 if (seekBar != null) {
-                    seekBar.setProgress(def - min);
+                    seekBar.setProgress(defaultValue - min);
                 }
-                currentValue[0] = def;
-                updateLabels(tvValue, tvRange, tvHint, def, isArabic);
+                currentValue[0] = defaultValue;
+                updateLabels(tvValue, tvRange, tvHint, defaultValue, isArabic);
             });
         }
 
@@ -91,16 +102,16 @@ public final class PosPowerSettingsDialog {
                 .setTitle(isArabic ? "⚡ إعدادات طاقة القارئ" : "⚡ Reader Power Settings")
                 .setView(view)
                 .setPositiveButton(isArabic ? "حفظ" : "Save", (d, w) -> {
-                    int finalValue = currentValue[0];
-                    settings.setPosPowerDbm(finalValue);
-                    Log.i(TAG, "✅ Reader power changed → " + finalValue + " dBm");
+                    int finalValue = Math.max(min, Math.min(max, currentValue[0]));
+                    persistControlledPower(settings, finalValue);
+                    Log.i(TAG, "✅ Reader power saved & applied → " + finalValue + " dBm");
                     onChanged.onPowerChanged(finalValue);
                 })
                 .setNegativeButton(isArabic ? "إلغاء" : "Cancel", null)
                 .setNeutralButton(isArabic ? "الافتراضي" : "Default", (d, w) -> {
-                    int def = Math.max(min, Math.min(max, MiraReaderSettings.DEF_POS_POWER_DBM));
-                    settings.setPosPowerDbm(def);
-                    onChanged.onPowerChanged(def);
+                    persistControlledPower(settings, defaultValue);
+                    Log.i(TAG, "✅ Reader power reset to default → " + defaultValue + " dBm");
+                    onChanged.onPowerChanged(defaultValue);
                 })
                 .create();
 
@@ -112,6 +123,13 @@ public final class PosPowerSettingsDialog {
         }
 
         dialog.show();
+    }
+
+    private static void persistControlledPower(@NonNull MiraReaderSettings settings, int powerDbm) {
+        int clamped = Math.max(MIN_POWER_DBM, Math.min(MAX_POWER_DBM, powerDbm));
+        settings.setInventoryPowerDbm(clamped);
+        settings.setPosPowerDbm(clamped);
+        settings.setPowerDbm(clamped);
     }
 
     private static void updateLabels(TextView tvValue, TextView tvRange,
