@@ -73,7 +73,7 @@ import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.fragment.app.Fragment
 import com.example.uhf.R
 import com.example.uhf.fragment.MiraProfileFragment
-import com.example.uhf.fragment.MiraReportsProFragment
+import com.example.uhf.fragment.MiraReportsHostFragment
 import com.example.uhf.navigation.FragmentFactory
 import com.example.uhf.navigation.NavigationManager
 import com.example.uhf.ui.theme.MiraJewelryTheme
@@ -216,7 +216,7 @@ class BottomNavManager(
                                 performHaptic(HapticFeedbackConstants.CLOCK_TICK)
                                 closePosFabMenu()
                                 host.navigateToFragment(
-                                    MiraReportsProFragment(),
+                                    MiraReportsHostFragment(),
                                     NavigationManager.TAG_REPORTS,
                                     false
                                 )
