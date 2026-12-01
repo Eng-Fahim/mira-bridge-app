@@ -17,6 +17,7 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.media.AudioManager
 import android.media.Image
@@ -38,12 +39,14 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.annotation.OptIn
-import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraControl
@@ -60,11 +63,11 @@ import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.lifecycleScope
 import com.example.uhf.R
 import com.example.uhf.activity.UHFMainActivity
 import com.example.uhf.manager.MiraOrgProfileManager
 import com.example.uhf.navigation.NavigationManager
-import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.barcode.BarcodeScanner
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
@@ -79,6 +82,10 @@ import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.Result
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
 import java.util.EnumMap
 import java.util.Locale
@@ -86,13 +93,16 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * ═══════════════════════════════════════════════════════════════════════════
- *  MiraBarcodeScannerFragment v7.4 — 4K Analysis, Calibrated Zoom & Focus
+ *  MiraBarcodeScannerFragment v7.7 — Live Diopter Control & Tuned 4K Timeouts
  * ═══════════════════════════════════════════════════════════════════════════
  */
 class MiraBarcodeScannerFragment : Fragment() {
@@ -115,6 +125,8 @@ class MiraBarcodeScannerFragment : Fragment() {
     private var tvScannedData: TextView? = null
     private var tvZoomLevel: TextView? = null
     private var tvDistanceHint: TextView? = null
+    private var tvDiopterReadout: TextView? = null
+    private var diopterSeekBar: SeekBar? = null
     private var btnClose: ImageButton? = null
     private var btnFlash: ImageButton? = null
     private var btnAntiGlareChip: TextView? = null
@@ -126,6 +138,7 @@ class MiraBarcodeScannerFragment : Fragment() {
     private var cameraProvider: ProcessCameraProvider? = null
     private var camera: Camera? = null
     private var cameraControl: CameraControl? = null
+    private var camera2Control: Camera2CameraControl? = null
 
     @Volatile
     private var isFlashOn = false
@@ -136,15 +149,27 @@ class MiraBarcodeScannerFragment : Fragment() {
     private var focusStrategy = FocusStrategy.CONTINUOUS
 
     @Volatile
+    private var supportsManualDiopter = false
+
+    @Volatile
+    private var maxLensDiopters = TARGET_MICRO_DIOPTERS
+
+    @Volatile
     private var targetFocusDiopters = TARGET_MICRO_DIOPTERS
 
     @Volatile
-    private var actualFocusCm = 15
+    private var actualFocusCm = 14
 
     // ==================== Dual Scanner Engines ====================
+    @Volatile
     private var barcodeScanner: BarcodeScanner? = null
+
+    @Volatile
     private var zxingReader: MultiFormatReader? = null
     private var toneGenerator: ToneGenerator? = null
+
+    @Volatile
+    private var lastBuiltMaxZoom = -1f
 
     @Volatile
     private var isScanning = true
@@ -312,6 +337,64 @@ class MiraBarcodeScannerFragment : Fragment() {
                 gravity = Gravity.CENTER_HORIZONTAL
             }
 
+            val diopterBox = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#D90A1124"))
+                    cornerRadius = dp(18).toFloat()
+                    setStroke(dp(1), Color.parseColor("#6638BDF8"))
+                }
+            }
+
+            val readoutTv = TextView(ctx).apply {
+                text = formatDiopterReadout(targetFocusDiopters)
+                textSize = 11.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#38BDF8"))
+                gravity = Gravity.CENTER
+            }
+            tvDiopterReadout = readoutTv
+            diopterBox.addView(readoutTv)
+
+            val slider = SeekBar(ctx).apply {
+                max = DIOPTER_SEEK_STEPS
+                progress = diopterToProgress(targetFocusDiopters)
+                layoutParams = LinearLayout.LayoutParams(dp(240), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(4)
+                }
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                        if (!fromUser) return
+                        val diopters = progressToDiopter(progress)
+                        applyManualDiopterFocus(diopters, updateUiOnly = false)
+                    }
+
+                    override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                        seekBar?.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        pauseScanning()
+                    }
+
+                    override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                        val p = seekBar?.progress ?: return
+                        val diopters = progressToDiopter(p)
+                        applyManualDiopterFocus(diopters, updateUiOnly = false)
+                        resumeScanning()
+                    }
+                })
+            }
+            diopterSeekBar = slider
+            diopterBox.addView(slider)
+
+            val diopterLp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(8)
+            }
+            barWrapper.addView(diopterBox, diopterLp)
+
             val antiGlareChip = TextView(ctx).apply {
                 textSize = 11.5f
                 setTypeface(null, Typeface.BOLD)
@@ -337,7 +420,7 @@ class MiraBarcodeScannerFragment : Fragment() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                bottomMargin = dp(8)
+                bottomMargin = dp(6)
             }
             barWrapper.addView(antiGlareChip, glareLp)
 
@@ -395,16 +478,95 @@ class MiraBarcodeScannerFragment : Fragment() {
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
                     gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                    bottomMargin = dp(32)
+                    bottomMargin = dp(24)
                 }
                 container.addView(barWrapper, params)
             } else {
                 container.addView(barWrapper)
             }
 
+            syncDiopterSliderUi()
             updateZoomChipsSelection(DEFAULT_INITIAL_ZOOM)
         } catch (e: Exception) {
             Log.w(TAG, "injectMicroControlOverlay error: ${e.message}")
+        }
+    }
+
+    private fun diopterToProgress(diopters: Float): Int {
+        val upper = max(MIN_DIOPTERS + 0.5f, maxLensDiopters)
+        val clamped = max(MIN_DIOPTERS, min(upper, diopters))
+        val ratio = (clamped - MIN_DIOPTERS) / (upper - MIN_DIOPTERS)
+        return (ratio * DIOPTER_SEEK_STEPS).roundToInt().coerceIn(0, DIOPTER_SEEK_STEPS)
+    }
+
+    private fun progressToDiopter(progress: Int): Float {
+        val upper = max(MIN_DIOPTERS + 0.5f, maxLensDiopters)
+        val ratio = progress.coerceIn(0, DIOPTER_SEEK_STEPS).toFloat() / DIOPTER_SEEK_STEPS.toFloat()
+        val raw = MIN_DIOPTERS + ratio * (upper - MIN_DIOPTERS)
+        return ((raw * 10f).roundToInt() / 10f).coerceIn(MIN_DIOPTERS, upper)
+    }
+
+    private fun formatDiopterReadout(diopters: Float): String {
+        val cm = max(4, (100f / max(0.5f, diopters)).roundToInt())
+        return if (!supportsManualDiopter && focusStrategy == FocusStrategy.MACRO_MODE) {
+            if (isArabic) "🎛️ ديوبتر يدوي غير مدعوم • وضع الماكرو نشط" else "🎛️ Manual diopter N/A • Macro active"
+        } else if (!supportsManualDiopter) {
+            if (isArabic) "🎛️ ديوبتر يدوي غير مدعوم على هذه العدسة" else "🎛️ Manual diopter unsupported on lens"
+        } else if (isArabic) {
+            String.format(Locale.US, "🎛️ تركيز يدوي: %.1fD (~%d سم)", diopters, cm)
+        } else {
+            String.format(Locale.US, "🎛️ Manual Focus: %.1fD (~%d cm)", diopters, cm)
+        }
+    }
+
+    private fun syncDiopterSliderUi() {
+        mainHandler.post {
+            if (isViewDestroyed) return@post
+            val enabled = supportsManualDiopter
+            diopterSeekBar?.isEnabled = enabled
+            diopterSeekBar?.alpha = if (enabled) 1.0f else 0.45f
+            diopterSeekBar?.progress = diopterToProgress(targetFocusDiopters)
+            tvDiopterReadout?.text = formatDiopterReadout(targetFocusDiopters)
+        }
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun applyManualDiopterFocus(diopters: Float, updateUiOnly: Boolean) {
+        if (!supportsManualDiopter) {
+            showHintSafe(
+                if (isArabic) "⚠️ هذه العدسة لا تدعم ضبط الديوبتر يدوياً" else "⚠️ Lens does not support manual diopter",
+                COLOR_READY
+            )
+            return
+        }
+        val upper = max(MIN_DIOPTERS + 0.5f, maxLensDiopters)
+        val clamped = max(MIN_DIOPTERS, min(upper, diopters))
+        targetFocusDiopters = clamped
+        actualFocusCm = max(4, (100f / clamped).roundToInt())
+        focusStrategy = FocusStrategy.FIXED_DIOPTER
+        mainHandler.removeCallbacks(periodicFocusRunnable)
+        tvDiopterReadout?.text = formatDiopterReadout(clamped)
+        refreshDistanceUi()
+
+        if (updateUiOnly) return
+
+        val c2 = camera2Control
+        if (c2 != null && isCameraBound) {
+            try {
+                val options = CaptureRequestOptions.Builder()
+                    .setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AF_MODE,
+                        CaptureRequest.CONTROL_AF_MODE_OFF
+                    )
+                    .setCaptureRequestOption(
+                        CaptureRequest.LENS_FOCUS_DISTANCE,
+                        clamped
+                    )
+                    .build()
+                c2.setCaptureRequestOptions(options)
+            } catch (e: Exception) {
+                Log.w(TAG, "Live diopter update failed: ${e.message}")
+            }
         }
     }
 
@@ -413,15 +575,15 @@ class MiraBarcodeScannerFragment : Fragment() {
             FocusStrategy.FIXED_DIOPTER -> {
                 if (isArabic) {
                     if (continuousBatchMode) {
-                        "ثبّت المسافة $actualFocusCm سم (تركيز مقفل) • مسح متتالي"
+                        "ثبّت المسافة $actualFocusCm سم (%.1fD) • مسح متتالي".format(Locale.US, targetFocusDiopters)
                     } else {
-                        "ثبّت المسافة $actualFocusCm سم (تركيز مقفل) • زوم حتى 2.8x"
+                        "ثبّت المسافة $actualFocusCm سم (%.1fD) • زوم حتى 2.8x".format(Locale.US, targetFocusDiopters)
                     }
                 } else {
                     if (continuousBatchMode) {
-                        "Hold $actualFocusCm cm (Focus locked) • Batch Scan"
+                        "Hold $actualFocusCm cm (%.1fD) • Batch Scan".format(Locale.US, targetFocusDiopters)
                     } else {
-                        "Hold $actualFocusCm cm (Focus locked) • Zoom up to 2.8x"
+                        "Hold $actualFocusCm cm (%.1fD) • Zoom up to 2.8x".format(Locale.US, targetFocusDiopters)
                     }
                 }
             }
@@ -448,11 +610,7 @@ class MiraBarcodeScannerFragment : Fragment() {
             tvDistanceHint?.text = buildDistanceHintText()
             if (isScanning) {
                 tvScanStatus?.apply {
-                    text = if (isArabic) {
-                        "🎯 ${buildDistanceHintText()}"
-                    } else {
-                        "🎯 ${buildDistanceHintText()}"
-                    }
+                    text = "🎯 ${buildDistanceHintText()}"
                     setTextColor(COLOR_READY)
                 }
             }
@@ -646,6 +804,7 @@ class MiraBarcodeScannerFragment : Fragment() {
                 Log.e(TAG, "Error unbinding camera: ${e.message}")
             }
         }
+        camera2Control = null
 
         try {
             scanLine?.animate()?.cancel()
@@ -717,7 +876,9 @@ class MiraBarcodeScannerFragment : Fragment() {
     }
 
     private fun rebuildBarcodeScannerWithMaxZoom(maxZoomForOptions: Float) {
+        if (abs(lastBuiltMaxZoom - maxZoomForOptions) < 0.1f && barcodeScanner != null) return
         try {
+            lastBuiltMaxZoom = maxZoomForOptions
             val oldScanner = barcodeScanner
             barcodeScanner = BarcodeScanning.getClient(buildScannerOptions(maxZoomForOptions))
             oldScanner?.close()
@@ -728,6 +889,7 @@ class MiraBarcodeScannerFragment : Fragment() {
 
     private fun initDualBarcodeEngines(): Boolean {
         return try {
+            lastBuiltMaxZoom = MAX_ZOOM_FALLBACK
             barcodeScanner = BarcodeScanning.getClient(buildScannerOptions(MAX_ZOOM_FALLBACK))
 
             zxingReader = MultiFormatReader().apply {
@@ -749,6 +911,56 @@ class MiraBarcodeScannerFragment : Fragment() {
         } catch (e: Exception) {
             Log.e(TAG, "Error initializing barcode engines: ${e.message}")
             false
+        }
+    }
+
+    private fun inspectBackCameraFocusCapabilities(context: Context, preserveManualDiopter: Boolean) {
+        val prevDiopters = targetFocusDiopters
+        val prevStrategy = focusStrategy
+        focusStrategy = FocusStrategy.CONTINUOUS
+        supportsManualDiopter = false
+        maxLensDiopters = TARGET_MICRO_DIOPTERS
+        targetFocusDiopters = TARGET_MICRO_DIOPTERS
+        actualFocusCm = 14
+
+        try {
+            val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return
+            val backCameraId = cameraManager.cameraIdList.firstOrNull { id ->
+                cameraManager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+            } ?: return
+
+            val chars = cameraManager.getCameraCharacteristics(backCameraId)
+            val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+            val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
+
+            if (minFocusDist != null && minFocusDist > 0f) {
+                supportsManualDiopter = true
+                maxLensDiopters = minFocusDist
+            }
+
+            if (preserveManualDiopter && supportsManualDiopter && prevStrategy == FocusStrategy.FIXED_DIOPTER) {
+                focusStrategy = FocusStrategy.FIXED_DIOPTER
+                targetFocusDiopters = max(MIN_DIOPTERS, min(maxLensDiopters, prevDiopters))
+                actualFocusCm = max(4, (100f / targetFocusDiopters).roundToInt())
+            } else if (afModes?.contains(CaptureRequest.CONTROL_AF_MODE_MACRO) == true) {
+                focusStrategy = FocusStrategy.MACRO_MODE
+                if (supportsManualDiopter) {
+                    targetFocusDiopters = max(MIN_DIOPTERS, min(TARGET_MICRO_DIOPTERS, maxLensDiopters))
+                    actualFocusCm = max(4, (100f / targetFocusDiopters).roundToInt())
+                } else {
+                    actualFocusCm = 8
+                }
+            } else if (supportsManualDiopter) {
+                focusStrategy = FocusStrategy.FIXED_DIOPTER
+                targetFocusDiopters = max(MIN_DIOPTERS, min(TARGET_MICRO_DIOPTERS, maxLensDiopters))
+                actualFocusCm = max(4, (100f / targetFocusDiopters).roundToInt())
+            } else {
+                focusStrategy = FocusStrategy.CONTINUOUS
+                actualFocusCm = 18
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "CameraManager capability check skipped: ${e.message}")
         }
     }
 
@@ -781,12 +993,16 @@ class MiraBarcodeScannerFragment : Fragment() {
         try {
             val pv = previewView
             val exec = cameraExecutor
+            val ctx = requireContext()
             if (pv == null || exec == null || exec.isShutdown) {
                 showErrorAndClose()
                 return
             }
 
-            val future = ProcessCameraProvider.getInstance(requireContext())
+            inspectBackCameraFocusCapabilities(ctx, preserveManualDiopter = true)
+            syncDiopterSliderUi()
+
+            val future = ProcessCameraProvider.getInstance(ctx)
             future.addListener({
                 try {
                     if (isViewDestroyed || previewView == null) return@addListener
@@ -797,35 +1013,6 @@ class MiraBarcodeScannerFragment : Fragment() {
                     val selector = CameraSelector.Builder()
                         .requireLensFacing(CameraSelector.LENS_FACING_BACK)
                         .build()
-
-                    focusStrategy = FocusStrategy.CONTINUOUS
-                    targetFocusDiopters = TARGET_MICRO_DIOPTERS
-                    actualFocusCm = 15
-
-                    try {
-                        val tempCam = provider.bindToLifecycle(
-                            this@MiraBarcodeScannerFragment,
-                            selector
-                        )
-                        val info = Camera2CameraInfo.from(tempCam.cameraInfo)
-                        val afModes = info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
-                        val minFocusDist = info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
-
-                        if (afModes?.contains(CaptureRequest.CONTROL_AF_MODE_MACRO) == true) {
-                            focusStrategy = FocusStrategy.MACRO_MODE
-                            if (minFocusDist != null && minFocusDist > 0f) {
-                                actualFocusCm = max(4, (100f / min(TARGET_MICRO_DIOPTERS, minFocusDist)).toInt())
-                            }
-                        } else if (minFocusDist != null && minFocusDist > 0f) {
-                            focusStrategy = FocusStrategy.FIXED_DIOPTER
-                            targetFocusDiopters = min(TARGET_MICRO_DIOPTERS, minFocusDist)
-                            actualFocusCm = max(4, (100f / targetFocusDiopters).toInt())
-                        } else {
-                            focusStrategy = FocusStrategy.CONTINUOUS
-                            actualFocusCm = 18
-                        }
-                    } catch (_: Exception) {
-                    }
 
                     val previewBuilder = Preview.Builder()
                         .setTargetResolution(Size(1280, 720))
@@ -913,6 +1100,11 @@ class MiraBarcodeScannerFragment : Fragment() {
                     )
                     camera = boundCamera
                     cameraControl = boundCamera.cameraControl
+                    camera2Control = try {
+                        Camera2CameraControl.from(boundCamera.cameraControl)
+                    } catch (_: Exception) {
+                        null
+                    }
 
                     try {
                         val zoomRatioMax = boundCamera.cameraInfo.zoomState.value?.maxZoomRatio
@@ -925,7 +1117,6 @@ class MiraBarcodeScannerFragment : Fragment() {
                         maxSupportedZoom = MAX_ZOOM_FALLBACK
                     }
 
-                    // إعادة بناء BarcodeScanner بعد معرفة maxSupportedZoom الحقيقي
                     rebuildBarcodeScannerWithMaxZoom(maxSupportedZoom)
 
                     applyExposureStep()
@@ -935,7 +1126,7 @@ class MiraBarcodeScannerFragment : Fragment() {
                     isScanning = true
 
                     setupFocusAndZoom()
-                    applyZoomRatio(DEFAULT_INITIAL_ZOOM, false)
+                    applyZoomRatio(currentZoom, false)
 
                     mainHandler.removeCallbacks(periodicFocusRunnable)
                     if (focusStrategy != FocusStrategy.FIXED_DIOPTER) {
@@ -945,7 +1136,7 @@ class MiraBarcodeScannerFragment : Fragment() {
                     Log.e(TAG, "Error starting camera: ${e.message}", e)
                     showErrorAndClose()
                 }
-            }, ContextCompat.getMainExecutor(requireContext()))
+            }, ContextCompat.getMainExecutor(ctx))
         } catch (e: Exception) {
             Log.e(TAG, "Error getting camera provider: ${e.message}", e)
             showErrorAndClose()
@@ -1041,14 +1232,40 @@ class MiraBarcodeScannerFragment : Fragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //  High-Res Pipeline (Full-Frame First + 28% Center Y-Crop Fallback)
+    //  Non-Blocking Coroutine Pipeline (Full-Frame First + 28% Y-Crop)
     // ═══════════════════════════════════════════════════════════════════
+
+    private suspend fun scanWithMlKit(
+        scanner: BarcodeScanner,
+        inputImage: InputImage,
+        isFallback: Boolean = false
+    ): List<Barcode> {
+        val timeoutMs = if (isFallback) 900L else 500L
+        return withTimeoutOrNull(timeoutMs) {
+            suspendCoroutine { cont ->
+                var resumed = false
+                fun finishOnce(list: List<Barcode>) {
+                    if (!resumed) {
+                        resumed = true
+                        cont.resume(list)
+                    }
+                }
+                try {
+                    scanner.process(inputImage)
+                        .addOnSuccessListener { finishOnce(it.orEmpty()) }
+                        .addOnFailureListener { finishOnce(emptyList()) }
+                } catch (_: Exception) {
+                    finishOnce(emptyList())
+                }
+            }
+        }.orEmpty()
+    }
 
     @Suppress("UnsafeOptInUsageError")
     private fun analyzeMicroFrame(imageProxy: ImageProxy) {
         val scanner = barcodeScanner
         val mediaImage = imageProxy.image
-        if (scanner == null || !isScanning || isViewDestroyed || mediaImage == null) {
+        if (scanner == null || !isScanning || isViewDestroyed || !isAdded || mediaImage == null) {
             closeImageProxySafely(imageProxy)
             return
         }
@@ -1060,75 +1277,78 @@ class MiraBarcodeScannerFragment : Fragment() {
             }
         }
 
-        try {
-            val rotation = imageProxy.imageInfo.rotationDegrees
-            val currentFrame = ++frameCounter
+        val rotation = imageProxy.imageInfo.rotationDegrees
+        val currentFrame = ++frameCounter
 
-            // 1. المسح السريع المباشر على الإطار عالي الدقة أولاً
-            val fullImage = InputImage.fromMediaImage(mediaImage, rotation)
-            val fullResults = Tasks.await(scanner.process(fullImage), 500L, TimeUnit.MILLISECONDS)
-            for (b in fullResults) {
-                val raw = b.rawValue
-                if (!raw.isNullOrEmpty()) {
-                    closeOnce()
-                    onBarcodeDetected(raw, b.format, true)
-                    return
-                }
-            }
+        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Default) {
+            try {
+                if (!isScanning || isViewDestroyed) return@launch
 
-            // 2. قص المنطقة المركزية (28%) من قناة Y مباشرة للأكواد المجهرية
-            if (currentFrame % 2 == 0L) {
-                val centerGrayBitmap = extractCenterGrayBitmap(mediaImage, rotation)
-                if (centerGrayBitmap != null) {
-                    try {
-                        val mlResults = Tasks.await(
-                            scanner.process(InputImage.fromBitmap(centerGrayBitmap, 0)),
-                            500L,
-                            TimeUnit.MILLISECONDS
-                        )
-                        for (b in mlResults) {
-                            val raw = b.rawValue
-                            if (!raw.isNullOrEmpty()) {
-                                closeOnce()
-                                onBarcodeDetected(raw, b.format, true)
-                                return
-                            }
-                        }
-
-                        val zxingResult = decodeWithZxing(centerGrayBitmap)
-                        val zxingText = zxingResult?.text
-                        if (!zxingText.isNullOrEmpty()) {
-                            val fmt = mapZxingFormatToMlKit(zxingResult.barcodeFormat)
-                            closeOnce()
-                            onBarcodeDetected(zxingText, fmt, true)
-                            return
-                        }
-
-                        // 3. تحسين التباين فقط كل 4 إطارات عند الحاجة
-                        if (currentFrame % 4 == 0L) {
-                            val enhanced = enhanceMicroContrast(centerGrayBitmap)
-                            try {
-                                val enhZxing = decodeWithZxing(enhanced)
-                                val enhText = enhZxing?.text
-                                if (!enhText.isNullOrEmpty()) {
-                                    val fmt = mapZxingFormatToMlKit(enhZxing.barcodeFormat)
-                                    closeOnce()
-                                    onBarcodeDetected(enhText, fmt, true)
-                                    return
-                                }
-                            } finally {
-                                if (!enhanced.isRecycled) enhanced.recycle()
-                            }
-                        }
-                    } finally {
-                        if (!centerGrayBitmap.isRecycled) centerGrayBitmap.recycle()
+                val fullImage = InputImage.fromMediaImage(mediaImage, rotation)
+                val fullResults = scanWithMlKit(scanner, fullImage, isFallback = false)
+                for (b in fullResults) {
+                    val raw = b.rawValue
+                    if (!raw.isNullOrEmpty()) {
+                        closeOnce()
+                        onBarcodeDetected(raw, b.format, true)
+                        return@launch
                     }
                 }
+
+                if (currentFrame % 2 == 0L && isScanning && !isViewDestroyed) {
+                    val centerGrayBitmap = withContext(Dispatchers.Default) {
+                        extractCenterGrayBitmap(mediaImage, rotation)
+                    }
+                    if (centerGrayBitmap != null) {
+                        try {
+                            val mlResults = scanWithMlKit(
+                                scanner,
+                                InputImage.fromBitmap(centerGrayBitmap, 0),
+                                isFallback = true
+                            )
+                            for (b in mlResults) {
+                                val raw = b.rawValue
+                                if (!raw.isNullOrEmpty()) {
+                                    closeOnce()
+                                    onBarcodeDetected(raw, b.format, true)
+                                    return@launch
+                                }
+                            }
+
+                            val zxingResult = decodeWithZxing(centerGrayBitmap)
+                            val zxingText = zxingResult?.text
+                            if (!zxingText.isNullOrEmpty()) {
+                                val fmt = mapZxingFormatToMlKit(zxingResult.barcodeFormat)
+                                closeOnce()
+                                onBarcodeDetected(zxingText, fmt, true)
+                                return@launch
+                            }
+
+                            if (currentFrame % 4 == 0L && isScanning && !isViewDestroyed) {
+                                val enhanced = enhanceMicroContrast(centerGrayBitmap)
+                                try {
+                                    val enhZxing = decodeWithZxing(enhanced)
+                                    val enhText = enhZxing?.text
+                                    if (!enhText.isNullOrEmpty()) {
+                                        val fmt = mapZxingFormatToMlKit(enhZxing.barcodeFormat)
+                                        closeOnce()
+                                        onBarcodeDetected(enhText, fmt, true)
+                                        return@launch
+                                    }
+                                } finally {
+                                    if (!enhanced.isRecycled) enhanced.recycle()
+                                }
+                            }
+                        } finally {
+                            if (!centerGrayBitmap.isRecycled) centerGrayBitmap.recycle()
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "Frame analyze pass: ${e.message}")
+            } finally {
+                closeOnce()
             }
-        } catch (e: Exception) {
-            Log.d(TAG, "Frame analyze pass: ${e.message}")
-        } finally {
-            closeOnce()
         }
     }
 
@@ -1462,6 +1682,7 @@ class MiraBarcodeScannerFragment : Fragment() {
                 Log.e(TAG, "Error unbinding: ${e.message}")
             }
         }
+        camera2Control = null
 
         backCallback?.let {
             try {
@@ -1644,6 +1865,7 @@ class MiraBarcodeScannerFragment : Fragment() {
             }
         }
         cameraControl = null
+        camera2Control = null
         camera = null
 
         scaleDetector = null
@@ -1658,6 +1880,8 @@ class MiraBarcodeScannerFragment : Fragment() {
         tvScannedData = null
         tvZoomLevel = null
         tvDistanceHint = null
+        tvDiopterReadout = null
+        diopterSeekBar = null
         btnClose = null
         btnFlash = null
         btnAntiGlareChip = null
@@ -1706,8 +1930,11 @@ class MiraBarcodeScannerFragment : Fragment() {
         private val COLOR_GOLD = Color.parseColor("#D4AF37")
 
         private const val MIN_ZOOM = 1.0f
-        private const val DEFAULT_INITIAL_ZOOM = 1.6f
+        private const val DEFAULT_INITIAL_ZOOM = 1.0f
         private const val MAX_ZOOM_FALLBACK = 2.8f
+
+        private const val MIN_DIOPTERS = 2.0f
+        private const val DIOPTER_SEEK_STEPS = 80
 
         // 7.0 ديوبتر تعادل تقريباً ~14 سم (100 / 7.0)؛ تُقيد تلقائياً بـ LENS_INFO_MINIMUM_FOCUS_DISTANCE
         private const val TARGET_MICRO_DIOPTERS = 7.0f
