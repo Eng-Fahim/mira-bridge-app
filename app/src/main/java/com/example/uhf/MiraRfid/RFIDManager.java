@@ -28,9 +28,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * ═══════════════════════════════════════════════════════════════════════════
- *  RFIDManager v4.1.0 — State Machine + Dense Jewelry Session S1 + Backward Compatibility
- * ═══════════════════════════════════════════════════════════════════════════
+ * RFIDManager v4.2.0 — State Machine + Dense Jewelry Session S1 + Inventory Power Protection
  */
 public class RFIDManager {
 
@@ -38,13 +36,10 @@ public class RFIDManager {
     private static final String PREFS_NAME = "mira_rfid_devices";
     private static final String KEY_DEVICES = "saved_devices";
 
-    private static final int DEFAULT_POWER_DBM = 30;
+    private static final int DEFAULT_POWER_DBM = 27;
     private static final int DEFAULT_RSSI_THRESHOLD = -75;
     private static final int DEFAULT_SCAN_INTERVAL_MS = 100;
 
-    // ═══════════════════════════════════════════════════════════
-    //  🎯 State Machine
-    // ═══════════════════════════════════════════════════════════
     public enum State {
         UNINITIALIZED,
         INITIALIZING,
@@ -62,9 +57,6 @@ public class RFIDManager {
         void onStateChanged(State oldState, State newState);
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  Singleton
-    // ═══════════════════════════════════════════════════════════
     private static volatile RFIDManager instance;
 
     public static RFIDManager getInstance(Context context) {
@@ -80,9 +72,6 @@ public class RFIDManager {
         return instance;
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  الحقول
-    // ═══════════════════════════════════════════════════════════
     private final Context context;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService initExecutor =
@@ -149,10 +138,6 @@ public class RFIDManager {
     private RFIDManager(Context context) {
         this.context = context;
     }
-
-    // ═══════════════════════════════════════════════════════════
-    //  🎯 Public API
-    // ═══════════════════════════════════════════════════════════
 
     public State getState() {
         return state.get();
@@ -271,10 +256,6 @@ public class RFIDManager {
         }
     }
 
-    /**
-     * ضبط الجلسة S1 والهدف A لمنع تداخل الشرائح المتلاصقة في صواني المجوهرات
-     * وتثبيتها تلقائياً حتى لو تأخرت تهيئة الـ SDK.
-     */
     public boolean configureDenseJewelrySession() {
         denseJewelrySessionActive = true;
         return applyGen2SessionS1TargetA();
@@ -282,6 +263,10 @@ public class RFIDManager {
 
     public void clearDenseJewelrySession() {
         denseJewelrySessionActive = false;
+    }
+
+    public boolean isDenseJewelrySessionActive() {
+        return denseJewelrySessionActive;
     }
 
     private boolean applyGen2SessionS1TargetA() {
@@ -293,8 +278,8 @@ public class RFIDManager {
             if (gen2 == null) {
                 gen2 = new Gen2Entity();
             }
-            gen2.setQuerySession(1); // Session S1
-            gen2.setQueryTarget(0);  // Target A
+            gen2.setQuerySession(1);
+            gen2.setQueryTarget(0);
             boolean applied = reader.setGen2(gen2);
             if (applied) {
                 Log.i(TAG, "✅ Dense Jewelry Gen2 applied: Session S1 / Target A");
@@ -305,10 +290,6 @@ public class RFIDManager {
             return false;
         }
     }
-
-    // ═══════════════════════════════════════════════════════════
-    //  🔧 التنفيذ الداخلي
-    // ═══════════════════════════════════════════════════════════
 
     private void runInitialization() {
         boolean success = false;
@@ -363,7 +344,10 @@ public class RFIDManager {
         }
 
         try {
-            int power = MiraReaderSettings.getInstance(context).getPowerDbm();
+            MiraReaderSettings settings = MiraReaderSettings.getInstance(context);
+            int power = denseJewelrySessionActive
+                    ? settings.getInventoryPowerDbm()
+                    : settings.getPowerDbm();
             activeReader.setPower(power);
             Log.i(TAG, "✅ [B1] Power applied: " + power + " dBm");
         } catch (Exception e) {
@@ -412,10 +396,6 @@ public class RFIDManager {
         }
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  📡 Scan API
-    // ═══════════════════════════════════════════════════════════
-
     public void addListener(@NonNull MiraIRFIDReader.OnTagReadListener listener) {
         if (listener == null) return;
         if (!tagReadListeners.contains(listener)) {
@@ -450,6 +430,13 @@ public class RFIDManager {
         if (callback == null) return;
         ensureReady(new ReadyCallback() {
             @Override public void onReady(MiraIRFIDReader reader) {
+                if (state.get() == State.SCANNING) {
+                    if (denseJewelrySessionActive) {
+                        applyGen2SessionS1TargetA();
+                    }
+                    safeOnReady(callback, reader);
+                    return;
+                }
                 if (!state.compareAndSet(State.READY, State.SCANNING)) {
                     safeOnError(callback, "الحالة ليست READY");
                     return;
@@ -479,8 +466,10 @@ public class RFIDManager {
 
     @Deprecated
     public boolean startScan() {
+        if (state.get() == State.SCANNING && activeReader != null) {
+            return true;
+        }
         boolean wasReady = isReady();
-
         startScan(new ReadyCallback() {
             @Override
             public void onReady(MiraIRFIDReader reader) {
@@ -491,7 +480,6 @@ public class RFIDManager {
                 Log.w(TAG, "⚠️ [legacy startScan] failed: " + reason);
             }
         });
-
         return wasReady;
     }
 
@@ -505,6 +493,7 @@ public class RFIDManager {
 
     public void reset() {
         stopScan();
+        denseJewelrySessionActive = false;
         if (activeReader != null) {
             try { activeReader.release(); }
             catch (Exception ignored) {}
@@ -515,10 +504,6 @@ public class RFIDManager {
         State old = state.getAndSet(State.UNINITIALIZED);
         notifyStateChanged(old, State.UNINITIALIZED);
     }
-
-    // ═══════════════════════════════════════════════════════════
-    //  💾 Device Management
-    // ═══════════════════════════════════════════════════════════
 
     public RFIDDevice getActiveDevice() {
         return getOrCreateActiveDevice();
@@ -560,11 +545,11 @@ public class RFIDManager {
     }
 
     public MiraIRFIDReader.ReaderType detectDeviceType() {
-        String model = Build.MODEL != null ? Build.MODEL.toUpperCase() : "";
+        String model = Build.MODEL != null ? Build.MODEL.toUpperCase(Locale.ROOT) : "";
         String manufacturer = Build.MANUFACTURER != null
-                ? Build.MANUFACTURER.toUpperCase() : "";
-        String brand = Build.BRAND != null ? Build.BRAND.toUpperCase() : "";
-        String device = Build.DEVICE != null ? Build.DEVICE.toUpperCase() : "";
+                ? Build.MANUFACTURER.toUpperCase(Locale.ROOT) : "";
+        String brand = Build.BRAND != null ? Build.BRAND.toUpperCase(Locale.ROOT) : "";
+        String device = Build.DEVICE != null ? Build.DEVICE.toUpperCase(Locale.ROOT) : "";
 
         if (model.contains("C72")) return MiraIRFIDReader.ReaderType.CHAINWAY_C72;
         if (model.contains("C61")) return MiraIRFIDReader.ReaderType.CHAINWAY_C61;
@@ -700,15 +685,16 @@ public class RFIDManager {
         return true;
     }
 
-    // ═══════════════════════════════════════════════════════════
-    //  ⚡ Power Control
-    // ═══════════════════════════════════════════════════════════
-
     public boolean setPower(int dbm) {
         try {
             if (dbm < 5 || dbm > 33) return false;
 
-            MiraReaderSettings.getInstance(context).setPowerDbm(dbm);
+            MiraReaderSettings settings = MiraReaderSettings.getInstance(context);
+            if (denseJewelrySessionActive) {
+                settings.setInventoryPowerDbm(dbm);
+            } else {
+                settings.setPowerDbm(dbm);
+            }
 
             MiraIRFIDReader reader = activeReader;
             if (reader != null && reader.isConnected()) {
@@ -722,15 +708,21 @@ public class RFIDManager {
     }
 
     public int getPower() {
-        return MiraReaderSettings.getInstance(context).getPowerDbm();
+        MiraReaderSettings settings = MiraReaderSettings.getInstance(context);
+        return denseJewelrySessionActive
+                ? settings.getInventoryPowerDbm()
+                : settings.getPowerDbm();
     }
 
     public void applyMiraReaderSettings() {
         try {
             RFIDWithUHFUART sdkReader = getRawSdkReader();
             if (sdkReader != null) {
-                MiraReaderSettings.getInstance(context).applyToReader(sdkReader);
+                MiraReaderSettings settings = MiraReaderSettings.getInstance(context);
+                settings.applyToReader(sdkReader);
                 if (denseJewelrySessionActive) {
+                    int invPower = settings.getInventoryPowerDbm();
+                    sdkReader.setPower(invPower);
                     applyGen2SessionS1TargetA();
                 }
             }
@@ -749,6 +741,8 @@ public class RFIDManager {
             if (sdkReader != null) {
                 MiraReaderSettings.ApplyResult result = settings.applyToReader(sdkReader);
                 if (denseJewelrySessionActive) {
+                    int invPower = settings.getInventoryPowerDbm();
+                    sdkReader.setPower(invPower);
                     applyGen2SessionS1TargetA();
                 }
                 if (result.isSuccess()) {
@@ -776,10 +770,6 @@ public class RFIDManager {
             Log.e(TAG, "❌ [B1] applyMiraReaderSettingsWithRetry error", e);
         }
     }
-
-    // ═══════════════════════════════════════════════════════════
-    //  ✅ Backward-Compatibility Layer
-    // ═══════════════════════════════════════════════════════════
 
     @Deprecated
     public void release() {
