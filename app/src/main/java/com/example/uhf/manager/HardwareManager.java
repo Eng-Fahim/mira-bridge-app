@@ -4,7 +4,10 @@ import android.content.Context;
 import android.util.Log;
 
 import com.example.uhf.MiraRfid.MiraIRFIDReader;
+import com.example.uhf.MiraRfid.MiraReaderSettings;
 import com.example.uhf.MiraRfid.RFIDManager;
+import com.example.uhf.activity.BaseTabFragmentActivity;
+import com.rscja.deviceapi.RFIDWithUHFUART;
 
 public class HardwareManager {
 
@@ -19,36 +22,54 @@ public class HardwareManager {
     public interface HardwareStatusListener {
         void onStatusChanged(HardwareStatus status);
         void onTagRead(String epc);
+        default void onTagRead(String epc, int rssi) {
+            onTagRead(epc);
+        }
         void onError(String error);
     }
 
-    // ✅ واجهة جديدة للاستماع لتغيرات الحالة
+    // ✅ واجهة للاستماع لتغيرات الحالة
     public interface StatusChangeCallback {
         void onStatusChanged(HardwareStatus status);
     }
 
+    private final Context appContext;
     private final RFIDManager rfidManager;
+    private final MiraReaderSettings readerSettings;
     private HardwareStatusListener listener;
-    private StatusChangeCallback statusChangeCallback;  // ✅ جديد
+    private StatusChangeCallback statusChangeCallback;
     private HardwareStatus currentStatus = HardwareStatus.DISCONNECTED;
-    private boolean isScanning = false;
+    private volatile boolean isScanning = false;
 
     public HardwareManager(Context context, HardwareStatusListener listener) {
+        this.appContext = context != null ? context.getApplicationContext() : null;
         this.listener = listener;
-        this.rfidManager = RFIDManager.getInstance(context);
+        this.rfidManager = RFIDManager.getInstance(this.appContext);
+        this.readerSettings = this.appContext != null ? MiraReaderSettings.getInstance(this.appContext) : null;
+
+        if (this.rfidManager != null && this.rfidManager.isReady()) {
+            this.currentStatus = HardwareStatus.CONNECTED;
+        }
+
         setupRFIDListener();
     }
 
     private void setupRFIDListener() {
+        if (rfidManager == null) return;
+
         rfidManager.setListener(new MiraIRFIDReader.OnTagReadListener() {
             @Override
             public void onTagRead(String epc, int rssi) {
-                if (listener != null) listener.onTagRead(epc);
+                if (listener != null) {
+                    listener.onTagRead(epc);
+                    listener.onTagRead(epc, rssi);
+                }
             }
 
             @Override
             public void onScanStarted() {
                 Log.d(TAG, "RFID Scan Started");
+                isScanning = true;
             }
 
             @Override
@@ -65,6 +86,9 @@ public class HardwareManager {
 
             @Override
             public void onConnectionChanged(boolean connected) {
+                if (!connected) {
+                    isScanning = false;
+                }
                 updateStatus(connected ? HardwareStatus.CONNECTED : HardwareStatus.DISCONNECTED);
             }
         });
@@ -74,13 +98,11 @@ public class HardwareManager {
      * ✅ تحديث الحالة + إخطار جميع المستمعين
      */
     public void updateStatus(HardwareStatus status) {
+        if (status == null) return;
         if (currentStatus != status) {
             currentStatus = status;
-            
-            // إخطار المستمع الأصلي
+
             if (listener != null) listener.onStatusChanged(status);
-            
-            // ✅ إخطار callback الجديد
             if (statusChangeCallback != null) statusChangeCallback.onStatusChanged(status);
         }
     }
@@ -100,16 +122,53 @@ public class HardwareManager {
      * ✅ التحقق من حالة الاتصال
      */
     public boolean isConnected() {
-        return currentStatus == HardwareStatus.CONNECTED;
+        if (currentStatus == HardwareStatus.CONNECTED) {
+            return true;
+        }
+        return rfidManager != null && rfidManager.isReady();
+    }
+
+    /**
+     * 🎯 تطبيق إعدادات الجرد (27 dBm افتراضياً) ثم بدء المسح
+     */
+    public boolean startInventoryScan() {
+        applyModeSettingsSafe(true);
+        return startScan();
+    }
+
+    /**
+     * 🛒 تطبيق إعدادات البيع والتحقق POS (7 dBm افتراضياً) ثم بدء المسح
+     */
+    public boolean startPosScan() {
+        applyModeSettingsSafe(false);
+        return startScan();
+    }
+
+    private void applyModeSettingsSafe(boolean inventoryMode) {
+        if (readerSettings == null) return;
+        try {
+            RFIDWithUHFUART reader = BaseTabFragmentActivity.getSharedReader();
+            if (reader != null) {
+                if (inventoryMode) {
+                    readerSettings.applyForInventory(reader);
+                } else {
+                    readerSettings.applyForPos(reader);
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "applyModeSettingsSafe warning: " + e.getMessage());
+        }
     }
 
     public boolean startScan() {
         if (rfidManager != null) {
             try {
-                isScanning = rfidManager.startScan();
-                return isScanning;
+                boolean started = rfidManager.startScan();
+                isScanning = started;
+                return started;
             } catch (Exception e) {
                 Log.e(TAG, "Error starting scan", e);
+                isScanning = false;
             }
         }
         return false;
@@ -119,11 +178,11 @@ public class HardwareManager {
         if (rfidManager != null) {
             try {
                 rfidManager.stopScan();
-                isScanning = false;
             } catch (Exception e) {
                 Log.e(TAG, "Error stopping scan", e);
             }
         }
+        isScanning = false;
     }
 
     public boolean isScanning() {
@@ -131,11 +190,15 @@ public class HardwareManager {
     }
 
     public void cleanup() {
+        isScanning = false;
         if (rfidManager != null) {
+            try {
+                rfidManager.stopScan();
+            } catch (Exception ignored) {
+            }
             rfidManager.setListener(null);
-            rfidManager.stopScan();
         }
-        // ✅ تنظيف callback
         statusChangeCallback = null;
+        listener = null;
     }
 }
