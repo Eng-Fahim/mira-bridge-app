@@ -85,13 +85,16 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 /**
- * MiraInventoryProFragment
- * منظومة الجرد الذكي المتكاملة لـ MIRA ID™ (RTL Native + Fast Reconciliation Engine)
+ * MiraInventoryProFragment v2.1
+ * منظومة الجرد الذكي المتكاملة لـ MIRA ID™ — نسخة نهائية منقّحة
  */
 class MiraInventoryProFragment : MiraBaseFragment() {
 
@@ -104,7 +107,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         private const val RECONCILE_THROTTLE_MS = 75L
         private const val TRIGGER_DEBOUNCE_MS = 180L
-        private const val DEFAULT_INVENTORY_POWER_DBM = 30
+        private const val DEFAULT_INVENTORY_POWER_DBM = 27
     }
 
     enum class AuditFilterTab { ALL, MATCHED, MISSING, UNREGISTERED }
@@ -203,10 +206,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         val errorMessage: String?
     )
 
-    // ═══════════════════════════════════════════════════════════════════
-    //  Core Managers & Executors
-    // ═══════════════════════════════════════════════════════════════════
-
     private val sdkExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "INV-SDK").apply {
             priority = Thread.MAX_PRIORITY
@@ -225,6 +224,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     private val reconcileScheduled = AtomicBoolean(false)
     private val isRecomputing = AtomicBoolean(false)
     private val pendingRecomputeAfterCurrent = AtomicBoolean(false)
+    private val readsInLastSecond = AtomicInteger(0)
 
     @Volatile
     private var lastTriggerToggleMs: Long = 0L
@@ -238,10 +238,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     private var rfidManager: RFIDManager? = null
     private var rfidListener: MiraIRFIDReader.OnTagReadListener? = null
     private var backPressedCallback: OnBackPressedCallback? = null
-
-    // ═══════════════════════════════════════════════════════════════════
-    //  Thread-Safe Audit Engine State
-    // ═══════════════════════════════════════════════════════════════════
 
     private val catalogByCode = ConcurrentHashMap<String, CatalogJewelryItem>()
     private val allCatalogItems = ConcurrentHashMap<String, CatalogJewelryItem>()
@@ -263,14 +259,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     private var currentScanSegmentStartMs: Long = 0L
 
     @Volatile
-    private var readsInLastSecond: Int = 0
-
-    @Volatile
     private var savedPowerBeforeAudit: Int = -1
-
-    // ═══════════════════════════════════════════════════════════════════
-    //  Jetpack Compose Reactive UI State
-    // ═══════════════════════════════════════════════════════════════════
 
     private var isArabicUiState by mutableStateOf(true)
     private var branchNameState by mutableStateOf("")
@@ -315,10 +304,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             AppCompatDelegate.getApplicationLocales().toLanguageTags().contains("ar") ||
             Locale.getDefault().language == "ar"
     }
-
-    // ═══════════════════════════════════════════════════════════════════
-    //  Lifecycle
-    // ═══════════════════════════════════════════════════════════════════
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -386,6 +371,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         try {
             isArabicUiState = resolveIsArabic(context)
             (activity as? UHFMainActivity)?.setActiveInventoryFragment(this)
+            rfidManager?.configureDenseJewelrySession()
             warmUpRfidReaderForInventory()
             startTicker()
         } catch (e: Exception) {
@@ -413,10 +399,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     override fun onDestroyView() {
-        super.onDestroyView()
         try {
             stopInventoryScan()
             stopTicker()
+            rfidManager?.clearDenseJewelrySession()
             restoreOriginalPower()
 
             backPressedCallback?.let {
@@ -430,10 +416,12 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             }
             rfidListener = null
             reconcileScheduled.set(false)
+            pendingRecomputeAfterCurrent.set(false)
             mainHandler.removeCallbacksAndMessages(null)
         } catch (e: Exception) {
             Log.e(TAG, "onDestroyView error", e)
         }
+        super.onDestroyView()
     }
 
     override fun onDestroy() {
@@ -447,7 +435,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //  Power Control Authority (الشاشة هي المرجع الحاكم لقدرة الجرد)
+    //  Power Control Authority
     // ═══════════════════════════════════════════════════════════════════
 
     private fun readControlledInventoryPower(appCtx: Context): Int {
@@ -468,12 +456,13 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         try {
             val settings = MiraReaderSettings.getInstance(appCtx)
             if (savedPowerBeforeAudit <= 0) {
-                savedPowerBeforeAudit = settings.powerDbm.takeIf { it > 0 } ?: clamped
+                savedPowerBeforeAudit = settings.inventoryPowerDbm.takeIf { it > 0 }
+                    ?: settings.powerDbm.takeIf { it > 0 }
+                    ?: clamped
             }
             if (persistAsInventoryAuthority) {
                 settings.inventoryPowerDbm = clamped
             }
-            settings.powerDbm = clamped
         } catch (e: Exception) {
             Log.w(TAG, "applyControlledPowerToHardware settings warning: ${e.message}")
         }
@@ -481,6 +470,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         if (!sdkExecutor.isShutdown) {
             sdkExecutor.execute {
                 runCatching {
+                    rfidManager?.configureDenseJewelrySession()
                     rfidManager?.setPower(clamped)
                     BaseTabFragmentActivity.getSharedReader()?.setPower(clamped)
                 }
@@ -511,7 +501,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             isRfidReadyState = manager.isReady
             val listener = object : MiraIRFIDReader.OnTagReadListener {
                 override fun onTagRead(epc: String, rssi: Int) {
-                    if (isScanningState) {
+                    if (isScanningState && !isFinalizingState) {
                         onTagScanned(epc, rssi)
                     }
                 }
@@ -549,7 +539,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             manager.ensureReady(object : RFIDManager.ReadyCallback {
                 override fun onReady(reader: MiraIRFIDReader) {
                     safeRun { isRfidReadyState = true }
-                    applyControlledPowerToHardware(readControlledInventoryPower(appCtx), persistAsInventoryAuthority = false)
+                    applyControlledPowerToHardware(
+                        readControlledInventoryPower(appCtx),
+                        persistAsInventoryAuthority = false
+                    )
                 }
 
                 override fun onError(reason: String) {
@@ -602,7 +595,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
     private fun startInventoryScan() {
         val manager = rfidManager ?: return
-        if (isScanningState || sdkExecutor.isShutdown) return
+        if (isScanningState || isFinalizingState || sdkExecutor.isShutdown) return
 
         val appCtx = getSafeAppContext()
         val controlledPower = if (appCtx != null) {
@@ -617,13 +610,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         sdkExecutor.execute {
             try {
-                if (appCtx != null) {
-                    val settings = MiraReaderSettings.getInstance(appCtx)
-                    if (savedPowerBeforeAudit <= 0) {
-                        savedPowerBeforeAudit = settings.powerDbm.takeIf { it > 0 } ?: controlledPower
-                    }
-                    settings.powerDbm = controlledPower
-                }
+                manager.configureDenseJewelrySession()
                 runCatching {
                     manager.setPower(controlledPower)
                     BaseTabFragmentActivity.getSharedReader()?.setPower(controlledPower)
@@ -694,20 +681,20 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     // ═══════════════════════════════════════════════════════════════════
 
     fun onTagScanned(rawEpc: String?, rssi: Int = -55) {
-        if (rawEpc.isNullOrBlank()) return
+        if (rawEpc.isNullOrBlank() || isFinalizingState) return
         val cleanEpc = rawEpc.trim().uppercase(Locale.US)
         val now = System.currentTimeMillis()
-        readsInLastSecond++
+        readsInLastSecond.incrementAndGet()
 
         val catalogItem = resolveCatalogItemByCode(cleanEpc)
         val canonicalKey = catalogItem?.let { item ->
-            item.epc.ifEmpty { item.serialNo.ifEmpty { "ITEM_${item.itemId}" } }.uppercase(Locale.US)
+            buildCanonicalItemKey(item)
         } ?: cleanEpc
 
         val existing = scannedMetricsByKey[canonicalKey]
         if (existing == null) {
             scannedMetricsByKey[canonicalKey] = LiveTagMetric(
-                epc = catalogItem?.epc?.ifEmpty { cleanEpc } ?: cleanEpc,
+                epc = catalogItem?.epc?.ifEmpty { catalogItem.serialNo.ifEmpty { cleanEpc } } ?: cleanEpc,
                 rssi = rssi,
                 readCount = 1,
                 tidVerified = catalogItem != null && catalogItem.tid.isNotEmpty(),
@@ -731,6 +718,17 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     fun onBarcodeScanned(rawCode: String?) {
         if (rawCode.isNullOrBlank()) return
         onTagScanned(rawCode.trim(), -40)
+    }
+
+    private fun buildCanonicalItemKey(item: CatalogJewelryItem): String {
+        val base = when {
+            item.epc.isNotEmpty() -> item.epc
+            item.serialNo.isNotEmpty() -> item.serialNo
+            item.tid.isNotEmpty() -> item.tid
+            item.gtin.isNotEmpty() -> item.gtin
+            else -> "ITEM_${item.itemId}"
+        }
+        return base.trim().uppercase(Locale.US)
     }
 
     private fun scheduleReconciliationUpdate() {
@@ -837,8 +835,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         fun addParsedItems(list: List<CatalogJewelryItem>) {
             for (item in list) {
-                val k = item.epc.ifEmpty { item.serialNo.ifEmpty { "ITEM_${item.itemId}" } }
-                    .uppercase(Locale.US)
+                val k = buildCanonicalItemKey(item)
                 if (k.isNotEmpty()) {
                     mergedByKey[k] = item
                 }
@@ -846,9 +843,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         }
 
         val cache = MiraLocalItemCache.getInstance(appCtx)
-        if (cache != null) {
-            addParsedItems(extractBranchItemsFromCache(cache, branchId))
-        }
+        addParsedItems(extractBranchItemsFromCache(cache, branchId))
 
         val client = apiClient ?: MiraApiClient.getInstance(appCtx)
         if (client != null) {
@@ -903,17 +898,16 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
     private fun applyCatalogItems(items: List<CatalogJewelryItem>) {
         val nextAll = ConcurrentHashMap<String, CatalogJewelryItem>(items.size * 2)
-        val nextByCode = ConcurrentHashMap<String, CatalogJewelryItem>(items.size * 3)
+        val nextByCode = ConcurrentHashMap<String, CatalogJewelryItem>(items.size * 4)
 
         for (item in items) {
-            val primaryKey = item.epc.ifEmpty { item.serialNo.ifEmpty { "ITEM_${item.itemId}" } }
-                .uppercase(Locale.US)
+            val primaryKey = buildCanonicalItemKey(item)
             nextAll[primaryKey] = item
 
-            if (item.epc.isNotEmpty()) nextByCode[item.epc.uppercase(Locale.US)] = item
-            if (item.tid.isNotEmpty()) nextByCode[item.tid.uppercase(Locale.US)] = item
-            if (item.serialNo.isNotEmpty()) nextByCode[item.serialNo.uppercase(Locale.US)] = item
-            if (item.gtin.isNotEmpty()) nextByCode[item.gtin.uppercase(Locale.US)] = item
+            if (item.epc.isNotEmpty()) nextByCode[item.epc.trim().uppercase(Locale.US)] = item
+            if (item.tid.isNotEmpty()) nextByCode[item.tid.trim().uppercase(Locale.US)] = item
+            if (item.serialNo.isNotEmpty()) nextByCode[item.serialNo.trim().uppercase(Locale.US)] = item
+            if (item.gtin.isNotEmpty()) nextByCode[item.gtin.trim().uppercase(Locale.US)] = item
         }
 
         allCatalogItems.clear()
@@ -936,18 +930,31 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         var matchedValueUsd = 0.0
         var totalExpectedValueUsd = 0.0
 
-        val matchedCatalogKeys = HashSet<String>(catalogSnapshot.size * 2)
+        val matchedScannedKeys = HashSet<String>(catalogSnapshot.size * 2)
         val matchedList = ArrayList<AuditDisplayItem>(catalogSnapshot.size)
         val missingList = ArrayList<AuditDisplayItem>(catalogSnapshot.size)
         val karatMap = LinkedHashMap<String, MutableKaratAcc>()
 
         for (item in catalogSnapshot) {
-            val key = item.epc.ifEmpty { item.serialNo.ifEmpty { "ITEM_${item.itemId}" } }
-                .uppercase(Locale.US)
-            val metric = scannedSnapshot[key]
-                ?: scannedSnapshot[item.epc.uppercase(Locale.US)]
-                ?: scannedSnapshot[item.tid.uppercase(Locale.US)]
-                ?: scannedSnapshot[item.serialNo.uppercase(Locale.US)]
+            val key = buildCanonicalItemKey(item)
+            val candidateKeys = listOfNotNull(
+                key.takeIf { it.isNotEmpty() },
+                item.epc.trim().uppercase(Locale.US).takeIf { it.isNotEmpty() },
+                item.tid.trim().uppercase(Locale.US).takeIf { it.isNotEmpty() },
+                item.serialNo.trim().uppercase(Locale.US).takeIf { it.isNotEmpty() },
+                item.gtin.trim().uppercase(Locale.US).takeIf { it.isNotEmpty() }
+            ).distinct()
+
+            var matchedKey: String? = null
+            var metric: LiveTagMetric? = null
+            for (ck in candidateKeys) {
+                val found = scannedSnapshot[ck]
+                if (found != null) {
+                    matchedKey = ck
+                    metric = found
+                    break
+                }
+            }
 
             val isMatched = metric != null
             val normKarat = normalizeKaratLabel(item.karat)
@@ -967,10 +974,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 acc.scannedWeight += item.weight
                 acc.matchedValueUsd += item.priceUsd
 
-                matchedCatalogKeys.add(key)
-                if (item.epc.isNotEmpty()) matchedCatalogKeys.add(item.epc.uppercase(Locale.US))
-                if (item.tid.isNotEmpty()) matchedCatalogKeys.add(item.tid.uppercase(Locale.US))
-                if (item.serialNo.isNotEmpty()) matchedCatalogKeys.add(item.serialNo.uppercase(Locale.US))
+                if (matchedKey != null) matchedScannedKeys.add(matchedKey)
+                matchedScannedKeys.addAll(candidateKeys)
 
                 matchedList.add(
                     AuditDisplayItem(
@@ -1020,14 +1025,16 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         val unregList = ArrayList<AuditDisplayItem>()
         var unregisteredCount = 0
-        for ((epc, metric) in scannedSnapshot) {
-            if (!matchedCatalogKeys.contains(epc.uppercase(Locale.US))) {
+        for ((scannedKey, metric) in scannedSnapshot) {
+            val upperKey = scannedKey.trim().uppercase(Locale.US)
+            val upperEpc = metric.epc.trim().uppercase(Locale.US)
+            if (!matchedScannedKeys.contains(upperKey) && !matchedScannedKeys.contains(upperEpc)) {
                 unregisteredCount += 1
                 unregList.add(
                     AuditDisplayItem(
-                        key = "UNREG_$epc",
+                        key = "UNREG_$upperKey",
                         itemId = 0,
-                        epc = epc,
+                        epc = metric.epc.ifEmpty { upperKey },
                         tid = "",
                         serialNo = "",
                         title = if (isArabicUiState) "بطاقة غير مسجلة في الفرع" else "Unregistered Tag",
@@ -1177,15 +1184,16 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         onCaptured: (base64: String?, savedFile: File?) -> Unit
     ) {
         if (workerExecutor.isShutdown) {
-            rawBitmap.recycle()
+            if (!rawBitmap.isRecycled) rawBitmap.recycle()
             onCaptured(null, null)
             return
         }
 
         workerExecutor.execute {
+            var scaledBitmap: Bitmap? = null
             try {
                 val maxWidth = 640
-                val scaledBitmap = if (rawBitmap.width > maxWidth) {
+                scaledBitmap = if (rawBitmap.width > maxWidth) {
                     val ratio = maxWidth.toFloat() / rawBitmap.width.toFloat()
                     val targetHeight = (rawBitmap.height * ratio).roundToInt()
                     Bitmap.createScaledBitmap(rawBitmap, maxWidth, targetHeight, true)
@@ -1207,15 +1215,17 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     savedFile = file
                 }
 
-                if (scaledBitmap !== rawBitmap) {
-                    scaledBitmap.recycle()
-                }
-                rawBitmap.recycle()
-
                 safeRun { onCaptured(base64Str, savedFile) }
             } catch (e: Exception) {
                 Log.e(TAG, "encodeAndSaveScreenshot error", e)
                 safeRun { onCaptured(null, null) }
+            } finally {
+                if (scaledBitmap != null && scaledBitmap !== rawBitmap && !scaledBitmap.isRecycled) {
+                    scaledBitmap.recycle()
+                }
+                if (!rawBitmap.isRecycled) {
+                    rawBitmap.recycle()
+                }
             }
         }
     }
@@ -1249,6 +1259,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         val riskInfo = evaluateAuditRisk(expectedCount, matchedCount, missingCount, unregCount)
 
         val payload = buildFullAuditSessionPayload(
+            sessionIdOverride = activeServerSessionId,
+            sessionUuidOverride = currentSessionUuid,
+            branchIdOverride = branchIdState,
+            startedAtMsOverride = auditStartedAtMs,
             approvedAtMs = approvedAtMs,
             durationSec = durationSec,
             expectedCount = expectedCount,
@@ -1357,6 +1371,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     private fun buildFullAuditSessionPayload(
+        sessionIdOverride: Long,
+        sessionUuidOverride: String,
+        branchIdOverride: Int,
+        startedAtMsOverride: Long,
         approvedAtMs: Long,
         durationSec: Long,
         expectedCount: Int,
@@ -1379,14 +1397,14 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         return JSONObject().apply {
             put("action", "FINALIZE_INVENTORY_SESSION")
-            put("session_id", activeServerSessionId)
-            put("local_uuid", currentSessionUuid)
-            put("branch_id", branchIdState)
+            put("session_id", sessionIdOverride)
+            put("local_uuid", sessionUuidOverride)
+            put("branch_id", branchIdOverride)
             put("user_id", sessionManager?.userId ?: 0)
             put("username", sessionManager?.username ?: "")
             put("audit_type", "full")
             put("status", "approved")
-            put("started_at", isoFormat.format(Date(auditStartedAtMs)))
+            put("started_at", isoFormat.format(Date(startedAtMsOverride)))
             put("approved_at", isoFormat.format(Date(approvedAtMs)))
             put("duration_seconds", durationSec)
 
@@ -1467,7 +1485,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
     private fun syncAuditSessionWithServer(payload: JSONObject): ServerSyncOutcome {
         val client = apiClient
-        var sessionId = activeServerSessionId
+        var sessionId = payload.optLong("session_id", 0L)
         var lastError: String? = null
 
         if (client != null) {
@@ -1488,12 +1506,14 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         }
 
         val cleanBase = baseUrl.trimEnd('/')
+        val targetBranch = payload.optInt("branch_id", branchIdState)
+        val targetUuid = payload.optString("local_uuid", currentSessionUuid)
 
         if (sessionId <= 0L) {
             val startBody = JSONObject().apply {
-                put("branch_id", branchIdState)
+                put("branch_id", targetBranch)
                 put("audit_type", "full")
-                put("local_uuid", currentSessionUuid)
+                put("local_uuid", targetUuid)
                 put("expected_count", payload.optInt("expected_count", 0))
             }
             val startPaths = listOf(
@@ -1508,7 +1528,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     val newId = data.optLong("session_id", data.optLong("id", 0L))
                     if (newId > 0L) {
                         sessionId = newId
-                        activeServerSessionId = newId
                         payload.put("session_id", newId)
                         break
                     }
@@ -1743,6 +1762,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     private fun resetAuditSession() {
         stopInventoryScan()
         scannedMetricsByKey.clear()
+        readsInLastSecond.set(0)
         currentSessionUuid = UUID.randomUUID().toString()
         activeServerSessionId = 0L
         auditStartedAtMs = System.currentTimeMillis()
@@ -1813,6 +1833,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         }
     }
 
+    private fun sanitizePdfAscii(raw: String): String {
+        return raw.replace(Regex("[^\\x20-\\x7E]"), "").trim().ifEmpty { "-" }
+    }
+
     private fun generateDetailedPdfFile(context: Context, report: ReconciledAuditReport): File {
         val doc = PdfDocument()
         val pageWidth = 595
@@ -1823,19 +1847,19 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = android.graphics.Color.parseColor("#0F172A")
-            textSize = 16f
+            textSize = 15f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textAlign = Paint.Align.RIGHT
         }
         val subTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = android.graphics.Color.parseColor("#B45309")
-            textSize = 11f
+            textSize = 10.5f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textAlign = Paint.Align.RIGHT
         }
         val sectionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = android.graphics.Color.parseColor("#0F172A")
-            textSize = 12f
+            textSize = 11.5f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textAlign = Paint.Align.RIGHT
         }
@@ -1863,6 +1887,12 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textAlign = Paint.Align.RIGHT
         }
+        val tableHeaderLeftPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.WHITE
+            textSize = 9f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.LEFT
+        }
         val linePaint = Paint().apply {
             color = android.graphics.Color.parseColor("#CBD5E1")
             strokeWidth = 0.8f
@@ -1883,26 +1913,29 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             }
         }
 
+        val safeBranch = sanitizePdfAscii(report.branchName)
+        val safeAuditor = sanitizePdfAscii(report.auditorName)
+
         canvas.drawRoundRect(margin, y, pageWidth - margin, y + 66f, 8f, 8f, headerBgPaint)
-        canvas.drawText("ميرا تكنولوجي للحلول الذكية — تقرير جرد المجوهرات المعتمد", pageWidth - margin - 12f, y + 24f, titlePaint)
+        canvas.drawText("MIRA TECHNOLOGY — INVENTORY AUDIT REPORT", pageWidth - margin - 12f, y + 24f, titlePaint)
         canvas.drawText(
-            "الفرع: ${report.branchName}  |  رقم الجلسة: #${report.sessionId}  |  النوع: ${report.auditTypeLabel}",
+            "Branch: $safeBranch (#${report.branchId})  |  Session #${report.sessionId}",
             pageWidth - margin - 12f,
             y + 42f,
             subTitlePaint
         )
         canvas.drawText(
-            "المسؤول: ${report.auditorName}  |  تاريخ الاعتماد: ${dateFmt.format(Date(report.approvedAtMs))}",
+            "Auditor: $safeAuditor  |  Date: ${dateFmt.format(Date(report.approvedAtMs))}",
             pageWidth - margin - 12f,
             y + 57f,
             bodyRightPaint
         )
         y += 80f
 
-        canvas.drawText("أولاً: ملخص نتائج الجرد والتقييم الأمني", pageWidth - margin, y, sectionPaint)
+        canvas.drawText("1. Summary & Risk Assessment", pageWidth - margin, y, sectionPaint)
         y += 16f
         canvas.drawText(
-            "المتوقع: ${report.expectedCount} قطعة   |   المطابق: ${report.matchedCount} قطعة   |   المفقود (العجز): ${report.missingCount} قطعة   |   غير مسجل: ${report.unregisteredCount}",
+            "Expected: ${report.expectedCount}  |  Matched: ${report.matchedCount}  |  Missing: ${report.missingCount}  |  Extra: ${report.unregisteredCount}",
             pageWidth - margin,
             y,
             bodyRightPaint
@@ -1911,7 +1944,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         canvas.drawText(
             String.format(
                 Locale.US,
-                "نسبة المطابقة: %d%%   |   الوزن المقروء: %.2fg   |   الوزن المتوقع: %.2fg   |   فارق الوزن: %.2fg",
+                "Accuracy: %d%%  |  Scanned Wt: %.2fg  |  Expected Wt: %.2fg  |  Diff: %.2fg",
                 report.accuracyPercent,
                 report.scannedWeight,
                 report.expectedWeight,
@@ -1925,10 +1958,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         canvas.drawText(
             String.format(
                 Locale.US,
-                "قيمة الموجودات المقروءة: $%,.2f   |   قيمة العجز المفقود: $%,.2f   |   التقييم: %s",
+                "Matched Value: $%,.2f  |  Missing Value: $%,.2f  |  Risk: %s",
                 report.matchedValueUsd,
                 report.missingValueUsd,
-                report.riskTitleAr
+                report.riskCode
             ),
             pageWidth - margin,
             y,
@@ -1940,20 +1973,20 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         if (report.karatSummaries.isNotEmpty()) {
             ensureSpace(60f)
-            canvas.drawText("ثانياً: تحليل الجرد حسب العيار", pageWidth - margin, y, sectionPaint)
+            canvas.drawText("2. Karat Breakdown", pageWidth - margin, y, sectionPaint)
             y += 10f
             canvas.drawRect(margin, y, pageWidth - margin, y + 20f, tableHeaderPaint)
-            canvas.drawText("العيار", pageWidth - margin - 10f, y + 14f, tableHeaderTextPaint)
-            canvas.drawText("المتوقع", pageWidth - margin - 90f, y + 14f, tableHeaderTextPaint)
-            canvas.drawText("المطابق", pageWidth - margin - 160f, y + 14f, tableHeaderTextPaint)
-            canvas.drawText("المفقود", pageWidth - margin - 230f, y + 14f, tableHeaderTextPaint)
-            canvas.drawText("الوزن المقروء", pageWidth - margin - 330f, y + 14f, tableHeaderTextPaint)
-            canvas.drawText("الوزن المتوقع", pageWidth - margin - 430f, y + 14f, tableHeaderTextPaint)
+            canvas.drawText("Karat", pageWidth - margin - 10f, y + 14f, tableHeaderTextPaint)
+            canvas.drawText("Exp", pageWidth - margin - 90f, y + 14f, tableHeaderTextPaint)
+            canvas.drawText("Match", pageWidth - margin - 160f, y + 14f, tableHeaderTextPaint)
+            canvas.drawText("Miss", pageWidth - margin - 230f, y + 14f, tableHeaderTextPaint)
+            canvas.drawText("Scan Wt", pageWidth - margin - 330f, y + 14f, tableHeaderTextPaint)
+            canvas.drawText("Exp Wt", pageWidth - margin - 430f, y + 14f, tableHeaderTextPaint)
             y += 20f
 
             for (k in report.karatSummaries) {
                 ensureSpace(20f)
-                canvas.drawText(k.karat, pageWidth - margin - 10f, y + 14f, bodyRightPaint)
+                canvas.drawText(sanitizePdfAscii(k.karat), pageWidth - margin - 10f, y + 14f, bodyRightPaint)
                 canvas.drawText("${k.expectedCount}", pageWidth - margin - 90f, y + 14f, bodyRightPaint)
                 canvas.drawText("${k.matchedCount}", pageWidth - margin - 160f, y + 14f, bodyRightPaint)
                 canvas.drawText("${k.missingCount}", pageWidth - margin - 230f, y + 14f, bodyRightPaint)
@@ -1967,23 +2000,23 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         if (report.missingItems.isNotEmpty()) {
             ensureSpace(50f)
-            canvas.drawText("ثالثاً: كشف القطع المفقودة / غير المقروءة (${report.missingItems.size} قطعة)", pageWidth - margin, y, sectionPaint)
+            canvas.drawText("3. Missing Items (${report.missingItems.size})", pageWidth - margin, y, sectionPaint)
             y += 10f
             canvas.drawRect(margin, y, pageWidth - margin, y + 20f, tableHeaderPaint)
-            canvas.drawText("القطعة", pageWidth - margin - 10f, y + 14f, tableHeaderTextPaint)
-            canvas.drawText("العيار", pageWidth - margin - 180f, y + 14f, tableHeaderTextPaint)
-            canvas.drawText("الوزن", pageWidth - margin - 235f, y + 14f, tableHeaderTextPaint)
-            canvas.drawText("القيمة", pageWidth - margin - 300f, y + 14f, tableHeaderTextPaint)
-            canvas.drawText("EPC / التسلسلي", margin + 8f, y + 14f, tableHeaderTextPaint.apply { textAlign = Paint.Align.LEFT })
-            tableHeaderTextPaint.textAlign = Paint.Align.RIGHT
+            canvas.drawText("Item", pageWidth - margin - 10f, y + 14f, tableHeaderTextPaint)
+            canvas.drawText("Karat", pageWidth - margin - 180f, y + 14f, tableHeaderTextPaint)
+            canvas.drawText("Wt", pageWidth - margin - 235f, y + 14f, tableHeaderTextPaint)
+            canvas.drawText("USD", pageWidth - margin - 300f, y + 14f, tableHeaderTextPaint)
+            canvas.drawText("EPC / Serial", margin + 8f, y + 14f, tableHeaderLeftPaint)
             y += 20f
 
             for (item in report.missingItems) {
                 ensureSpace(20f)
-                val shortTitle = if (item.title.length > 26) item.title.take(26) + "…" else item.title
-                val codeText = item.epc.ifEmpty { item.serialNo }
+                val cleanTitle = sanitizePdfAscii(item.title).ifEmpty { "Item #${item.itemId}" }
+                val shortTitle = if (cleanTitle.length > 26) cleanTitle.take(26) + "..." else cleanTitle
+                val codeText = sanitizePdfAscii(item.epc.ifEmpty { item.serialNo })
                 canvas.drawText(shortTitle, pageWidth - margin - 10f, y + 14f, bodyRightPaint)
-                canvas.drawText(item.karat, pageWidth - margin - 180f, y + 14f, bodyRightPaint)
+                canvas.drawText(sanitizePdfAscii(item.karat), pageWidth - margin - 180f, y + 14f, bodyRightPaint)
                 canvas.drawText(String.format(Locale.US, "%.2fg", item.weight), pageWidth - margin - 235f, y + 14f, bodyRightPaint)
                 canvas.drawText(String.format(Locale.US, "$%.0f", item.priceUsd), pageWidth - margin - 300f, y + 14f, bodyRightPaint)
                 canvas.drawText(codeText, margin + 6f, y + 14f, bodyLeftPaint)
@@ -1995,23 +2028,23 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         if (report.matchedItems.isNotEmpty()) {
             ensureSpace(50f)
-            canvas.drawText("رابعاً: كشف القطع المطابقة المقروءة (${report.matchedItems.size} قطعة)", pageWidth - margin, y, sectionPaint)
+            canvas.drawText("4. Matched Items (${report.matchedItems.size})", pageWidth - margin, y, sectionPaint)
             y += 10f
             canvas.drawRect(margin, y, pageWidth - margin, y + 20f, tableHeaderPaint)
-            canvas.drawText("القطعة", pageWidth - margin - 10f, y + 14f, tableHeaderTextPaint)
-            canvas.drawText("العيار", pageWidth - margin - 175f, y + 14f, tableHeaderTextPaint)
-            canvas.drawText("الوزن", pageWidth - margin - 225f, y + 14f, tableHeaderTextPaint)
-            canvas.drawText("الإشارة", pageWidth - margin - 285f, y + 14f, tableHeaderTextPaint)
-            canvas.drawText("EPC / TID", margin + 8f, y + 14f, tableHeaderTextPaint.apply { textAlign = Paint.Align.LEFT })
-            tableHeaderTextPaint.textAlign = Paint.Align.RIGHT
+            canvas.drawText("Item", pageWidth - margin - 10f, y + 14f, tableHeaderTextPaint)
+            canvas.drawText("Karat", pageWidth - margin - 175f, y + 14f, tableHeaderTextPaint)
+            canvas.drawText("Wt", pageWidth - margin - 225f, y + 14f, tableHeaderTextPaint)
+            canvas.drawText("RSSI", pageWidth - margin - 285f, y + 14f, tableHeaderTextPaint)
+            canvas.drawText("EPC / Reads", margin + 8f, y + 14f, tableHeaderLeftPaint)
             y += 20f
 
             for (item in report.matchedItems) {
                 ensureSpace(20f)
-                val shortTitle = if (item.title.length > 24) item.title.take(24) + "…" else item.title
-                val codeText = "${item.epc} (${item.readCount}x)"
+                val cleanTitle = sanitizePdfAscii(item.title).ifEmpty { "Item #${item.itemId}" }
+                val shortTitle = if (cleanTitle.length > 24) cleanTitle.take(24) + "..." else cleanTitle
+                val codeText = "${sanitizePdfAscii(item.epc)} (${item.readCount}x)"
                 canvas.drawText(shortTitle, pageWidth - margin - 10f, y + 14f, bodyRightPaint)
-                canvas.drawText(item.karat, pageWidth - margin - 175f, y + 14f, bodyRightPaint)
+                canvas.drawText(sanitizePdfAscii(item.karat), pageWidth - margin - 175f, y + 14f, bodyRightPaint)
                 canvas.drawText(String.format(Locale.US, "%.2fg", item.weight), pageWidth - margin - 225f, y + 14f, bodyRightPaint)
                 canvas.drawText("${item.rssi}dBm", pageWidth - margin - 285f, y + 14f, bodyRightPaint)
                 canvas.drawText(codeText, margin + 6f, y + 14f, bodyLeftPaint)
@@ -2023,11 +2056,11 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         if (report.unregisteredItems.isNotEmpty()) {
             ensureSpace(45f)
-            canvas.drawText("خامساً: بطاقات غير مسجلة في الفرع (${report.unregisteredItems.size})", pageWidth - margin, y, sectionPaint)
+            canvas.drawText("5. Unregistered Tags (${report.unregisteredItems.size})", pageWidth - margin, y, sectionPaint)
             y += 14f
             for (u in report.unregisteredItems) {
                 ensureSpace(18f)
-                canvas.drawText("EPC: ${u.epc}  |  RSSI: ${u.rssi}dBm  |  Reads: ${u.readCount}x", margin + 6f, y + 12f, bodyLeftPaint)
+                canvas.drawText("EPC: ${sanitizePdfAscii(u.epc)}  |  RSSI: ${u.rssi}dBm  |  Reads: ${u.readCount}x", margin + 6f, y + 12f, bodyLeftPaint)
                 y += 16f
             }
         }
@@ -2051,8 +2084,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             OutputStreamWriter(fos, StandardCharsets.UTF_8).use { writer ->
                 writer.appendLine("MIRA TECHNOLOGY - INVENTORY AUDIT REPORT")
                 writer.appendLine("Session ID,#${report.sessionId}")
-                writer.appendLine("Branch,\"${report.branchName}\"")
-                writer.appendLine("Auditor,\"${report.auditorName}\"")
+                writer.appendLine("Branch,\"${report.branchName.replace("\"", "\"\"")}\"")
+                writer.appendLine("Auditor,\"${report.auditorName.replace("\"", "\"\"")}\"")
                 writer.appendLine("Approved At,\"${dateFmt.format(Date(report.approvedAtMs))}\"")
                 writer.appendLine("Expected Count,${report.expectedCount}")
                 writer.appendLine("Matched Count,${report.matchedCount}")
@@ -2061,7 +2094,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 writer.appendLine("Accuracy %,${report.accuracyPercent}%")
                 writer.appendLine("Expected Weight (g),${String.format(Locale.US, "%.2f", report.expectedWeight)}")
                 writer.appendLine("Scanned Weight (g),${String.format(Locale.US, "%.2f", report.scannedWeight)}")
-                writer.appendLine("Security Assessment,\"${report.riskTitleAr}\"")
+                writer.appendLine("Security Assessment,\"${report.riskTitleAr.replace("\"", "\"\"")}\"")
                 writer.appendLine()
 
                 writer.appendLine("KARAT BREAKDOWN")
@@ -2127,8 +2160,9 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             override fun run() {
                 if (isScanningState) {
                     elapsedSecondsState = getCurrentElapsedSeconds()
-                    tagRatePerSecState = readsInLastSecond
-                    readsInLastSecond = 0
+                    tagRatePerSecState = readsInLastSecond.getAndSet(0)
+                } else {
+                    readsInLastSecond.set(0)
                 }
                 mainHandler.postDelayed(this, 1000L)
             }
@@ -3360,45 +3394,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     ): List<CatalogJewelryItem> {
         val result = ArrayList<CatalogJewelryItem>()
         try {
-            val candidateMethods = listOf(
-                "getItemsForBranch",
-                "getBranchItems",
-                "getAllItems",
-                "getCachedItems"
-            )
-            var rawCollection: Any? = null
-            for (mName in candidateMethods) {
-                val m = cache.javaClass.methods.firstOrNull { it.name == mName && it.parameterTypes.size <= 1 }
-                if (m != null) {
-                    rawCollection = if (m.parameterTypes.isEmpty()) {
-                        m.invoke(cache)
-                    } else {
-                        m.invoke(cache, branchId)
-                    }
-                    if (rawCollection != null) break
-                }
-            }
-
-            val jsonItems = ArrayList<JSONObject>()
-            when (rawCollection) {
-                is JSONArray -> {
-                    for (i in 0 until rawCollection.length()) {
-                        rawCollection.optJSONObject(i)?.let { jsonItems.add(it) }
-                    }
-                }
-                is List<*> -> {
-                    for (el in rawCollection) {
-                        if (el is JSONObject) jsonItems.add(el)
-                    }
-                }
-                is Map<*, *> -> {
-                    for (v in rawCollection.values) {
-                        if (v is JSONObject) jsonItems.add(v)
-                    }
-                }
-            }
-
-            for (obj in jsonItems) {
+            val rawItems = cache.getAllItems(branchId)
+            for (obj in rawItems) {
                 parseCatalogJsonObject(obj, branchId)?.let { result.add(it) }
             }
         } catch (e: Exception) {
@@ -3409,18 +3406,18 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
     private fun invokeSyncManagerRefresh(syncManager: MiraItemSyncManager, branchId: Int) {
         try {
-            val methods = syncManager.javaClass.methods
-            val syncMethod = methods.firstOrNull {
-                (it.name == "syncBranchItems" || it.name == "syncItems" || it.name == "syncAll") &&
-                    it.parameterTypes.size <= 1
-            }
-            if (syncMethod != null) {
-                if (syncMethod.parameterTypes.isEmpty()) {
-                    syncMethod.invoke(syncManager)
-                } else {
-                    syncMethod.invoke(syncManager, branchId)
+            val latch = CountDownLatch(1)
+            syncManager.syncAllItems(branchId, object : MiraItemSyncManager.SyncCallback {
+                override fun onSyncComplete(itemCount: Int) {
+                    latch.countDown()
                 }
-            }
+
+                override fun onSyncError(error: String) {
+                    Log.w(TAG, "syncAllItems warning: $error")
+                    latch.countDown()
+                }
+            })
+            latch.await(12, TimeUnit.SECONDS)
         } catch (e: Exception) {
             Log.w(TAG, "invokeSyncManagerRefresh warning: ${e.message}")
         }
