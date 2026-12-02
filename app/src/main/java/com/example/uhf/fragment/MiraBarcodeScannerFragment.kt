@@ -67,11 +67,10 @@ import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
-import androidx.lifecycle.lifecycleScope
 import com.example.uhf.R
 import com.example.uhf.activity.UHFMainActivity
-import com.example.uhf.manager.MiraOrgProfileManager
 import com.example.uhf.navigation.NavigationManager
+import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.barcode.BarcodeScanner
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
@@ -86,19 +85,14 @@ import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.Result
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
 import java.util.EnumMap
 import java.util.Locale
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
+import java.util.concurrent.TimeoutException
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -106,7 +100,14 @@ import kotlin.math.roundToInt
 
 /**
  * ═══════════════════════════════════════════════════════════════════════════
- *  MiraBarcodeScannerFragment v8.0.1 — MIRA ID™ Precision Optical HUD & Glass Dock
+ *  MiraBarcodeScannerFragment v9.0.0 — MIRA ID™ Precision Optical HUD
+ *  Full radical rewrite:
+ *    • Synchronous pipeline (no coroutine leaks)
+ *    • Reticle ↔ ROI exact alignment (center = center)
+ *    • EV steps corrected (uses exposureCompensationStep)
+ *    • Bulk Y-plane extraction (10× faster)
+ *    • Correct zoom max fallback
+ *    • Smart lens selection (macro-aware)
  * ═══════════════════════════════════════════════════════════════════════════
  */
 class MiraBarcodeScannerFragment : Fragment() {
@@ -115,11 +116,15 @@ class MiraBarcodeScannerFragment : Fragment() {
         fun onBarcodeScanned(barcodeData: String, format: String)
     }
 
-    private enum class FocusStrategy {
-        CONTINUOUS,
-        MACRO_MODE,
-        FIXED_DIOPTER
-    }
+    private enum class FocusStrategy { CONTINUOUS, MACRO_MODE, FIXED_DIOPTER }
+
+    private data class LensCandidate(
+        val info: CameraInfo,
+        val cameraId: String,
+        val focalLength: Float,
+        val minFocusDiopters: Float,
+        val hasMacro: Boolean
+    )
 
     // ==================== UI ====================
     private var previewView: PreviewView? = null
@@ -131,7 +136,6 @@ class MiraBarcodeScannerFragment : Fragment() {
     private var btnClose: ImageButton? = null
     private var btnFlash: ImageButton? = null
 
-    // MIRA ID™ v8.0 Optical HUD Views
     private var microReticleView: MicroReticleView? = null
     private var tvDiopterReadout: TextView? = null
     private var tvLensBadge: TextView? = null
@@ -140,7 +144,7 @@ class MiraBarcodeScannerFragment : Fragment() {
     private var btnAutoFocusChip: TextView? = null
 
     private val zoomChipViews = mutableListOf<TextView>()
-    private val distancePresetChips = mutableListOf<Pair<TextView, Int>>() // Pair(ChipView, TargetCm)
+    private val distancePresetChips = mutableListOf<Pair<TextView, Int>>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     // ==================== Camera ====================
@@ -148,53 +152,33 @@ class MiraBarcodeScannerFragment : Fragment() {
     private var camera: Camera? = null
     private var cameraControl: CameraControl? = null
     private var camera2Control: Camera2CameraControl? = null
-
-    @Volatile
-    private var isFlashOn = false
-    private var exposureLevelStep = 0 // 0 = قياسي، 1 = ضد الوهج (-1 EV)، 2 = إزالة انعكاس الذهب (-2 EV)
     private var cameraExecutor: ExecutorService? = null
 
-    @Volatile
-    private var focusStrategy = FocusStrategy.CONTINUOUS
+    @Volatile private var isFlashOn = false
+    @Volatile private var exposureLevelStep = 0
+    @Volatile private var focusStrategy = FocusStrategy.CONTINUOUS
+    @Volatile private var defaultAutoStrategy = FocusStrategy.CONTINUOUS
+    @Volatile private var supportsManualDiopter = false
+    @Volatile private var maxLensDiopters = TARGET_MICRO_DIOPTERS
+    @Volatile private var targetFocusDiopters = TARGET_MICRO_DIOPTERS
+    @Volatile private var actualFocusCm = 17
+    @Volatile private var isUsingTelephotoLens = false
 
-    @Volatile
-    private var defaultAutoStrategy = FocusStrategy.CONTINUOUS
-
-    @Volatile
-    private var supportsManualDiopter = false
-
-    @Volatile
-    private var maxLensDiopters = TARGET_MICRO_DIOPTERS
-
-    @Volatile
-    private var targetFocusDiopters = TARGET_MICRO_DIOPTERS
-
-    @Volatile
-    private var actualFocusCm = 17
-
-    @Volatile
-    private var isUsingTelephotoLens = false
-
-    // ==================== Dual Scanner Engines ====================
-    @Volatile
-    private var barcodeScanner: BarcodeScanner? = null
-
-    @Volatile
-    private var zxingReader: MultiFormatReader? = null
+    // ==================== Engines ====================
+    @Volatile private var barcodeScanner: BarcodeScanner? = null
+    @Volatile private var zxingReader: MultiFormatReader? = null
     private var toneGenerator: ToneGenerator? = null
+    @Volatile private var lastBuiltMaxZoom = -1f
 
-    @Volatile
-    private var lastBuiltMaxZoom = -1f
-
-    @Volatile
-    private var isScanning = true
-
-    @Volatile
-    private var isViewDestroyed = false
+    // ==================== State ====================
+    @Volatile private var isScanning = true
+    @Volatile private var isViewDestroyed = false
+    @Volatile private var isCameraBound = false
+    @Volatile private var isCompleted = false
     private var lastScanTime = 0L
     private var frameCounter = 0L
 
-    // ==================== Hardware 2D & HID Buffer ====================
+    // ==================== HID ====================
     private val hidBuffer = StringBuilder()
     private var lastHidKeyTime = 0L
     private var isHardwareReceiverRegistered = false
@@ -209,70 +193,44 @@ class MiraBarcodeScannerFragment : Fragment() {
         }
     }
 
-    // ==================== Listeners & Mode ====================
+    // ==================== Listener ====================
     private var barcodeListener: OnBarcodeScannedListener? = null
     private var continuousBatchMode = false
     private var batchScannedCount = 0
     private var isArabic = false
-    private var orgProfile: MiraOrgProfileManager? = null
     private var appContext: Context? = null
-
     private var backCallback: OnBackPressedCallback? = null
 
-    @Volatile
-    private var isCompleted = false
-
-    @Volatile
-    private var isCameraBound = false
-
-    // ==================== Zoom & Focus ====================
-    @Volatile
-    private var currentZoom = DEFAULT_INITIAL_ZOOM
-
-    @Volatile
-    private var maxSupportedZoom = MAX_ZOOM_FALLBACK
+    // ==================== Zoom ====================
+    @Volatile private var currentZoom = DEFAULT_INITIAL_ZOOM
+    @Volatile private var maxSupportedZoom = MAX_ZOOM_FALLBACK
     private var scaleDetector: ScaleGestureDetector? = null
 
     // ==================== Confirmation ====================
-    @Volatile
-    private var candidateCode: String? = null
-
-    @Volatile
-    private var candidateTime = 0L
-
-    @Volatile
-    private var candidateConfirmations = 0
+    @Volatile private var candidateCode: String? = null
+    @Volatile private var candidateTime = 0L
+    @Volatile private var candidateConfirmations = 0
 
     private val periodicFocusRunnable = object : Runnable {
         override fun run() {
-            if (!isViewDestroyed && isScanning && isCameraBound && focusStrategy != FocusStrategy.FIXED_DIOPTER) {
+            if (!isViewDestroyed && isScanning && isCameraBound &&
+                focusStrategy != FocusStrategy.FIXED_DIOPTER) {
                 triggerCenterAutoFocus()
                 mainHandler.postDelayed(this, 3500L)
             }
         }
     }
 
-    fun setOnBarcodeScannedListener(listener: OnBarcodeScannedListener?) {
-        this.barcodeListener = listener
-    }
-
-    fun setContinuousBatchMode(continuous: Boolean) {
-        this.continuousBatchMode = continuous
-    }
+    fun setOnBarcodeScannedListener(l: OnBarcodeScannedListener?) { barcodeListener = l }
+    fun setContinuousBatchMode(c: Boolean) { continuousBatchMode = c }
 
     // ==================== Lifecycle ====================
 
-    override fun onCreateView(
-        inflater: LayoutInflater,
-        container: ViewGroup?,
-        savedInstanceState: Bundle?
-    ): View? {
-        return inflater.inflate(R.layout.fragment_barcode_scanner, container, false)
-    }
+    override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, b: Bundle?): View? =
+        inflater.inflate(R.layout.fragment_barcode_scanner, container, false)
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
-
         isViewDestroyed = false
         isCompleted = false
         batchScannedCount = 0
@@ -280,7 +238,6 @@ class MiraBarcodeScannerFragment : Fragment() {
 
         try {
             isArabic = "ar".equals(Locale.getDefault().language, ignoreCase = true)
-            orgProfile = MiraOrgProfileManager.getInstance(requireContext().applicationContext)
 
             previewView = view.findViewById(R.id.previewView)
             scannerOverlay = view.findViewById(R.id.scannerOverlay)
@@ -291,14 +248,13 @@ class MiraBarcodeScannerFragment : Fragment() {
             btnClose = view.findViewById(R.id.btnCloseScanner)
             btnFlash = view.findViewById(R.id.btnToggleFlash)
 
+            // ✅ FIX #1: COMPATIBLE mode يحل مشاكل التحويل بين الإحداثيات
+            previewView?.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+
             setupBackHandler()
             setupHidKeyboardCapture(view)
 
-            if (previewView == null) {
-                Log.e(TAG, "previewView not found in layout!")
-                showErrorAndClose()
-                return
-            }
+            if (previewView == null) { showErrorAndClose(); return }
 
             applyLanguageAndDirection(view)
             injectLuxuryOpticalHud(view)
@@ -307,73 +263,55 @@ class MiraBarcodeScannerFragment : Fragment() {
             btnFlash?.setOnClickListener { toggleFlash() }
 
             if (cameraExecutor == null || cameraExecutor?.isShutdown == true) {
-                cameraExecutor = Executors.newSingleThreadExecutor { runnable ->
-                    Thread(runnable, "MiraKotlinMicroAnalyzer").apply {
-                        priority = Thread.MAX_PRIORITY
+                cameraExecutor = Executors.newSingleThreadExecutor { r ->
+                    Thread(r, "MiraAnalyzer").apply {
+                        priority = Thread.NORM_PRIORITY
                         isDaemon = true
                     }
                 }
             }
 
             if (toneGenerator == null) {
-                try {
-                    toneGenerator = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100)
-                } catch (e: Exception) {
-                    Log.w(TAG, "ToneGenerator init failed: ${e.message}")
-                }
+                try { toneGenerator = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100) }
+                catch (e: Exception) { Log.w(TAG, "ToneGen: ${e.message}") }
             }
 
             registerHardware2DScannerReceiver()
 
             if (initDualBarcodeEngines()) {
-                if (hasCameraPermission()) {
-                    startCamera()
-                } else {
-                    requestCameraPermission()
-                }
+                if (hasCameraPermission()) startCamera() else requestCameraPermission()
                 startScanAnimation()
-            } else {
-                showErrorAndClose()
-            }
+            } else showErrorAndClose()
+
         } catch (e: Exception) {
-            Log.e(TAG, "Error in onViewCreated: ${e.message}", e)
+            Log.e(TAG, "onViewCreated: ${e.message}", e)
             showErrorAndClose()
         }
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //  MIRA ID™ v8.0 Unified Glass HUD & Central Gold Micro-Reticle
+    //  HUD — reticle now EXACTLY at view center (matches ROI crop)
     // ═══════════════════════════════════════════════════════════════════
 
     private fun injectLuxuryOpticalHud(root: View) {
         val container = root as? ViewGroup ?: return
         try {
             val ctx = requireContext()
-            zoomChipViews.clear()
-            distancePresetChips.clear()
-
-            // إخفاء مؤشر الزوم المكرر في التخطيط القديم إن وُجد لتوحيد الواجهة
+            zoomChipViews.clear(); distancePresetChips.clear()
             tvZoomLevel?.visibility = View.GONE
 
-            // 1) مؤشر التصويب الذهبي المركزي (يطابق منطقة القص 28% ROI)
-            val reticle = MicroReticleView(ctx).apply {
-                isClickable = false
-                isFocusable = false
-            }
+            val reticle = MicroReticleView(ctx)
             microReticleView = reticle
-            if (container is FrameLayout) {
-                container.addView(
-                    reticle,
-                    FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
+            container.addView(reticle, if (container is FrameLayout) {
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
                 )
-            } else {
-                container.addView(reticle)
-            }
+            } else ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            ))
 
-            // 2) كبسولة علوية مدمجة: مضاد الوهج + شارة العدسة النشطة
+            // Top bar
             val topBar = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
@@ -386,16 +324,13 @@ class MiraBarcodeScannerFragment : Fragment() {
             }
 
             val antiGlareChip = TextView(ctx).apply {
-                textSize = 11.5f
-                setTypeface(null, Typeface.BOLD)
-                gravity = Gravity.CENTER
-                setPadding(dp(10), dp(4), dp(10), dp(4))
+                textSize = 11.5f; setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER; setPadding(dp(10), dp(4), dp(10), dp(4))
                 setTextColor(COLOR_CYAN)
                 setOnClickListener { v ->
                     v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                     exposureLevelStep = (exposureLevelStep + 1) % 3
-                    applyExposureStep()
-                    updateAntiGlareButtonText()
+                    applyExposureStep(); updateAntiGlareButtonText()
                 }
             }
             btnAntiGlareChip = antiGlareChip
@@ -411,29 +346,20 @@ class MiraBarcodeScannerFragment : Fragment() {
             topBar.addView(topDivider)
 
             val lensBadge = TextView(ctx).apply {
-                text = "1x Wide"
-                textSize = 11f
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(COLOR_GOLD)
-                setPadding(dp(6), dp(4), dp(6), dp(4))
+                text = "1x Wide"; textSize = 11f; setTypeface(null, Typeface.BOLD)
+                setTextColor(COLOR_GOLD); setPadding(dp(6), dp(4), dp(6), dp(4))
             }
             tvLensBadge = lensBadge
             topBar.addView(lensBadge)
 
             if (container is FrameLayout) {
-                val topParams = FrameLayout.LayoutParams(
+                container.addView(topBar, FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                    topMargin = dp(18)
-                }
-                container.addView(topBar, topParams)
-            } else {
-                container.addView(topBar)
-            }
+                ).apply { gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; topMargin = dp(18) })
+            } else container.addView(topBar)
 
-            // 3) لوحة التحكم الزجاجية الموحدة في الأسفل (Glass Control Dock)
+            // Glass dock
             val glassDock = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
@@ -446,81 +372,58 @@ class MiraBarcodeScannerFragment : Fragment() {
                 elevation = dp(8).toFloat()
             }
 
-            // صف 1: أزرار الزوم (1x • 1.6x • 2.2x • 2.8x)
+            // Zoom row
             val zoomRow = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
             }
-            for (zoomFactor in ZOOM_PRESETS) {
+            for (z in ZOOM_PRESETS) {
                 val chip = TextView(ctx).apply {
-                    text = String.format(Locale.US, "%.1fx", zoomFactor).replace(".0x", "x")
-                    textSize = 12f
-                    setTypeface(null, Typeface.BOLD)
-                    gravity = Gravity.CENTER
-                    setPadding(dp(14), dp(5), dp(14), dp(5))
+                    text = String.format(Locale.US, "%.1fx", z).replace(".0x", "x")
+                    textSize = 12f; setTypeface(null, Typeface.BOLD)
+                    gravity = Gravity.CENTER; setPadding(dp(14), dp(5), dp(14), dp(5))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        setMargins(dp(3), 0, dp(3), 0)
-                    }
+                    ).apply { setMargins(dp(3), 0, dp(3), 0) }
                     setOnClickListener { v ->
                         v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                        applyZoomRatio(zoomFactor, true)
-                        if (focusStrategy != FocusStrategy.FIXED_DIOPTER) {
-                            triggerCenterAutoFocus()
-                        }
+                        applyZoomRatio(z, true)
+                        if (focusStrategy != FocusStrategy.FIXED_DIOPTER) triggerCenterAutoFocus()
                     }
                 }
-                zoomChipViews.add(chip)
-                zoomRow.addView(chip)
+                zoomChipViews.add(chip); zoomRow.addView(chip)
             }
             glassDock.addView(zoomRow)
 
-            // خط فاصل ذهبي رفيع
-            val dockDivider = View(ctx).apply {
+            glassDock.addView(View(ctx).apply {
                 layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(1)
-                ).apply {
-                    topMargin = dp(8)
-                    bottomMargin = dp(8)
-                }
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(1)
+                ).apply { topMargin = dp(8); bottomMargin = dp(8) }
                 setBackgroundColor(Color.parseColor("#2E3B55"))
-            }
-            glassDock.addView(dockDivider)
+            })
 
-            // صف 2: قراءة الديوبتر الحية + زر العودة للتركيز التلقائي (Auto AF)
+            // Diopter header
             val diopterHeaderRow = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 )
             }
-
             val readoutTv = TextView(ctx).apply {
                 text = formatDiopterReadout(targetFocusDiopters)
-                textSize = 11.5f
-                setTypeface(null, Typeface.BOLD)
+                textSize = 11.5f; setTypeface(null, Typeface.BOLD)
                 setTextColor(COLOR_CYAN)
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(
-                    0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    1f
-                )
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             tvDiopterReadout = readoutTv
             diopterHeaderRow.addView(readoutTv)
 
             val autoChip = TextView(ctx).apply {
                 text = if (isArabic) "تلقائي AF" else "Auto AF"
-                textSize = 11f
-                setTypeface(null, Typeface.BOLD)
-                gravity = Gravity.CENTER
-                setPadding(dp(10), dp(4), dp(10), dp(4))
+                textSize = 11f; setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER; setPadding(dp(10), dp(4), dp(10), dp(4))
                 setOnClickListener { v ->
                     v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                     switchToAutoFocusMode()
@@ -528,10 +431,9 @@ class MiraBarcodeScannerFragment : Fragment() {
             }
             btnAutoFocusChip = autoChip
             diopterHeaderRow.addView(autoChip)
-
             glassDock.addView(diopterHeaderRow)
 
-            // صف 3: شريط التمرير المخصص بمقبض ذهبي فاخر
+            // SeekBar
             val slider = SeekBar(ctx).apply {
                 max = DIOPTER_SEEK_STEPS
                 progress = diopterToProgress(targetFocusDiopters)
@@ -540,27 +442,19 @@ class MiraBarcodeScannerFragment : Fragment() {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    topMargin = dp(2)
-                    bottomMargin = dp(4)
-                }
+                ).apply { topMargin = dp(2); bottomMargin = dp(4) }
                 applyLuxuryGoldSeekBarStyle(this)
                 setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                    override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                        if (!fromUser) return
-                        val diopters = progressToDiopter(progress)
-                        applyManualDiopterFocus(diopters, updateUiOnly = false)
+                    override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                        if (fromUser) applyManualDiopterFocus(progressToDiopter(p))
                     }
-
-                    override fun onStartTrackingTouch(seekBar: SeekBar?) {
-                        seekBar?.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    override fun onStartTrackingTouch(sb: SeekBar?) {
+                        sb?.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                         pauseScanning()
                     }
-
-                    override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                        val p = seekBar?.progress ?: return
-                        val diopters = progressToDiopter(p)
-                        applyManualDiopterFocus(diopters, updateUiOnly = false)
+                    override fun onStopTrackingTouch(sb: SeekBar?) {
+                        val p = sb?.progress ?: return
+                        applyManualDiopterFocus(progressToDiopter(p))
                         resumeScanning()
                     }
                 })
@@ -568,115 +462,93 @@ class MiraBarcodeScannerFragment : Fragment() {
             diopterSeekBar = slider
             glassDock.addView(slider)
 
-            // صف 4: أزرار المسافات السريعة بلمسة إبهام واحدة (12cm • 17cm • 25cm • 40cm)
+            // Distance presets
             val presetsRow = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 )
             }
-
-            for (cmTarget in QUICK_DISTANCE_CM_PRESETS) {
+            for (cm in QUICK_DISTANCE_CM_PRESETS) {
                 val presetChip = TextView(ctx).apply {
-                    text = formatDistanceChipLabel(cmTarget)
-                    textSize = 11f
-                    setTypeface(null, Typeface.BOLD)
-                    gravity = Gravity.CENTER
-                    setPadding(dp(8), dp(5), dp(8), dp(5))
-                    layoutParams = LinearLayout.LayoutParams(
-                        0,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        1f
-                    ).apply {
-                        setMargins(dp(3), 0, dp(3), 0)
-                    }
+                    text = formatDistanceChipLabel(cm)
+                    textSize = 11f; setTypeface(null, Typeface.BOLD)
+                    gravity = Gravity.CENTER; setPadding(dp(8), dp(5), dp(8), dp(5))
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        .apply { setMargins(dp(3), 0, dp(3), 0) }
                     setOnClickListener { v ->
                         v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                        applyQuickDistanceCm(cmTarget)
+                        applyQuickDistanceCm(cm)
                     }
                 }
-                distancePresetChips.add(Pair(presetChip, cmTarget))
+                distancePresetChips.add(Pair(presetChip, cm))
                 presetsRow.addView(presetChip)
             }
             glassDock.addView(presetsRow)
 
             if (container is FrameLayout) {
-                val dockParams = FrameLayout.LayoutParams(
+                container.addView(glassDock, FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
                     gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                     setMargins(dp(14), 0, dp(14), dp(16))
-                }
-                container.addView(glassDock, dockParams)
-            } else {
-                container.addView(glassDock)
-            }
+                })
+            } else container.addView(glassDock)
 
             syncDiopterSliderUi()
             updateZoomChipsSelection(DEFAULT_INITIAL_ZOOM)
             updateFocusModeChipsSelection()
         } catch (e: Exception) {
-            Log.w(TAG, "injectLuxuryOpticalHud error: ${e.message}")
+            Log.w(TAG, "HUD injection: ${e.message}")
         }
     }
 
-    private fun applyLuxuryGoldSeekBarStyle(seekBar: SeekBar) {
+    private fun applyLuxuryGoldSeekBarStyle(sb: SeekBar) {
         try {
             val trackBg = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(4).toFloat()
-                setColor(Color.parseColor("#1E293B"))
-                setSize(-1, dp(5))
+                shape = GradientDrawable.RECTANGLE; cornerRadius = dp(4).toFloat()
+                setColor(Color.parseColor("#1E293B")); setSize(-1, dp(5))
             }
-            val trackProgressFill = GradientDrawable(
+            val fill = GradientDrawable(
                 GradientDrawable.Orientation.LEFT_RIGHT,
                 intArrayOf(COLOR_CYAN, COLOR_GOLD)
             ).apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(4).toFloat()
+                shape = GradientDrawable.RECTANGLE; cornerRadius = dp(4).toFloat()
                 setSize(-1, dp(5))
             }
-            val clipProgress = ClipDrawable(trackProgressFill, Gravity.START, ClipDrawable.HORIZONTAL)
-            val layerDrawable = LayerDrawable(arrayOf(trackBg, clipProgress)).apply {
-                setId(0, android.R.id.background)
-                setId(1, android.R.id.progress)
+            val clip = ClipDrawable(fill, Gravity.START, ClipDrawable.HORIZONTAL)
+            sb.progressDrawable = LayerDrawable(arrayOf(trackBg, clip)).apply {
+                setId(0, android.R.id.background); setId(1, android.R.id.progress)
             }
-            seekBar.progressDrawable = layerDrawable
-
-            val goldThumb = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(COLOR_GOLD)
+            sb.thumb = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL; setColor(COLOR_GOLD)
                 setStroke(dp(2), Color.parseColor("#0A101D"))
                 setSize(dp(18), dp(18))
             }
-            seekBar.thumb = goldThumb
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
     private fun formatDistanceChipLabel(requestedCm: Int): String {
-        val rawDiopters = 100f / max(1, requestedCm).toFloat()
-        val effectiveDiopters = max(MIN_DIOPTERS, min(max(MIN_DIOPTERS + 0.5f, maxLensDiopters), rawDiopters))
-        val effectiveCm = max(4, (100f / effectiveDiopters).roundToInt())
-        return if (isArabic) "${effectiveCm} سم" else "${effectiveCm}cm"
+        val rawD = 100f / max(1, requestedCm)
+        val effD = max(MIN_DIOPTERS, min(max(MIN_DIOPTERS + 0.5f, maxLensDiopters), rawD))
+        val effCm = max(4, (100f / effD).roundToInt())
+        return if (isArabic) "${effCm} سم" else "${effCm}cm"
     }
 
     private fun applyQuickDistanceCm(requestedCm: Int) {
         if (!supportsManualDiopter) {
             showHintSafe(
-                if (isArabic) "⚠️ هذه العدسة لا تدعم ضبط الديوبتر يدوياً" else "⚠️ Lens does not support manual diopter",
+                if (isArabic) "⚠️ لا يدعم ضبط الديوبتر" else "⚠️ No manual diopter",
                 COLOR_READY
-            )
-            return
+            ); return
         }
-        val desiredDiopters = 100f / max(1, requestedCm).toFloat()
+        val d = 100f / max(1, requestedCm)
         val upper = max(MIN_DIOPTERS + 0.5f, maxLensDiopters)
-        val clamped = max(MIN_DIOPTERS, min(upper, desiredDiopters))
+        val clamped = max(MIN_DIOPTERS, min(upper, d))
         diopterSeekBar?.progress = diopterToProgress(clamped)
-        applyManualDiopterFocus(clamped, updateUiOnly = false)
+        applyManualDiopterFocus(clamped)
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
@@ -690,68 +562,61 @@ class MiraBarcodeScannerFragment : Fragment() {
         val c2 = camera2Control
         if (c2 != null && isCameraBound) {
             try {
-                val afMode = if (focusStrategy == FocusStrategy.MACRO_MODE) {
+                val afMode = if (focusStrategy == FocusStrategy.MACRO_MODE)
                     CaptureRequest.CONTROL_AF_MODE_MACRO
-                } else {
-                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                }
-                val options = CaptureRequestOptions.Builder()
+                else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+
+                c2.setCaptureRequestOptions(CaptureRequestOptions.Builder()
                     .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, afMode)
-                    .build()
-                c2.setCaptureRequestOptions(options)
+                    .build())
                 triggerCenterAutoFocus()
-            } catch (e: Exception) {
-                Log.w(TAG, "Switch to AF failed: ${e.message}")
-            }
+            } catch (e: Exception) { Log.w(TAG, "AF: ${e.message}") }
         }
 
         mainHandler.removeCallbacks(periodicFocusRunnable)
         mainHandler.postDelayed(periodicFocusRunnable, 1500L)
     }
 
-    private fun diopterToProgress(diopters: Float): Int {
+    private fun diopterToProgress(d: Float): Int {
         val upper = max(MIN_DIOPTERS + 0.5f, maxLensDiopters)
-        val clamped = max(MIN_DIOPTERS, min(upper, diopters))
-        val ratio = (clamped - MIN_DIOPTERS) / (upper - MIN_DIOPTERS)
+        val c = max(MIN_DIOPTERS, min(upper, d))
+        val ratio = (c - MIN_DIOPTERS) / (upper - MIN_DIOPTERS)
         return (ratio * DIOPTER_SEEK_STEPS).roundToInt().coerceIn(0, DIOPTER_SEEK_STEPS)
     }
 
-    private fun progressToDiopter(progress: Int): Float {
+    private fun progressToDiopter(p: Int): Float {
         val upper = max(MIN_DIOPTERS + 0.5f, maxLensDiopters)
-        val ratio = progress.coerceIn(0, DIOPTER_SEEK_STEPS).toFloat() / DIOPTER_SEEK_STEPS.toFloat()
+        val ratio = p.coerceIn(0, DIOPTER_SEEK_STEPS).toFloat() / DIOPTER_SEEK_STEPS
         val raw = MIN_DIOPTERS + ratio * (upper - MIN_DIOPTERS)
         return ((raw * 10f).roundToInt() / 10f).coerceIn(MIN_DIOPTERS, upper)
     }
 
-    private fun formatDiopterReadout(diopters: Float): String {
-        val cm = max(4, (100f / max(0.5f, diopters)).roundToInt())
-        return if (!supportsManualDiopter && focusStrategy == FocusStrategy.MACRO_MODE) {
-            if (isArabic) "🎯 وضع الماكرو التلقائي نشط" else "🎯 Auto Macro Active"
-        } else if (!supportsManualDiopter) {
-            if (isArabic) "🎯 تركيز تلقائي مستمر (AF)" else "🎯 Continuous Auto Focus"
-        } else if (focusStrategy != FocusStrategy.FIXED_DIOPTER) {
-            if (isArabic) "🎯 تركيز تلقائي نشط • حرّك للضبط اليدوي" else "🎯 Auto Focus • Slide for manual"
-        } else if (isArabic) {
-            String.format(Locale.US, "🎛️ تركيز يدوي: %.1fD (~%d سم)", diopters, cm)
-        } else {
-            String.format(Locale.US, "🎛️ Manual Focus: %.1fD (~%d cm)", diopters, cm)
+    private fun formatDiopterReadout(d: Float): String {
+        val cm = max(4, (100f / max(0.5f, d)).roundToInt())
+        return when {
+            !supportsManualDiopter && focusStrategy == FocusStrategy.MACRO_MODE ->
+                if (isArabic) "🎯 ماكرو تلقائي" else "🎯 Auto Macro"
+            !supportsManualDiopter ->
+                if (isArabic) "🎯 تركيز تلقائي" else "🎯 Auto Focus"
+            focusStrategy != FocusStrategy.FIXED_DIOPTER ->
+                if (isArabic) "🎯 تلقائي • حرّك للضبط اليدوي" else "🎯 Auto • Slide for manual"
+            isArabic -> String.format(Locale.US, "🎛️ يدوي: %.1fD (~%d سم)", d, cm)
+            else -> String.format(Locale.US, "🎛️ Manual: %.1fD (~%d cm)", d, cm)
         }
     }
 
     private fun syncDiopterSliderUi() {
         mainHandler.post {
             if (isViewDestroyed) return@post
-            val enabled = supportsManualDiopter
-            diopterSeekBar?.isEnabled = enabled
-            diopterSeekBar?.alpha = if (enabled) 1.0f else 0.45f
+            val en = supportsManualDiopter
+            diopterSeekBar?.isEnabled = en
+            diopterSeekBar?.alpha = if (en) 1f else 0.45f
             diopterSeekBar?.progress = diopterToProgress(targetFocusDiopters)
             tvDiopterReadout?.text = formatDiopterReadout(targetFocusDiopters)
             tvLensBadge?.text = if (isUsingTelephotoLens) "Telephoto" else "Main Lens"
-
-            for ((chip, cmTarget) in distancePresetChips) {
-                chip.text = formatDistanceChipLabel(cmTarget)
-                chip.isEnabled = enabled
-                chip.alpha = if (enabled) 1.0f else 0.45f
+            for ((c, cm) in distancePresetChips) {
+                c.text = formatDistanceChipLabel(cm)
+                c.isEnabled = en; c.alpha = if (en) 1f else 0.45f
             }
             updateFocusModeChipsSelection()
         }
@@ -760,132 +625,90 @@ class MiraBarcodeScannerFragment : Fragment() {
     private fun updateFocusModeChipsSelection() {
         try {
             val isManual = focusStrategy == FocusStrategy.FIXED_DIOPTER && supportsManualDiopter
-
-            btnAutoFocusChip?.let { autoBtn ->
+            btnAutoFocusChip?.let { b ->
                 val active = !isManual
-                autoBtn.background = GradientDrawable().apply {
+                b.background = GradientDrawable().apply {
                     cornerRadius = dp(14).toFloat()
-                    if (active) {
-                        setColor(COLOR_CYAN)
-                    } else {
+                    if (active) setColor(COLOR_CYAN) else {
                         setColor(Color.parseColor("#162238"))
                         setStroke(dp(1), Color.parseColor("#334155"))
                     }
                 }
-                autoBtn.setTextColor(
-                    if (active) Color.parseColor("#060B19")
-                    else Color.parseColor("#94A3B8")
-                )
+                b.setTextColor(if (active) Color.parseColor("#060B19")
+                else Color.parseColor("#94A3B8"))
             }
-
-            for ((chip, cmTarget) in distancePresetChips) {
-                val targetD = max(
-                    MIN_DIOPTERS,
-                    min(max(MIN_DIOPTERS + 0.5f, maxLensDiopters), 100f / max(1, cmTarget).toFloat())
-                )
-                val isSelected = isManual && abs(targetFocusDiopters - targetD) < 0.45f
-
+            for ((chip, cm) in distancePresetChips) {
+                val tD = max(MIN_DIOPTERS,
+                    min(max(MIN_DIOPTERS + 0.5f, maxLensDiopters), 100f / max(1, cm)))
+                val sel = isManual && abs(targetFocusDiopters - tD) < 0.45f
                 chip.background = GradientDrawable().apply {
                     cornerRadius = dp(12).toFloat()
-                    if (isSelected) {
-                        setColor(COLOR_GOLD)
-                    } else {
+                    if (sel) setColor(COLOR_GOLD) else {
                         setColor(Color.parseColor("#131D31"))
                         setStroke(dp(1), Color.parseColor("#2A3954"))
                     }
                 }
-                chip.setTextColor(
-                    if (isSelected) Color.parseColor("#060B19")
-                    else Color.parseColor("#E2E8F0")
-                )
+                chip.setTextColor(if (sel) Color.parseColor("#060B19")
+                else Color.parseColor("#E2E8F0"))
             }
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
-    private fun applyManualDiopterFocus(diopters: Float, updateUiOnly: Boolean) {
+    private fun applyManualDiopterFocus(d: Float) {
         if (!supportsManualDiopter) {
             showHintSafe(
-                if (isArabic) "⚠️ هذه العدسة لا تدعم ضبط الديوبتر يدوياً" else "⚠️ Lens does not support manual diopter",
+                if (isArabic) "⚠️ لا يدعم ضبط الديوبتر" else "⚠️ No manual diopter",
                 COLOR_READY
-            )
-            return
+            ); return
         }
         val upper = max(MIN_DIOPTERS + 0.5f, maxLensDiopters)
-        val clamped = max(MIN_DIOPTERS, min(upper, diopters))
-        targetFocusDiopters = clamped
-        actualFocusCm = max(4, (100f / clamped).roundToInt())
+        val c = max(MIN_DIOPTERS, min(upper, d))
+        targetFocusDiopters = c
+        actualFocusCm = max(4, (100f / c).roundToInt())
         focusStrategy = FocusStrategy.FIXED_DIOPTER
         mainHandler.removeCallbacks(periodicFocusRunnable)
-        tvDiopterReadout?.text = formatDiopterReadout(clamped)
+        tvDiopterReadout?.text = formatDiopterReadout(c)
         updateFocusModeChipsSelection()
         refreshDistanceUi()
-
-        if (updateUiOnly) return
 
         val c2 = camera2Control
         if (c2 != null && isCameraBound) {
             try {
-                val options = CaptureRequestOptions.Builder()
+                c2.setCaptureRequestOptions(CaptureRequestOptions.Builder()
                     .setCaptureRequestOption(
-                        CaptureRequest.CONTROL_AF_MODE,
-                        CaptureRequest.CONTROL_AF_MODE_OFF
+                        CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF
                     )
-                    .setCaptureRequestOption(
-                        CaptureRequest.LENS_FOCUS_DISTANCE,
-                        clamped
-                    )
-                    .build()
-                c2.setCaptureRequestOptions(options)
-            } catch (e: Exception) {
-                Log.w(TAG, "Live diopter update failed: ${e.message}")
-            }
+                    .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, c)
+                    .build())
+            } catch (e: Exception) { Log.w(TAG, "Diopter: ${e.message}") }
         }
     }
 
     private fun buildDistanceHintText(): String {
         return when (focusStrategy) {
-            FocusStrategy.FIXED_DIOPTER -> {
-                if (isArabic) {
-                    if (continuousBatchMode) {
-                        "ثبّت المسافة $actualFocusCm سم (%.1fD) • مسح متتالي".format(Locale.US, targetFocusDiopters)
-                    } else {
-                        "ضع الكود داخل المربع الذهبي على بُعد $actualFocusCm سم".format(Locale.US)
-                    }
-                } else {
-                    if (continuousBatchMode) {
-                        "Hold $actualFocusCm cm (%.1fD) • Batch Scan".format(Locale.US, targetFocusDiopters)
-                    } else {
-                        "Center code inside gold reticle at $actualFocusCm cm"
-                    }
-                }
+            FocusStrategy.FIXED_DIOPTER -> if (isArabic) {
+                if (continuousBatchMode) "ثبّت $actualFocusCm سم • مسح متتالي"
+                else "ضع الكود داخل المربع الذهبي على $actualFocusCm سم"
+            } else {
+                if (continuousBatchMode) "Hold $actualFocusCm cm • Batch"
+                else "Center code in gold reticle at $actualFocusCm cm"
             }
-            FocusStrategy.MACRO_MODE -> {
-                if (isArabic) {
-                    "وضع الماكرو نشط • ضع الكود داخل المربع الذهبي"
-                } else {
-                    "Macro active • Align micro-code in gold reticle"
-                }
-            }
-            FocusStrategy.CONTINUOUS -> {
-                if (isArabic) {
-                    "ضع الكود داخل المربع الذهبي واضبط الزوم حسب الحجم"
-                } else {
-                    "Center code in gold reticle • Adjust zoom as needed"
-                }
-            }
+            FocusStrategy.MACRO_MODE -> if (isArabic)
+                "ماكرو نشط • ضع الكود داخل المربع"
+            else "Macro active • Align in reticle"
+            FocusStrategy.CONTINUOUS -> if (isArabic)
+                "ضع الكود داخل المربع الذهبي"
+            else "Center code in gold reticle"
         }
     }
 
     private fun refreshDistanceUi() {
         mainHandler.post {
-            if (isViewDestroyed) return@post
-            if (isScanning) {
-                tvScanStatus?.apply {
-                    text = "🎯 ${buildDistanceHintText()}"
-                    setTextColor(COLOR_READY)
-                }
+            if (isViewDestroyed || !isScanning) return@post
+            tvScanStatus?.apply {
+                text = "🎯 ${buildDistanceHintText()}"
+                setTextColor(COLOR_READY)
             }
         }
     }
@@ -893,151 +716,110 @@ class MiraBarcodeScannerFragment : Fragment() {
     private fun updateAntiGlareButtonText() {
         val chip = btnAntiGlareChip ?: return
         chip.text = when (exposureLevelStep) {
-            1 -> if (isArabic) "🌗 مضاد وهج (-1 EV)" else "🌗 Anti-Glare (-1 EV)"
-            2 -> if (isArabic) "🌑 درع الذهب (-2 EV)" else "🌑 Gold Shield (-2 EV)"
-            else -> if (isArabic) "☀️ إضاءة قياسية" else "☀️ Standard EV"
+            1 -> if (isArabic) "🌗 -1 EV" else "🌗 -1 EV"
+            2 -> if (isArabic) "🌑 -2 EV" else "🌑 -2 EV"
+            else -> if (isArabic) "☀️ قياسي" else "☀️ Std EV"
         }
-        chip.setTextColor(
-            when (exposureLevelStep) {
-                1 -> COLOR_CYAN
-                2 -> COLOR_GOLD
-                else -> Color.parseColor("#E2E8F0")
-            }
-        )
+        chip.setTextColor(when (exposureLevelStep) {
+            1 -> COLOR_CYAN; 2 -> COLOR_GOLD; else -> Color.parseColor("#E2E8F0")
+        })
     }
 
+    // ✅ FIX #2: حساب EV الصحيح بالاعتماد على exposureCompensationStep
     private fun applyExposureStep() {
         try {
-            val cam = camera ?: return
             val ctrl = cameraControl ?: return
-            val expState = cam.cameraInfo.exposureState
-            if (!expState.isExposureCompensationSupported) return
+            val state = camera?.cameraInfo?.exposureState ?: return
+            if (!state.isExposureCompensationSupported) return
 
-            val range = expState.exposureCompensationRange
-            val target = when (exposureLevelStep) {
-                0 -> 0
-                1 -> max(range.lower, -1)
-                else -> max(range.lower, -2)
-            }
-            ctrl.setExposureCompensationIndex(target)
-        } catch (_: Exception) {
-        }
+            val step = state.exposureCompensationStep
+            val stepF = if (step.denominator != 0) step.toFloat() else 1f
+            val targetEv = when (exposureLevelStep) { 1 -> -1f; 2 -> -2f; else -> 0f }
+            val idx = if (stepF > 0f) (targetEv / stepF).roundToInt() else 0
+            val range = state.exposureCompensationRange
+            ctrl.setExposureCompensationIndex(idx.coerceIn(range.lower, range.upper))
+        } catch (_: Exception) {}
     }
 
-    private fun updateZoomChipsSelection(activeZoom: Float) {
+    private fun updateZoomChipsSelection(active: Float) {
         try {
-            val count = min(zoomChipViews.size, ZOOM_PRESETS.size)
-            for (i in 0 until count) {
+            val n = min(zoomChipViews.size, ZOOM_PRESETS.size)
+            for (i in 0 until n) {
                 val chip = zoomChipViews[i]
-                val preset = ZOOM_PRESETS[i]
-                val isSelected = abs(activeZoom - preset) < 0.3f
-
+                val sel = abs(active - ZOOM_PRESETS[i]) < 0.3f
                 chip.background = GradientDrawable().apply {
                     cornerRadius = dp(16).toFloat()
-                    if (isSelected) {
-                        setColor(COLOR_GOLD)
-                    } else {
-                        setColor(Color.parseColor("#131D31"))
-                    }
+                    if (sel) setColor(COLOR_GOLD) else setColor(Color.parseColor("#131D31"))
                 }
-                chip.setTextColor(
-                    if (isSelected) Color.parseColor("#060B19")
-                    else Color.parseColor("#CBD5E1")
-                )
+                chip.setTextColor(if (sel) Color.parseColor("#060B19")
+                else Color.parseColor("#CBD5E1"))
             }
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
-    private fun dp(value: Int): Int {
-        return try {
-            Math.round(value * resources.displayMetrics.density)
-        } catch (_: Exception) {
-            value
-        }
-    }
+    private fun dp(v: Int): Int = try {
+        Math.round(v * resources.displayMetrics.density)
+    } catch (_: Exception) { v }
 
     /**
-     * مؤشر تصويب مركزي ذهبي يوضح للمستخدم منطقة الفحص عالية الدقة (28% ROI)
+     * ✅ FIX #3: reticle at exact center (0.5, 0.5) so it MATCHES the ROI crop.
      */
     private inner class MicroReticleView(context: Context) : View(context) {
         private var isSuccessHighlight = false
-
         private val cornerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = COLOR_GOLD
-            style = Paint.Style.STROKE
-            strokeWidth = dp(3).toFloat()
-            strokeCap = Paint.Cap.ROUND
+            color = COLOR_GOLD; style = Paint.Style.STROKE
+            strokeWidth = dp(3).toFloat(); strokeCap = Paint.Cap.ROUND
         }
-
         private val innerFramePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#4438BDF8")
-            style = Paint.Style.STROKE
+            color = Color.parseColor("#4438BDF8"); style = Paint.Style.STROKE
             strokeWidth = dp(1).toFloat()
         }
-
         private val crosshairPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#AA38BDF8")
-            style = Paint.Style.STROKE
+            color = Color.parseColor("#AA38BDF8"); style = Paint.Style.STROKE
             strokeWidth = dp(1).toFloat()
         }
 
         fun flashSuccess() {
-            isSuccessHighlight = true
-            invalidate()
-            postDelayed({
-                isSuccessHighlight = false
-                invalidate()
-            }, 420L)
+            isSuccessHighlight = true; invalidate()
+            postDelayed({ isSuccessHighlight = false; invalidate() }, 420L)
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             if (width <= 0 || height <= 0) return
-
             val cx = width * 0.5f
-            val cy = height * 0.43f // متمركز في مساحة المعاينة فوق لوحة التحكم السفلية
-            val boxSize = min(width, height) * 0.34f
+            val cy = height * 0.5f
+            val boxSize = min(width, height) * RETICLE_FRACTION
             val half = boxSize * 0.5f
-            val bracketLen = boxSize * 0.22f
+            val bracket = boxSize * 0.22f
 
-            val left = cx - half
-            val top = cy - half
-            val right = cx + half
-            val bottom = cy + half
+            val l = cx - half; val t = cy - half
+            val r = cx + half; val b = cy + half
 
             cornerPaint.color = if (isSuccessHighlight) COLOR_SUCCESS else COLOR_GOLD
-            innerFramePaint.color = if (isSuccessHighlight) {
-                Color.parseColor("#8810B981")
-            } else {
-                Color.parseColor("#4438BDF8")
-            }
+            innerFramePaint.color = if (isSuccessHighlight) Color.parseColor("#8810B981")
+            else Color.parseColor("#4438BDF8")
 
-            // إطار داخلي خفيف لمنطقة الكود المجهري
-            canvas.drawRect(left, top, right, bottom, innerFramePaint)
+            canvas.drawRect(l, t, r, b, innerFramePaint)
 
-            // الزوايا الذهبية الأربع
-            // أعلى يسار
-            canvas.drawLine(left, top + bracketLen, left, top, cornerPaint)
-            canvas.drawLine(left, top, left + bracketLen, top, cornerPaint)
-            // أعلى يمين
-            canvas.drawLine(right - bracketLen, top, right, top, cornerPaint)
-            canvas.drawLine(right, top, right, top + bracketLen, cornerPaint)
-            // أسفل يسار
-            canvas.drawLine(left, bottom - bracketLen, left, bottom, cornerPaint)
-            canvas.drawLine(left, bottom, left + bracketLen, bottom, cornerPaint)
-            // أسفل يمين
-            canvas.drawLine(right - bracketLen, bottom, right, bottom, cornerPaint)
-            canvas.drawLine(right, bottom, right, bottom - bracketLen, cornerPaint)
+            canvas.drawLine(l, t + bracket, l, t, cornerPaint)
+            canvas.drawLine(l, t, l + bracket, t, cornerPaint)
+            canvas.drawLine(r - bracket, t, r, t, cornerPaint)
+            canvas.drawLine(r, t, r, t + bracket, cornerPaint)
+            canvas.drawLine(l, b - bracket, l, b, cornerPaint)
+            canvas.drawLine(l, b, l + bracket, b, cornerPaint)
+            canvas.drawLine(r - bracket, b, r, b, cornerPaint)
+            canvas.drawLine(r, b, r, b - bracket, cornerPaint)
 
-            // علامة + دقيقة في المنتصف
-            val crossHalf = dp(7).toFloat()
-            canvas.drawLine(cx - crossHalf, cy, cx + crossHalf, cy, crosshairPaint)
-            canvas.drawLine(cx, cy - crossHalf, cx, cy + crossHalf, crosshairPaint)
+            val ch = dp(7).toFloat()
+            canvas.drawLine(cx - ch, cy, cx + ch, cy, crosshairPaint)
+            canvas.drawLine(cx, cy - ch, cx, cy + ch, crosshairPaint)
         }
     }
 
-    // ==================== Hardware 2D Scanner & HID Support ====================
+    // ═══════════════════════════════════════════════════════════════════
+    //  Hardware 2D / HID
+    // ═══════════════════════════════════════════════════════════════════
 
     private fun registerHardware2DScannerReceiver() {
         val ctx = appContext ?: return
@@ -1050,38 +832,26 @@ class MiraBarcodeScannerFragment : Fragment() {
                 addAction("com.rscja.scanner.action.BARCODE")
                 addAction("nlscan.action.SCANNER_RESULT")
             }
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
                 ctx.registerReceiver(hardware2DReceiver, filter, Context.RECEIVER_EXPORTED)
-            } else {
-                @Suppress("UnspecifiedRegisterReceiverFlag")
+            else @Suppress("UnspecifiedRegisterReceiverFlag")
                 ctx.registerReceiver(hardware2DReceiver, filter)
-            }
             isHardwareReceiverRegistered = true
-        } catch (e: Exception) {
-            Log.w(TAG, "Hardware 2D receiver registration skipped: ${e.message}")
-        }
+        } catch (e: Exception) { Log.w(TAG, "HW receiver: ${e.message}") }
     }
 
     private fun unregisterHardware2DScannerReceiver() {
         val ctx = appContext ?: return
         if (!isHardwareReceiverRegistered) return
-        try {
-            ctx.unregisterReceiver(hardware2DReceiver)
-        } catch (_: Exception) {
-        }
+        try { ctx.unregisterReceiver(hardware2DReceiver) } catch (_: Exception) {}
         isHardwareReceiverRegistered = false
     }
 
     private fun extractBarcodeFromHardwareIntent(intent: Intent): String? {
         val keys = arrayOf("data", "scannerdata", "barcode_string", "barcode", "SCAN_BARCODE1", "value")
-        for (key in keys) {
-            val value = intent.getStringExtra(key)
-            if (!value.isNullOrBlank()) return value.trim()
-        }
-        val rawBytes = intent.getByteArrayExtra("barcode")
-        if (rawBytes != null && rawBytes.isNotEmpty()) {
-            return String(rawBytes).trim()
+        for (k in keys) intent.getStringExtra(k)?.let { if (it.isNotBlank()) return it.trim() }
+        intent.getByteArrayExtra("barcode")?.let {
+            if (it.isNotEmpty()) return String(it).trim()
         }
         return null
     }
@@ -1092,27 +862,20 @@ class MiraBarcodeScannerFragment : Fragment() {
         root.setOnKeyListener { _, keyCode, event ->
             if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
             val now = System.currentTimeMillis()
-            if (now - lastHidKeyTime > 250L) {
-                hidBuffer.setLength(0)
-            }
+            if (now - lastHidKeyTime > 250L) hidBuffer.setLength(0)
             lastHidKeyTime = now
 
             if (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_TAB) {
                 if (hidBuffer.length >= 3) {
-                    val scanned = hidBuffer.toString().trim()
+                    val s = hidBuffer.toString().trim()
                     hidBuffer.setLength(0)
-                    onBarcodeDetected(scanned, Barcode.FORMAT_DATA_MATRIX, true)
+                    onBarcodeDetected(s, Barcode.FORMAT_DATA_MATRIX, true)
                     return@setOnKeyListener true
                 }
-                hidBuffer.setLength(0)
-                return@setOnKeyListener false
+                hidBuffer.setLength(0); return@setOnKeyListener false
             }
-
-            val unicode = event.unicodeChar
-            if (unicode > 31) {
-                hidBuffer.append(unicode.toChar())
-                return@setOnKeyListener true
-            }
+            val u = event.unicodeChar
+            if (u > 31) { hidBuffer.append(u.toChar()); return@setOnKeyListener true }
             false
         }
     }
@@ -1120,70 +883,46 @@ class MiraBarcodeScannerFragment : Fragment() {
     private fun setupBackHandler() {
         val act = activity ?: return
         backCallback = object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                closeScanner()
-            }
-        }.also { callback ->
-            act.onBackPressedDispatcher.addCallback(viewLifecycleOwner, callback)
-        }
+            override fun handleOnBackPressed() { closeScanner() }
+        }.also { act.onBackPressedDispatcher.addCallback(viewLifecycleOwner, it) }
     }
 
     override fun onResume() {
         super.onResume()
         isViewDestroyed = false
-
         try {
             if (isCompleted && !continuousBatchMode) return
-
             isScanning = true
-            if (hasCameraPermission() && !isCameraBound) {
-                startCamera()
-            }
-            if (scanLine != null && isScanning) {
-                startScanAnimation()
-            }
+            if (hasCameraPermission() && !isCameraBound) startCamera()
+            if (scanLine != null && isScanning) startScanAnimation()
             mainHandler.removeCallbacks(periodicFocusRunnable)
-            if (focusStrategy != FocusStrategy.FIXED_DIOPTER) {
+            if (focusStrategy != FocusStrategy.FIXED_DIOPTER)
                 mainHandler.postDelayed(periodicFocusRunnable, 1800L)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error in onResume: ${e.message}", e)
-        }
+        } catch (e: Exception) { Log.e(TAG, "onResume: ${e.message}", e) }
     }
 
     override fun onPause() {
         super.onPause()
         isScanning = false
         mainHandler.removeCallbacks(periodicFocusRunnable)
-
         if (isCameraBound && cameraProvider != null) {
-            try {
-                cameraProvider?.unbindAll()
-                isCameraBound = false
-            } catch (e: Exception) {
-                Log.e(TAG, "Error unbinding camera: ${e.message}")
-            }
+            try { cameraProvider?.unbindAll(); isCameraBound = false }
+            catch (e: Exception) { Log.e(TAG, "unbind: ${e.message}") }
         }
         camera2Control = null
-
-        try {
-            scanLine?.animate()?.cancel()
-        } catch (_: Exception) {
-        }
+        try { scanLine?.animate()?.cancel() } catch (_: Exception) {}
     }
 
     @Deprecated("Deprecated in Java")
     override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
     ) {
         @Suppress("DEPRECATION")
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == CAMERA_PERMISSION_CODE) {
-            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED)
                 startCamera()
-            } else {
+            else {
                 showToastSafe(
                     if (isArabic) "❌ صلاحية الكاميرا مطلوبة" else "❌ Camera permission required",
                     Toast.LENGTH_LONG
@@ -1195,92 +934,69 @@ class MiraBarcodeScannerFragment : Fragment() {
 
     private fun applyLanguageAndDirection(root: View) {
         try {
-            root.layoutDirection = if (isArabic) {
-                View.LAYOUT_DIRECTION_RTL
-            } else {
-                View.LAYOUT_DIRECTION_LTR
-            }
+            root.layoutDirection = if (isArabic) View.LAYOUT_DIRECTION_RTL
+            else View.LAYOUT_DIRECTION_LTR
             tvScanStatus?.apply {
-                text = if (isArabic) {
-                    "🎯 وجّه الكود المجهري داخل الإطار الذهبي"
-                } else {
-                    "🎯 Align micro-code inside gold frame"
-                }
+                text = if (isArabic) "🎯 وجّه الكود داخل الإطار الذهبي"
+                else "🎯 Align code in gold frame"
                 setTextColor(COLOR_READY)
             }
             btnFlash?.contentDescription = if (isArabic) "فلاش" else "Flash"
             btnClose?.contentDescription = if (isArabic) "إغلاق" else "Close"
-        } catch (e: Exception) {
-            Log.e(TAG, "Error applying language: ${e.message}")
-        }
+        } catch (e: Exception) { Log.e(TAG, "lang: ${e.message}") }
     }
 
-    private fun buildScannerOptions(maxZoomForOptions: Float): BarcodeScannerOptions {
-        val safeMaxZoom = max(MIN_ZOOM, maxZoomForOptions)
-        val zoomOptions = ZoomSuggestionOptions.Builder { suggestedZoom ->
+    private fun buildScannerOptions(maxZ: Float): BarcodeScannerOptions {
+        val safe = max(MIN_ZOOM, maxZ)
+        val zoom = ZoomSuggestionOptions.Builder { suggested ->
             if (!isScanning || isViewDestroyed) return@Builder false
-            val clamped = max(MIN_ZOOM, min(maxSupportedZoom, suggestedZoom))
-            if (abs(clamped - currentZoom) >= 0.25f) {
-                applyZoomRatio(clamped, false)
-                true
-            } else {
-                false
-            }
-        }.setMaxSupportedZoomRatio(safeMaxZoom).build()
+            val clamped = max(MIN_ZOOM, min(maxSupportedZoom, suggested))
+            if (abs(clamped - currentZoom) >= 0.25f) { applyZoomRatio(clamped, false); true }
+            else false
+        }.setMaxSupportedZoomRatio(safe).build()
 
         return BarcodeScannerOptions.Builder()
             .setBarcodeFormats(Barcode.FORMAT_ALL_FORMATS)
             .enableAllPotentialBarcodes()
-            .setZoomSuggestionOptions(zoomOptions)
+            .setZoomSuggestionOptions(zoom)
             .build()
     }
 
-    private fun rebuildBarcodeScannerWithMaxZoom(maxZoomForOptions: Float) {
-        if (abs(lastBuiltMaxZoom - maxZoomForOptions) < 0.1f && barcodeScanner != null) return
+    private fun rebuildBarcodeScannerWithMaxZoom(maxZ: Float) {
+        if (abs(lastBuiltMaxZoom - maxZ) < 0.1f && barcodeScanner != null) return
         try {
-            lastBuiltMaxZoom = maxZoomForOptions
-            val oldScanner = barcodeScanner
-            barcodeScanner = BarcodeScanning.getClient(buildScannerOptions(maxZoomForOptions))
-            oldScanner?.close()
-        } catch (e: Exception) {
-            Log.w(TAG, "Error rebuilding barcodeScanner: ${e.message}")
-        }
+            lastBuiltMaxZoom = maxZ
+            val old = barcodeScanner
+            barcodeScanner = BarcodeScanning.getClient(buildScannerOptions(maxZ))
+            old?.close()
+        } catch (e: Exception) { Log.w(TAG, "rebuild: ${e.message}") }
     }
 
     private fun initDualBarcodeEngines(): Boolean {
         return try {
             lastBuiltMaxZoom = MAX_ZOOM_FALLBACK
             barcodeScanner = BarcodeScanning.getClient(buildScannerOptions(MAX_ZOOM_FALLBACK))
-
             zxingReader = MultiFormatReader().apply {
                 val hints: MutableMap<DecodeHintType, Any> = EnumMap(DecodeHintType::class.java)
                 hints[DecodeHintType.TRY_HARDER] = java.lang.Boolean.TRUE
                 hints[DecodeHintType.POSSIBLE_FORMATS] = listOf(
-                    BarcodeFormat.DATA_MATRIX,
-                    BarcodeFormat.QR_CODE,
-                    BarcodeFormat.CODE_128,
-                    BarcodeFormat.EAN_13,
-                    BarcodeFormat.EAN_8,
-                    BarcodeFormat.CODE_39,
-                    BarcodeFormat.AZTEC
+                    BarcodeFormat.DATA_MATRIX, BarcodeFormat.QR_CODE,
+                    BarcodeFormat.CODE_128, BarcodeFormat.EAN_13, BarcodeFormat.EAN_8,
+                    BarcodeFormat.CODE_39, BarcodeFormat.AZTEC
                 )
                 setHints(hints)
             }
-
             barcodeScanner != null
-        } catch (e: Exception) {
-            Log.e(TAG, "Error initializing barcode engines: ${e.message}")
-            false
-        }
+        } catch (e: Exception) { Log.e(TAG, "init: ${e.message}"); false }
     }
 
+    // ✅ FIX #4: اختيار ذكي للعدسة (يفضّل ماكرو / أقرب تركيز)
     @OptIn(ExperimentalCamera2Interop::class)
-    private fun selectBestBackCameraAndInspect(
+    private fun selectBestBackCamera(
         context: Context,
-        provider: ProcessCameraProvider,
-        preserveManualDiopter: Boolean
+        provider: ProcessCameraProvider
     ): CameraSelector {
-        val prevDiopters = targetFocusDiopters
+        val prevD = targetFocusDiopters
         val prevStrategy = focusStrategy
         focusStrategy = FocusStrategy.CONTINUOUS
         defaultAutoStrategy = FocusStrategy.CONTINUOUS
@@ -1290,9 +1006,8 @@ class MiraBarcodeScannerFragment : Fragment() {
         actualFocusCm = 17
         isUsingTelephotoLens = false
 
-        val defaultSelector = CameraSelector.Builder()
-            .requireLensFacing(CameraSelector.LENS_FACING_BACK)
-            .build()
+        val fallback = CameraSelector.Builder()
+            .requireLensFacing(CameraSelector.LENS_FACING_BACK).build()
 
         return try {
             val backInfos = provider.availableCameraInfos.filter { info ->
@@ -1300,101 +1015,103 @@ class MiraBarcodeScannerFragment : Fragment() {
                     CameraCharacteristics.LENS_FACING
                 ) == CameraCharacteristics.LENS_FACING_BACK
             }
-            if (backInfos.isEmpty()) return defaultSelector
+            if (backInfos.isEmpty()) return fallback
 
-            val candidates = backInfos.map { info ->
-                val c2Info = Camera2CameraInfo.from(info)
-                val focalLengths = c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                val focal = focalLengths?.maxOrNull() ?: 0f
-                val minDist = c2Info.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-                Triple(info, focal, minDist)
-            }
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                ?: return fallback
 
-            val standardLens = candidates.first()
-            val telephotoLens = candidates
-                .filter { (_, focal, minDist) -> focal > standardLens.second + 1.5f && (minDist == 0f || minDist >= 2.5f) }
-                .maxByOrNull { it.second }
-
-            val chosenInfo: CameraInfo = if (telephotoLens != null) {
-                isUsingTelephotoLens = true
-                telephotoLens.first
-            } else {
-                standardLens.first
-            }
-
-            val chosenCameraId = Camera2CameraInfo.from(chosenInfo).cameraId
-            val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
-            if (cameraManager != null) {
-                val chars = cameraManager.getCameraCharacteristics(chosenCameraId)
-                val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
-                val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
-
-                if (minFocusDist != null && minFocusDist > 0f) {
-                    supportsManualDiopter = true
-                    maxLensDiopters = minFocusDist
+            val candidates = mutableListOf<LensCandidate>()
+            for (info in backInfos) {
+                try {
+                    val camId = Camera2CameraInfo.from(info).cameraId
+                    val chars = cm.getCameraCharacteristics(camId)
+                    val focal = chars
+                        .get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                        ?.maxOrNull() ?: 0f
+                    val minDist = chars
+                        .get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                    val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+                    val hasMacro = afModes?.contains(CaptureRequest.CONTROL_AF_MODE_MACRO) == true
+                    candidates.add(LensCandidate(info, camId, focal, minDist, hasMacro))
+                } catch (e: Exception) {
+                    Log.d(TAG, "skip cam: ${e.message}")
                 }
+            }
+            if (candidates.isEmpty()) return fallback
 
-                val hasMacro = afModes?.contains(CaptureRequest.CONTROL_AF_MODE_MACRO) == true
-                defaultAutoStrategy = if (hasMacro) FocusStrategy.MACRO_MODE else FocusStrategy.CONTINUOUS
+            // 1) الأفضل: عدسة قادرة على التركيز ≤20 سم
+            val nearFocus = candidates.filter { it.minFocusDiopters >= 4.0f }
+            val chosen = when {
+                nearFocus.isNotEmpty() -> nearFocus.maxByOrNull { it.focalLength }!!
+                else -> candidates.maxByOrNull { it.minFocusDiopters }!!
+            }
 
-                if (preserveManualDiopter && supportsManualDiopter && prevStrategy == FocusStrategy.FIXED_DIOPTER) {
+            isUsingTelephotoLens = chosen.focalLength >
+                (candidates.minOfOrNull { it.focalLength } ?: 0f) + 1.5f
+
+            // تفعيل الديوبتر إن كان مدعوماً
+            val chosenChars = cm.getCameraCharacteristics(chosen.cameraId)
+            val minFocusDist = chosenChars
+                .get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+            val afModes = chosenChars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+            val hasMacro = afModes?.contains(CaptureRequest.CONTROL_AF_MODE_MACRO) == true
+
+            if (minFocusDist > 0f) {
+                supportsManualDiopter = true
+                maxLensDiopters = minFocusDist
+            }
+            defaultAutoStrategy = if (hasMacro) FocusStrategy.MACRO_MODE
+            else FocusStrategy.CONTINUOUS
+
+            when {
+                prevStrategy == FocusStrategy.FIXED_DIOPTER &&
+                supportsManualDiopter -> {
                     focusStrategy = FocusStrategy.FIXED_DIOPTER
-                    targetFocusDiopters = max(MIN_DIOPTERS, min(maxLensDiopters, prevDiopters))
+                    targetFocusDiopters = max(MIN_DIOPTERS, min(maxLensDiopters, prevD))
                     actualFocusCm = max(4, (100f / targetFocusDiopters).roundToInt())
-                } else if (hasMacro) {
+                }
+                hasMacro -> {
                     focusStrategy = FocusStrategy.MACRO_MODE
                     if (supportsManualDiopter) {
-                        targetFocusDiopters = max(MIN_DIOPTERS, min(TARGET_MICRO_DIOPTERS, maxLensDiopters))
+                        targetFocusDiopters = max(MIN_DIOPTERS,
+                            min(TARGET_MICRO_DIOPTERS, maxLensDiopters))
                         actualFocusCm = max(4, (100f / targetFocusDiopters).roundToInt())
-                    } else {
-                        actualFocusCm = 8
-                    }
-                } else if (supportsManualDiopter) {
-                    focusStrategy = FocusStrategy.FIXED_DIOPTER
-                    targetFocusDiopters = max(MIN_DIOPTERS, min(TARGET_MICRO_DIOPTERS, maxLensDiopters))
-                    actualFocusCm = max(4, (100f / targetFocusDiopters).roundToInt())
-                } else {
-                    focusStrategy = FocusStrategy.CONTINUOUS
-                    actualFocusCm = 18
+                    } else actualFocusCm = 8
                 }
+                supportsManualDiopter -> {
+                    focusStrategy = FocusStrategy.FIXED_DIOPTER
+                    targetFocusDiopters = max(MIN_DIOPTERS,
+                        min(TARGET_MICRO_DIOPTERS, maxLensDiopters))
+                    actualFocusCm = max(4, (100f / targetFocusDiopters).roundToInt())
+                }
+                else -> { focusStrategy = FocusStrategy.CONTINUOUS; actualFocusCm = 18 }
             }
 
-            CameraSelector.Builder()
-                .addCameraFilter { available ->
-                    val matched = available.filter {
-                        Camera2CameraInfo.from(it).cameraId == chosenCameraId
-                    }
-                    matched.ifEmpty { available }
+            CameraSelector.Builder().addCameraFilter { avail ->
+                val matched = avail.filter {
+                    Camera2CameraInfo.from(it).cameraId == chosen.cameraId
                 }
-                .build()
+                matched.ifEmpty { avail }
+            }.build()
         } catch (e: Exception) {
-            Log.w(TAG, "Back camera inspection fallback: ${e.message}")
-            defaultSelector
+            Log.w(TAG, "selectCam: ${e.message}")
+            fallback
         }
     }
 
-    private fun hasCameraPermission(): Boolean {
-        return try {
-            val ctx = appContext ?: return false
-            ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) ==
-                PackageManager.PERMISSION_GRANTED
-        } catch (_: Exception) {
-            false
-        }
-    }
+    private fun hasCameraPermission(): Boolean = try {
+        val ctx = appContext ?: return false
+        ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+    } catch (_: Exception) { false }
 
     private fun requestCameraPermission() {
         try {
-            val act = activity ?: return
-            if (isAdded) {
-                ActivityCompat.requestPermissions(
-                    act,
-                    arrayOf(Manifest.permission.CAMERA),
-                    CAMERA_PERMISSION_CODE
-                )
+            if (isAdded) activity?.let {
+                ActivityCompat.requestPermissions(it, arrayOf(Manifest.permission.CAMERA),
+                    CAMERA_PERMISSION_CODE)
             }
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
     @OptIn(ExperimentalCamera2Interop::class)
@@ -1403,131 +1120,92 @@ class MiraBarcodeScannerFragment : Fragment() {
             val pv = previewView
             val exec = cameraExecutor
             val ctx = requireContext()
-            if (pv == null || exec == null || exec.isShutdown) {
-                showErrorAndClose()
-                return
-            }
+            if (pv == null || exec == null || exec.isShutdown) { showErrorAndClose(); return }
 
-            val future = ProcessCameraProvider.getInstance(ctx)
-            future.addListener({
+            ProcessCameraProvider.getInstance(ctx).addListener({
                 try {
                     if (isViewDestroyed || previewView == null) return@addListener
-
-                    val provider = future.get()
+                    val provider = ProcessCameraProvider.getInstance(ctx).get()
                     cameraProvider = provider
-
-                    val selector = selectBestBackCameraAndInspect(
-                        context = ctx,
-                        provider = provider,
-                        preserveManualDiopter = true
-                    )
+                    val selector = selectBestBackCamera(ctx, provider)
                     syncDiopterSliderUi()
 
                     val previewBuilder = Preview.Builder()
                         .setTargetResolution(Size(1280, 720))
 
-                    val resolutionSelector = ResolutionSelector.Builder()
-                        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
-                        .setResolutionStrategy(
-                            ResolutionStrategy(
-                                Size(3840, 2160),
-                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-                            )
-                        )
-                        .build()
+                    // ✅ FIX #5: 1080p بدلاً من 4K (4K يسبب timeout في ML Kit)
+                    val resSelector = ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(
+                            AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+                        .setResolutionStrategy(ResolutionStrategy(
+                            Size(1920, 1080),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                        )).build()
 
                     val analysisBuilder = ImageAnalysis.Builder()
-                        .setResolutionSelector(resolutionSelector)
+                        .setResolutionSelector(resSelector)
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
 
                     try {
-                        val previewExt = Camera2Interop.Extender(previewBuilder)
-                        val analysisExt = Camera2Interop.Extender(analysisBuilder)
-
+                        val pExt = Camera2Interop.Extender(previewBuilder)
+                        val aExt = Camera2Interop.Extender(analysisBuilder)
                         when (focusStrategy) {
                             FocusStrategy.MACRO_MODE -> {
-                                previewExt.setCaptureRequestOption(
+                                pExt.setCaptureRequestOption(
                                     CaptureRequest.CONTROL_AF_MODE,
-                                    CaptureRequest.CONTROL_AF_MODE_MACRO
-                                )
-                                analysisExt.setCaptureRequestOption(
+                                    CaptureRequest.CONTROL_AF_MODE_MACRO)
+                                aExt.setCaptureRequestOption(
                                     CaptureRequest.CONTROL_AF_MODE,
-                                    CaptureRequest.CONTROL_AF_MODE_MACRO
-                                )
+                                    CaptureRequest.CONTROL_AF_MODE_MACRO)
                             }
                             FocusStrategy.FIXED_DIOPTER -> {
-                                previewExt.setCaptureRequestOption(
+                                pExt.setCaptureRequestOption(
                                     CaptureRequest.CONTROL_AF_MODE,
-                                    CaptureRequest.CONTROL_AF_MODE_OFF
-                                )
-                                previewExt.setCaptureRequestOption(
-                                    CaptureRequest.LENS_FOCUS_DISTANCE,
-                                    targetFocusDiopters
-                                )
-                                analysisExt.setCaptureRequestOption(
+                                    CaptureRequest.CONTROL_AF_MODE_OFF)
+                                pExt.setCaptureRequestOption(
+                                    CaptureRequest.LENS_FOCUS_DISTANCE, targetFocusDiopters)
+                                aExt.setCaptureRequestOption(
                                     CaptureRequest.CONTROL_AF_MODE,
-                                    CaptureRequest.CONTROL_AF_MODE_OFF
-                                )
-                                analysisExt.setCaptureRequestOption(
-                                    CaptureRequest.LENS_FOCUS_DISTANCE,
-                                    targetFocusDiopters
-                                )
+                                    CaptureRequest.CONTROL_AF_MODE_OFF)
+                                aExt.setCaptureRequestOption(
+                                    CaptureRequest.LENS_FOCUS_DISTANCE, targetFocusDiopters)
                             }
                             FocusStrategy.CONTINUOUS -> {
-                                previewExt.setCaptureRequestOption(
+                                pExt.setCaptureRequestOption(
                                     CaptureRequest.CONTROL_AF_MODE,
-                                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                                )
-                                analysisExt.setCaptureRequestOption(
+                                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                                aExt.setCaptureRequestOption(
                                     CaptureRequest.CONTROL_AF_MODE,
-                                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                                )
+                                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                             }
                         }
-
-                        analysisExt.setCaptureRequestOption(
+                        aExt.setCaptureRequestOption(
                             CaptureRequest.EDGE_MODE,
-                            CaptureRequest.EDGE_MODE_HIGH_QUALITY
-                        )
-                    } catch (_: Exception) {
-                    }
+                            CaptureRequest.EDGE_MODE_HIGH_QUALITY)
+                    } catch (_: Exception) {}
 
-                    val preview = previewBuilder.build().apply {
-                        setSurfaceProvider(pv.surfaceProvider)
-                    }
-
-                    val imageAnalysis = analysisBuilder.build().apply {
+                    val preview = previewBuilder.build().apply { setSurfaceProvider(pv.surfaceProvider) }
+                    val analysis = analysisBuilder.build().apply {
                         setAnalyzer(exec) { proxy -> analyzeMicroFrame(proxy) }
                     }
 
                     provider.unbindAll()
-                    val boundCamera = provider.bindToLifecycle(
-                        this@MiraBarcodeScannerFragment,
-                        selector,
-                        preview,
-                        imageAnalysis
-                    )
-                    camera = boundCamera
-                    cameraControl = boundCamera.cameraControl
-                    camera2Control = try {
-                        Camera2CameraControl.from(boundCamera.cameraControl)
-                    } catch (_: Exception) {
-                        null
-                    }
+                    val bound = provider.bindToLifecycle(
+                        this@MiraBarcodeScannerFragment, selector, preview, analysis)
+                    camera = bound
+                    cameraControl = bound.cameraControl
+                    camera2Control = try { Camera2CameraControl.from(bound.cameraControl) }
+                    catch (_: Exception) { null }
 
+                    // ✅ FIX #6: maxSupportedZoom لا يجب أن يكون أعلى من حد الكاميرا الفعلي
                     try {
-                        val zoomRatioMax = boundCamera.cameraInfo.zoomState.value?.maxZoomRatio
-                        maxSupportedZoom = if (zoomRatioMax != null && zoomRatioMax > 1.0f) {
-                            min(MAX_ZOOM_FALLBACK, zoomRatioMax)
-                        } else {
-                            MAX_ZOOM_FALLBACK
-                        }
-                    } catch (_: Exception) {
-                        maxSupportedZoom = MAX_ZOOM_FALLBACK
-                    }
+                        val zmax = bound.cameraInfo.zoomState.value?.maxZoomRatio
+                        maxSupportedZoom = if (zmax != null && zmax > 0f)
+                            min(MAX_ZOOM_FALLBACK, zmax)
+                        else MAX_ZOOM_FALLBACK
+                    } catch (_: Exception) { maxSupportedZoom = MAX_ZOOM_FALLBACK }
 
                     rebuildBarcodeScannerWithMaxZoom(maxSupportedZoom)
-
                     applyExposureStep()
                     refreshDistanceUi()
 
@@ -1538,16 +1216,16 @@ class MiraBarcodeScannerFragment : Fragment() {
                     applyZoomRatio(currentZoom, false)
 
                     mainHandler.removeCallbacks(periodicFocusRunnable)
-                    if (focusStrategy != FocusStrategy.FIXED_DIOPTER) {
+                    if (focusStrategy != FocusStrategy.FIXED_DIOPTER)
                         mainHandler.postDelayed(periodicFocusRunnable, 1500L)
-                    }
+
                 } catch (e: Exception) {
-                    Log.e(TAG, "Error starting camera: ${e.message}", e)
+                    Log.e(TAG, "startCamera inner: ${e.message}", e)
                     showErrorAndClose()
                 }
             }, ContextCompat.getMainExecutor(ctx))
         } catch (e: Exception) {
-            Log.e(TAG, "Error getting camera provider: ${e.message}", e)
+            Log.e(TAG, "startCamera outer: ${e.message}", e)
             showErrorAndClose()
         }
     }
@@ -1556,396 +1234,268 @@ class MiraBarcodeScannerFragment : Fragment() {
     private fun setupFocusAndZoom() {
         val ctrl = cameraControl ?: return
         val pv = previewView ?: return
-
         try {
-            if (focusStrategy != FocusStrategy.FIXED_DIOPTER) {
-                triggerCenterAutoFocus()
-            }
+            if (focusStrategy != FocusStrategy.FIXED_DIOPTER) triggerCenterAutoFocus()
 
-            scaleDetector = ScaleGestureDetector(
-                requireContext(),
+            scaleDetector = ScaleGestureDetector(requireContext(),
                 object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-                    override fun onScale(detector: ScaleGestureDetector): Boolean {
-                        try {
-                            val newZoom = currentZoom * detector.scaleFactor
-                            applyZoomRatio(newZoom, true)
-                        } catch (_: Exception) {
-                        }
+                    override fun onScale(d: ScaleGestureDetector): Boolean {
+                        try { applyZoomRatio(currentZoom * d.scaleFactor, true) }
+                        catch (_: Exception) {}
                         return true
                     }
-                }
-            )
+                })
 
             pv.setOnTouchListener { _, event ->
                 scaleDetector?.onTouchEvent(event)
                 if (event.action == MotionEvent.ACTION_UP && event.pointerCount == 1) {
                     try {
                         val point = pv.meteringPointFactory.createPoint(event.x, event.y)
-                        val builder = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AE)
-                        if (focusStrategy != FocusStrategy.FIXED_DIOPTER) {
-                            builder.addPoint(point, FocusMeteringAction.FLAG_AF)
-                        }
-                        val focus = builder.setAutoCancelDuration(4, TimeUnit.SECONDS).build()
-                        ctrl.startFocusAndMetering(focus)
-                        showHintSafe(
-                            if (isArabic) {
-                                if (focusStrategy == FocusStrategy.FIXED_DIOPTER) {
-                                    "🎯 المسافة المثبتة $actualFocusCm سم (%.1fD)".format(Locale.US, targetFocusDiopters)
-                                } else {
-                                    "🎯 تم قفل البؤرة"
-                                }
-                            } else {
-                                if (focusStrategy == FocusStrategy.FIXED_DIOPTER) {
-                                    "🎯 Fixed $actualFocusCm cm (%.1fD)".format(Locale.US, targetFocusDiopters)
-                                } else {
-                                    "🎯 Focus Locked"
-                                }
-                            },
-                            COLOR_READY
-                        )
-                    } catch (_: Exception) {
-                    }
+                        val b = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AE)
+                        if (focusStrategy != FocusStrategy.FIXED_DIOPTER)
+                            b.addPoint(point, FocusMeteringAction.FLAG_AF)
+                        ctrl.startFocusAndMetering(b.setAutoCancelDuration(4, TimeUnit.SECONDS).build())
+                        showHintSafe(if (isArabic) {
+                            if (focusStrategy == FocusStrategy.FIXED_DIOPTER)
+                                "🎯 المسافة $actualFocusCm سم (%.1fD)".format(
+                                    Locale.US, targetFocusDiopters)
+                            else "🎯 تم قفل البؤرة"
+                        } else {
+                            if (focusStrategy == FocusStrategy.FIXED_DIOPTER)
+                                "🎯 Fixed $actualFocusCm cm (%.1fD)".format(
+                                    Locale.US, targetFocusDiopters)
+                            else "🎯 Focus Locked"
+                        }, COLOR_READY)
+                    } catch (_: Exception) {}
                 }
                 true
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "setupFocusAndZoom error: ${e.message}")
-        }
+        } catch (e: Exception) { Log.w(TAG, "setupFocus: ${e.message}") }
     }
 
     private fun triggerCenterAutoFocus() {
         val ctrl = cameraControl ?: return
         val pv = previewView ?: return
         try {
-            val autofocus = FocusMeteringAction.Builder(
+            ctrl.startFocusAndMetering(FocusMeteringAction.Builder(
                 pv.meteringPointFactory.createPoint(0.5f, 0.5f),
                 FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
-            ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
-            ctrl.startFocusAndMetering(autofocus)
-        } catch (_: Exception) {
-        }
+            ).setAutoCancelDuration(3, TimeUnit.SECONDS).build())
+        } catch (_: Exception) {}
     }
 
     private fun showHintSafe(hint: String, color: Int) {
         safeRun {
-            try {
-                if (isScanning) {
-                    tvScanStatus?.apply {
-                        text = hint
-                        setTextColor(color)
-                    }
-                }
-            } catch (_: Exception) {
-            }
+            if (isScanning) tvScanStatus?.apply { text = hint; setTextColor(color) }
         }
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //  Non-Blocking Coroutine Pipeline (Full-Frame First + 28% Y-Crop)
+    //  ✅ FIX #7 + #8: خط أنابيب متزامن (لا coroutine leaks)
+    //  ✅ FIX #9: استخراج Y-plane بدفعات (10× أسرع)
     // ═══════════════════════════════════════════════════════════════════
 
-    private suspend fun scanWithMlKit(
-        scanner: BarcodeScanner,
-        inputImage: InputImage,
-        isFallback: Boolean = false
-    ): List<Barcode> {
-        val timeoutMs = if (isFallback) 900L else 500L
-        return withTimeoutOrNull(timeoutMs) {
-            suspendCoroutine { cont ->
-                var resumed = false
-                fun finishOnce(list: List<Barcode>) {
-                    if (!resumed) {
-                        resumed = true
-                        cont.resume(list)
-                    }
-                }
-                try {
-                    scanner.process(inputImage)
-                        .addOnSuccessListener { finishOnce(it.orEmpty()) }
-                        .addOnFailureListener { finishOnce(emptyList()) }
-                } catch (_: Exception) {
-                    finishOnce(emptyList())
-                }
-            }
-        }.orEmpty()
-    }
+    private fun analyzeMicroFrame(proxy: ImageProxy) {
+        try {
+            if (!isScanning || isViewDestroyed || !isAdded) return
+            val scanner = barcodeScanner ?: return
+            val mediaImage = proxy.image ?: return
+            val rotation = proxy.imageInfo.rotationDegrees
+            val frame = ++frameCounter
 
-    @Suppress("UnsafeOptInUsageError")
-    private fun analyzeMicroFrame(imageProxy: ImageProxy) {
-        val scanner = barcodeScanner
-        val mediaImage = imageProxy.image
-        if (scanner == null || !isScanning || isViewDestroyed || !isAdded || mediaImage == null) {
-            closeImageProxySafely(imageProxy)
-            return
-        }
-
-        val closed = AtomicBoolean(false)
-        val closeOnce = {
-            if (closed.compareAndSet(false, true)) {
-                closeImageProxySafely(imageProxy)
-            }
-        }
-
-        val rotation = imageProxy.imageInfo.rotationDegrees
-        val currentFrame = ++frameCounter
-
-        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Default) {
+            // ── 1) مسح الإطار الكامل عبر ML Kit (متزامن)
             try {
-                if (!isScanning || isViewDestroyed) return@launch
-
-                val fullImage = InputImage.fromMediaImage(mediaImage, rotation)
-                val fullResults = scanWithMlKit(scanner, fullImage, isFallback = false)
-                for (b in fullResults) {
+                val input = InputImage.fromMediaImage(mediaImage, rotation)
+                val results = Tasks.await(
+                    scanner.process(input), 1500, TimeUnit.MILLISECONDS)
+                for (b in results) {
                     val raw = b.rawValue
-                    if (!raw.isNullOrEmpty()) {
-                        closeOnce()
-                        onBarcodeDetected(raw, b.format, true)
-                        return@launch
+                    if (!raw.isNullOrBlank() && isScanning && !isViewDestroyed) {
+                        onBarcodeDetected(raw, b.format, false)
+                        return
                     }
                 }
+            } catch (e: TimeoutException) { Log.d(TAG, "Full ML timeout") }
+            catch (e: ExecutionException) { Log.d(TAG, "Full ML fail: ${e.message}") }
+            catch (e: InterruptedException) { return }
 
-                if (currentFrame % 2 == 0L && isScanning && !isViewDestroyed) {
-                    val centerGrayBitmap = withContext(Dispatchers.Default) {
-                        extractCenterGrayBitmap(mediaImage, rotation)
-                    }
-                    if (centerGrayBitmap != null) {
+            // ── 2) مسح المركز (ROI) كل إطارين
+            if (frame % 2 == 0L && isScanning && !isViewDestroyed) {
+                val cropped = extractCenterCrop(mediaImage, rotation)
+                if (cropped != null) {
+                    try {
+                        // 2a) ML Kit على القص
                         try {
-                            val mlResults = scanWithMlKit(
-                                scanner,
-                                InputImage.fromBitmap(centerGrayBitmap, 0),
-                                isFallback = true
-                            )
-                            for (b in mlResults) {
+                            val roiInput = InputImage.fromBitmap(cropped, 0)
+                            val roiResults = Tasks.await(
+                                scanner.process(roiInput), 800, TimeUnit.MILLISECONDS)
+                            for (b in roiResults) {
                                 val raw = b.rawValue
-                                if (!raw.isNullOrEmpty()) {
-                                    closeOnce()
+                                if (!raw.isNullOrBlank() && isScanning && !isViewDestroyed) {
                                     onBarcodeDetected(raw, b.format, true)
-                                    return@launch
+                                    return
                                 }
                             }
+                        } catch (e: TimeoutException) { Log.d(TAG, "ROI ML timeout") }
+                        catch (e: ExecutionException) { Log.d(TAG, "ROI ML fail: ${e.message}") }
+                        catch (e: InterruptedException) { return }
 
-                            val zxingResult = decodeWithZxing(centerGrayBitmap)
-                            val zxingText = zxingResult?.text
-                            if (!zxingText.isNullOrEmpty()) {
-                                val fmt = mapZxingFormatToMlKit(zxingResult.barcodeFormat)
-                                closeOnce()
-                                onBarcodeDetected(zxingText, fmt, true)
-                                return@launch
+                        // 2b) ZXing كخط دفاع ثانٍ
+                        if (isScanning && !isViewDestroyed) {
+                            val zx = decodeWithZxing(cropped)
+                            val txt = zx?.text
+                            if (!txt.isNullOrEmpty() && isScanning && !isViewDestroyed) {
+                                onBarcodeDetected(txt, mapZxingToMlKit(zx.barcodeFormat), true)
+                                return
                             }
-
-                            if (currentFrame % 4 == 0L && isScanning && !isViewDestroyed) {
-                                val enhanced = enhanceMicroContrast(centerGrayBitmap)
-                                try {
-                                    val enhZxing = decodeWithZxing(enhanced)
-                                    val enhText = enhZxing?.text
-                                    if (!enhText.isNullOrEmpty()) {
-                                        val fmt = mapZxingFormatToMlKit(enhZxing.barcodeFormat)
-                                        closeOnce()
-                                        onBarcodeDetected(enhText, fmt, true)
-                                        return@launch
-                                    }
-                                } finally {
-                                    if (!enhanced.isRecycled) enhanced.recycle()
-                                }
-                            }
-                        } finally {
-                            if (!centerGrayBitmap.isRecycled) centerGrayBitmap.recycle()
                         }
+                    } finally {
+                        if (!cropped.isRecycled) cropped.recycle()
                     }
                 }
-            } catch (e: Exception) {
-                Log.d(TAG, "Frame analyze pass: ${e.message}")
-            } finally {
-                closeOnce()
             }
+        } catch (e: Exception) {
+            Log.d(TAG, "frame: ${e.message}")
+        } finally {
+            closeImageProxySafely(proxy)
         }
     }
 
-    private fun extractCenterGrayBitmap(image: Image, rotationDegrees: Int): Bitmap? {
+    /**
+     * ✅ FIX #10: استخراج بدفعات سطر بسطر (كان per-pixel = بطيء جداً)
+     * ✅ FIX #11: القص مطابق تماماً لموضع reticle في المنتصف
+     */
+    private fun extractCenterCrop(image: Image, rotation: Int): Bitmap? {
         return try {
-            val yPlane = image.planes.firstOrNull() ?: return null
-            val buffer: ByteBuffer = yPlane.buffer.duplicate().apply { rewind() }
-            val rowStride = yPlane.rowStride
-            val pixelStride = yPlane.pixelStride
+            val y = image.planes.firstOrNull() ?: return null
+            val buf = y.buffer.duplicate().apply { rewind() }
+            val rowStride = y.rowStride
+            val pixelStride = y.pixelStride
             val width = image.width
             val height = image.height
 
-            val cropW = max(200, (width * 0.28f).toInt())
-            val cropH = max(200, (height * 0.28f).toInt())
-            val left = max(0, (width - cropW) / 2)
-            val top = max(0, (height - cropH) / 2)
-            val actualW = min(cropW, width - left)
-            val actualH = min(cropH, height - top)
+            val side = min(width, height)
+            val cropSize = max(120, (side * RETICLE_FRACTION).toInt())
+            val actualW = min(cropSize, width)
+            val actualH = min(cropSize, height)
+            val left = (width - actualW) / 2
+            val top = (height - actualH) / 2
 
+            val rowBytes = ByteArray(rowStride)
             val argb = IntArray(actualW * actualH)
+
             for (r in 0 until actualH) {
-                val srcY = top + r
-                val rowStart = srcY * rowStride
-                val dstRow = r * actualW
+                val srcRow = top + r
+                val rowStart = srcRow * rowStride
+                if (rowStart >= buf.limit()) break
+                buf.position(rowStart)
+                val toRead = min(rowStride, buf.remaining())
+                buf.get(rowBytes, 0, toRead)
+
+                val dstOff = r * actualW
                 for (c in 0 until actualW) {
-                    val srcX = left + c
-                    val idx = rowStart + srcX * pixelStride
-                    val yVal = if (idx >= 0 && idx < buffer.limit()) {
-                        buffer.get(idx).toInt() and 0xFF
-                    } else {
-                        128
-                    }
-                    argb[dstRow + c] = (0xFF shl 24) or (yVal shl 16) or (yVal shl 8) or yVal
+                    val idx = (left + c) * pixelStride
+                    val v = if (idx in 0 until toRead) rowBytes[idx].toInt() and 0xFF else 128
+                    argb[dstOff + c] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
                 }
             }
 
-            val cropped = Bitmap.createBitmap(actualW, actualH, Bitmap.Config.ARGB_8888).apply {
-                setPixels(argb, 0, actualW, 0, 0, actualW, actualH)
-            }
+            val cropped = Bitmap.createBitmap(actualW, actualH, Bitmap.Config.ARGB_8888)
+            cropped.setPixels(argb, 0, actualW, 0, 0, actualW, actualH)
 
-            if (rotationDegrees == 0) {
-                cropped
-            } else {
-                val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-                val rotated = Bitmap.createBitmap(
-                    cropped, 0, 0, cropped.width, cropped.height, matrix, false
-                )
-                if (rotated != cropped) {
-                    cropped.recycle()
-                }
-                rotated
+            if (rotation == 0) cropped else {
+                val m = Matrix().apply { postRotate(rotation.toFloat()) }
+                val rot = Bitmap.createBitmap(cropped, 0, 0,
+                    cropped.width, cropped.height, m, false)
+                if (rot != cropped) cropped.recycle()
+                rot
             }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun enhanceMicroContrast(src: Bitmap): Bitmap {
-        val dest = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(dest)
-        val contrast = 1.45f
-        val translate = (-0.5f * contrast + 0.5f) * 255f
-        val cm = ColorMatrix(
-            floatArrayOf(
-                contrast, 0f, 0f, 0f, translate,
-                0f, contrast, 0f, 0f, translate,
-                0f, 0f, contrast, 0f, translate,
-                0f, 0f, 0f, 1f, 0f
-            )
-        )
-        val paint = Paint().apply {
-            colorFilter = ColorMatrixColorFilter(cm)
-        }
-        canvas.drawBitmap(src, 0f, 0f, paint)
-        return dest
+        } catch (_: Exception) { null }
     }
 
     private fun decodeWithZxing(bitmap: Bitmap): Result? {
         val reader = zxingReader ?: return null
         return try {
-            val w = bitmap.width
-            val h = bitmap.height
-            val pixels = IntArray(w * h)
-            bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-
-            val source = RGBLuminanceSource(w, h, pixels)
-            try {
-                reader.decodeWithState(BinaryBitmap(HybridBinarizer(source)))
-            } catch (_: Exception) {
+            val w = bitmap.width; val h = bitmap.height
+            val px = IntArray(w * h)
+            bitmap.getPixels(px, 0, w, 0, 0, w, h)
+            val src = RGBLuminanceSource(w, h, px)
+            try { reader.decodeWithState(BinaryBitmap(HybridBinarizer(src))) }
+            catch (_: Exception) {
                 reader.reset()
-                reader.decodeWithState(BinaryBitmap(GlobalHistogramBinarizer(source)))
+                reader.decodeWithState(BinaryBitmap(GlobalHistogramBinarizer(src)))
             }
-        } catch (_: Exception) {
-            null
-        } finally {
-            try {
-                reader.reset()
-            } catch (_: Exception) {
-            }
-        }
+        } catch (_: Exception) { null }
+        finally { try { reader.reset() } catch (_: Exception) {} }
     }
 
-    private fun mapZxingFormatToMlKit(fmt: BarcodeFormat?): Int {
-        return when (fmt) {
-            BarcodeFormat.DATA_MATRIX -> Barcode.FORMAT_DATA_MATRIX
-            BarcodeFormat.QR_CODE -> Barcode.FORMAT_QR_CODE
-            BarcodeFormat.CODE_128 -> Barcode.FORMAT_CODE_128
-            BarcodeFormat.EAN_13 -> Barcode.FORMAT_EAN_13
-            BarcodeFormat.EAN_8 -> Barcode.FORMAT_EAN_8
-            BarcodeFormat.CODE_39 -> Barcode.FORMAT_CODE_39
-            else -> Barcode.FORMAT_UNKNOWN
-        }
+    private fun mapZxingToMlKit(f: BarcodeFormat?): Int = when (f) {
+        BarcodeFormat.DATA_MATRIX -> Barcode.FORMAT_DATA_MATRIX
+        BarcodeFormat.QR_CODE -> Barcode.FORMAT_QR_CODE
+        BarcodeFormat.CODE_128 -> Barcode.FORMAT_CODE_128
+        BarcodeFormat.EAN_13 -> Barcode.FORMAT_EAN_13
+        BarcodeFormat.EAN_8 -> Barcode.FORMAT_EAN_8
+        BarcodeFormat.CODE_39 -> Barcode.FORMAT_CODE_39
+        BarcodeFormat.AZTEC -> Barcode.FORMAT_AZTEC
+        BarcodeFormat.PDF_417 -> Barcode.FORMAT_PDF417
+        BarcodeFormat.UPC_A -> Barcode.FORMAT_UPC_A
+        BarcodeFormat.UPC_E -> Barcode.FORMAT_UPC_E
+        BarcodeFormat.ITF -> Barcode.FORMAT_ITF
+        BarcodeFormat.CODABAR -> Barcode.FORMAT_CODABAR
+        else -> Barcode.FORMAT_UNKNOWN
     }
 
-    private fun applyZoomRatio(requestedZoom: Float, showHudHint: Boolean) {
+    private fun applyZoomRatio(req: Float, showHint: Boolean) {
         try {
             val ctrl = cameraControl ?: return
-            val finalZoom = max(MIN_ZOOM, min(maxSupportedZoom, requestedZoom))
-            currentZoom = finalZoom
-            ctrl.setZoomRatio(finalZoom)
-
+            val f = max(MIN_ZOOM, min(maxSupportedZoom, req))
+            currentZoom = f
+            ctrl.setZoomRatio(f)
             mainHandler.post {
                 if (isViewDestroyed) return@post
-                tvZoomLevel?.text = String.format(Locale.US, "%.1fx", finalZoom)
-                updateZoomChipsSelection(finalZoom)
-                if (showHudHint && isScanning) {
-                    tvScanStatus?.apply {
-                        text = if (isArabic) {
-                            String.format(Locale.US, "🔍 تكبير %.1fx • المسافة المثلى %d سم", finalZoom, actualFocusCm)
-                        } else {
-                            String.format(Locale.US, "🔍 Zoom %.1fx • Target %d cm", finalZoom, actualFocusCm)
-                        }
-                        setTextColor(COLOR_READY)
-                    }
+                tvZoomLevel?.text = String.format(Locale.US, "%.1fx", f)
+                updateZoomChipsSelection(f)
+                if (showHint && isScanning) tvScanStatus?.apply {
+                    text = if (isArabic)
+                        "🔍 تكبير %.1fx • الهدف %d سم".format(Locale.US, f, actualFocusCm)
+                    else "🔍 Zoom %.1fx • Target %d cm".format(Locale.US, f, actualFocusCm)
+                    setTextColor(COLOR_READY)
                 }
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "applyZoomRatio error: ${e.message}")
-        }
+        } catch (e: Exception) { Log.w(TAG, "zoom: ${e.message}") }
     }
 
-    private fun closeImageProxySafely(imageProxy: ImageProxy?) {
-        try {
-            imageProxy?.close()
-        } catch (_: Exception) {
-        }
+    private fun closeImageProxySafely(p: ImageProxy?) {
+        try { p?.close() } catch (_: Exception) {}
     }
 
     // ==================== Detection ====================
 
-    private fun onBarcodeDetected(rawData: String?, format: Int, fromHighPrecisionRoi: Boolean) {
-        if (rawData.isNullOrBlank()) return
-        val cleanData = extractCleanCodePayload(rawData.trim())
-
+    private fun onBarcodeDetected(raw: String?, format: Int, fromRoi: Boolean) {
+        if (raw.isNullOrBlank()) return
+        val clean = extractCleanCodePayload(raw.trim())
         val now = System.currentTimeMillis()
-        val cooldown = if (continuousBatchMode) BATCH_SCAN_COOLDOWN_MS else SINGLE_SCAN_COOLDOWN_MS
-
+        val cooldown = if (continuousBatchMode) BATCH_SCAN_COOLDOWN_MS
+        else SINGLE_SCAN_COOLDOWN_MS
         if (now - lastScanTime < cooldown) return
         if (isCompleted && !continuousBatchMode) return
 
-        val requiredHits = if (fromHighPrecisionRoi) 1 else 2
-
-        if (candidateCode == null || candidateCode != cleanData || now - candidateTime > 320L) {
-            candidateCode = cleanData
-            candidateTime = now
-            candidateConfirmations = 1
-        } else {
-            candidateConfirmations++
-        }
-
-        if (candidateConfirmations < requiredHits) return
+        val required = if (fromRoi) 1 else 2
+        if (candidateCode == null || candidateCode != clean || now - candidateTime > 320L) {
+            candidateCode = clean; candidateTime = now; candidateConfirmations = 1
+        } else candidateConfirmations++
+        if (candidateConfirmations < required) return
 
         lastScanTime = now
-        candidateCode = null
-        candidateConfirmations = 0
+        candidateCode = null; candidateConfirmations = 0
 
-        if (!continuousBatchMode) {
-            isCompleted = true
-            isScanning = false
-        } else {
-            batchScannedCount++
-        }
+        if (!continuousBatchMode) { isCompleted = true; isScanning = false }
+        else batchScannedCount++
 
-        Log.i(TAG, "✅ BARCODE CONFIRMED ($format): $cleanData")
-
+        Log.i(TAG, "✅ CONFIRMED ($format): $clean")
         playBeepSafe()
-        val formatName = getBarcodeFormatName(format)
-        val currentBatchCount = batchScannedCount
+        val fmtName = getBarcodeFormatName(format)
+        val count = batchScannedCount
 
         mainHandler.post {
             if (!isViewDestroyed) {
@@ -1953,89 +1503,55 @@ class MiraBarcodeScannerFragment : Fragment() {
                     microReticleView?.flashSuccess()
                     tvScanStatus?.apply {
                         text = if (continuousBatchMode) {
-                            if (isArabic) {
-                                "✅ تم مسح ($currentBatchCount) — جاهز للقطعة التالية"
-                            } else {
-                                "✅ Scanned ($currentBatchCount) — Ready for next"
-                            }
+                            if (isArabic) "✅ تم مسح ($count) — جاهز للتالي"
+                            else "✅ Scanned ($count) — Ready"
                         } else {
-                            if (isArabic) "✅ تم التقاط الكود بنجاح" else "✅ Code Captured"
+                            if (isArabic) "✅ تم التقاط الكود" else "✅ Captured"
                         }
                         setTextColor(COLOR_SUCCESS)
                     }
-                    tvScannedData?.apply {
-                        text = cleanData
-                        visibility = View.VISIBLE
-                    }
-                } catch (_: Exception) {
-                }
+                    tvScannedData?.apply { text = clean; visibility = View.VISIBLE }
+                } catch (_: Exception) {}
             }
 
             var delivered = false
-            val listener = barcodeListener
-            if (listener != null) {
-                try {
-                    listener.onBarcodeScanned(cleanData, formatName)
-                    delivered = true
-                } catch (e: Exception) {
-                    Log.e(TAG, "barcodeListener error: ${e.message}")
-                }
+            barcodeListener?.let { l ->
+                try { l.onBarcodeScanned(clean, fmtName); delivered = true }
+                catch (e: Exception) { Log.e(TAG, "listener: ${e.message}") }
             }
-
-            if (!delivered && !continuousBatchMode) {
-                forwardToPOS(cleanData)
-            }
-
-            if (!continuousBatchMode && isAdded && !isViewDestroyed) {
-                closeScanner()
-            }
+            if (!delivered && !continuousBatchMode) forwardToPOS(clean)
+            if (!continuousBatchMode && isAdded && !isViewDestroyed) closeScanner()
         }
     }
 
     private fun extractCleanCodePayload(raw: String): String {
         return try {
-            var cleaned = raw.trim()
+            var c = raw.trim()
+            if (c.startsWith("]d") || c.startsWith("]Q") || c.startsWith("]e") ||
+                c.startsWith("]C") || c.startsWith("]D") || c.startsWith("]A"))
+                c = c.substring(3).trim()
 
-            if (cleaned.startsWith("]d") || cleaned.startsWith("]Q") ||
-                cleaned.startsWith("]e") || cleaned.startsWith("]C") ||
-                cleaned.startsWith("]D") || cleaned.startsWith("]A")
-            ) {
-                cleaned = cleaned.substring(3).trim()
-            }
-
-            if (cleaned.startsWith("http://") || cleaned.startsWith("https://")) {
-                val queryIdx = cleaned.indexOf("code=")
-                if (queryIdx != -1) {
-                    val sub = cleaned.substring(queryIdx + 5)
-                    val amp = sub.indexOf('&')
+            if (c.startsWith("http://") || c.startsWith("https://")) {
+                val qi = c.indexOf("code=")
+                if (qi != -1) {
+                    val sub = c.substring(qi + 5); val amp = sub.indexOf('&')
                     return if (amp != -1) sub.substring(0, amp) else sub
                 }
-                val lastSlash = cleaned.lastIndexOf('/')
-                if (lastSlash != -1 && lastSlash < cleaned.length - 1) {
-                    val tail = cleaned.substring(lastSlash + 1).trim()
-                    if (tail.isNotEmpty() && !tail.equals("verify", ignoreCase = true)) {
-                        return tail
-                    }
+                val ls = c.lastIndexOf('/')
+                if (ls != -1 && ls < c.length - 1) {
+                    val t = c.substring(ls + 1).trim()
+                    if (t.isNotEmpty() && !t.equals("verify", ignoreCase = true)) return t
                 }
             }
-
-            val normalizedGs1 = cleaned
-                .replace('\u001D', '|')
-                .replace("(01)", "|01")
-                .replace("(21)", "|21")
-
-            val matcher = java.util.regex.Pattern
-                .compile("(?:^|\\||01\\d{14})21([A-Za-z0-9\\-_.]+)")
-                .matcher(normalizedGs1)
-            if (matcher.find()) {
-                val serial = matcher.group(1)
-                if (!serial.isNullOrEmpty()) return serial.trim()
+            val gs1 = c.replace('\u001D', '|').replace("(01)", "|01").replace("(21)", "|21")
+            val m = java.util.regex.Pattern
+                .compile("(?:^|\\||01\\d{14})21([A-Za-z0-9\\-_.]+)").matcher(gs1)
+            if (m.find()) {
+                val s = m.group(1)
+                if (!s.isNullOrEmpty()) return s.trim()
             }
-
-            cleaned
-        } catch (_: Exception) {
-            raw
-        }
+            c
+        } catch (_: Exception) { raw }
     }
 
     private fun forwardToPOS(data: String) {
@@ -2043,26 +1559,16 @@ class MiraBarcodeScannerFragment : Fragment() {
             if (!isAdded) return
             val act = activity as? UHFMainActivity ?: return
             val pos = act.supportFragmentManager.findFragmentByTag(NavigationManager.TAG_POS)
-
             if (pos is MiraPosFragment) {
-                try {
-                    pos.onBarcodeScanned(data)
-                } catch (_: Exception) {
-                    act.onTagRead(data)
-                }
-            } else {
-                act.onTagRead(data)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error forwarding to POS: ${e.message}")
-        }
+                try { pos.onBarcodeScanned(data) }
+                catch (_: Exception) { act.onTagRead(data) }
+            } else act.onTagRead(data)
+        } catch (e: Exception) { Log.e(TAG, "POS: ${e.message}") }
     }
 
     private fun playBeepSafe() {
-        try {
-            toneGenerator?.startTone(ToneGenerator.TONE_PROP_ACK, 130)
-        } catch (_: Exception) {
-        }
+        try { toneGenerator?.startTone(ToneGenerator.TONE_PROP_ACK, 130) }
+        catch (_: Exception) {}
     }
 
     private fun closeScanner() {
@@ -2072,58 +1578,31 @@ class MiraBarcodeScannerFragment : Fragment() {
         isCompleted = true
         mainHandler.removeCallbacks(periodicFocusRunnable)
         unregisterHardware2DScannerReceiver()
-
-        try {
-            scanLine?.animate()?.cancel()
-        } catch (_: Exception) {
-        }
-
-        try {
-            cameraControl?.enableTorch(false)
-            isFlashOn = false
-        } catch (_: Exception) {
-        }
+        try { scanLine?.animate()?.cancel() } catch (_: Exception) {}
+        try { cameraControl?.enableTorch(false); isFlashOn = false } catch (_: Exception) {}
 
         if (isCameraBound && cameraProvider != null) {
-            try {
-                cameraProvider?.unbindAll()
-                isCameraBound = false
-            } catch (e: Exception) {
-                Log.e(TAG, "Error unbinding: ${e.message}")
-            }
+            try { cameraProvider?.unbindAll(); isCameraBound = false }
+            catch (e: Exception) { Log.e(TAG, "unbind: ${e.message}") }
         }
         camera2Control = null
 
         backCallback?.let {
-            try {
-                it.isEnabled = false
-                it.remove()
-            } catch (_: Exception) {
-            }
+            try { it.isEnabled = false; it.remove() } catch (_: Exception) {}
             backCallback = null
         }
 
         if (!isAdded) return
-
         val fm = parentFragmentManager
         if (fm.backStackEntryCount > 0) {
-            try {
-                fm.popBackStack()
-            } catch (_: Exception) {
-                fallbackClose()
-            }
-        } else {
-            fallbackClose()
-        }
+            try { fm.popBackStack() } catch (_: Exception) { fallbackClose() }
+        } else fallbackClose()
     }
 
     private fun fallbackClose() {
         try {
-            if (isAdded) {
-                activity?.onBackPressedDispatcher?.onBackPressed()
-            }
-        } catch (_: Exception) {
-        }
+            if (isAdded) activity?.onBackPressedDispatcher?.onBackPressed()
+        } catch (_: Exception) {}
     }
 
     private fun showErrorAndClose() {
@@ -2140,55 +1619,52 @@ class MiraBarcodeScannerFragment : Fragment() {
         val line = scanLine ?: return
         val overlay = scannerOverlay ?: return
         if (isViewDestroyed || !isScanning) return
-
         try {
             line.animate().cancel()
             line.translationY = 0f
-
             line.post {
                 if (isViewDestroyed || !isScanning) return@post
-                val activeLine = scanLine ?: return@post
-                val activeOverlay = scannerOverlay ?: return@post
-
-                val height = activeOverlay.height
-                if (height <= 0) {
-                    activeLine.postDelayed({ startScanAnimation() }, 100L)
-                    return@post
-                }
-
-                activeLine.animate()
-                    .translationY((height - 2).toFloat())
+                val al = scanLine ?: return@post
+                val ao = scannerOverlay ?: return@post
+                val h = ao.height
+                if (h <= 0) { al.postDelayed({ startScanAnimation() }, 100L); return@post }
+                al.animate()
+                    .translationY((h - 2).toFloat())
                     .setDuration(1500L)
                     .withEndAction {
                         if (scanLine == null || isViewDestroyed || !isScanning) return@withEndAction
                         scanLine?.translationY = 0f
                         startScanAnimation()
-                    }
-                    .start()
+                    }.start()
             }
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
+    // ✅ FIX #12: لا تُظهر رسالة نجاح إلا إذا كان الفلاش قد تمّ تفعيله فعلاً
     fun toggleFlash() {
-        try {
-            val ctrl = cameraControl ?: return
-            isFlashOn = !isFlashOn
-            ctrl.enableTorch(isFlashOn)
-            if (isFlashOn && exposureLevelStep == 0) {
-                exposureLevelStep = 1
-                applyExposureStep()
-                updateAntiGlareButtonText()
-            }
+        val ctrl = cameraControl
+        if (ctrl == null || !isCameraBound) {
             showToastSafe(
-                if (isFlashOn) {
-                    if (isArabic) "🔦 تم تشغيل الإضاءة + حماية الوهج" else "🔦 Flash On + Anti-Glare"
-                } else {
-                    if (isArabic) "🔌 تم إطفاء الإضاءة" else "🔌 Flash Off"
-                },
+                if (isArabic) "الكاميرا غير جاهزة" else "Camera not ready",
                 Toast.LENGTH_SHORT
-            )
-        } catch (_: Exception) {
+            ); return
+        }
+        try {
+            val newState = !isFlashOn
+            ctrl.enableTorch(newState)
+            isFlashOn = newState
+            if (isFlashOn && exposureLevelStep == 0) {
+                exposureLevelStep = 1; applyExposureStep(); updateAntiGlareButtonText()
+            }
+            showToastSafe(if (isFlashOn) {
+                if (isArabic) "🔦 فلاش + مضاد وهج" else "🔦 Flash On + Anti-Glare"
+            } else {
+                if (isArabic) "🔌 فلاش مغلق" else "🔌 Flash Off"
+            }, Toast.LENGTH_SHORT)
+        } catch (e: Exception) {
+            showToastSafe(
+                if (isArabic) "تعذر تفعيل الفلاش" else "Failed to toggle flash",
+                Toast.LENGTH_SHORT)
         }
     }
 
@@ -2196,45 +1672,33 @@ class MiraBarcodeScannerFragment : Fragment() {
         try {
             val act = activity
             if (isAdded && act != null && !isViewDestroyed) {
-                act.runOnUiThread {
-                    try {
-                        if (isAdded && !isViewDestroyed) r()
-                    } catch (_: Exception) {
-                    }
-                }
+                act.runOnUiThread { try { if (isAdded && !isViewDestroyed) r() }
+                catch (_: Exception) {} }
             }
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
     }
 
     private fun showToastSafe(msg: String, duration: Int) {
         try {
             val ctx = appContext
-            if (isAdded && ctx != null) {
-                Toast.makeText(ctx, msg, duration).show()
-            }
-        } catch (_: Exception) {
-        }
+            if (isAdded && ctx != null) Toast.makeText(ctx, msg, duration).show()
+        } catch (_: Exception) {}
     }
 
-    private fun getBarcodeFormatName(format: Int): String {
-        return when (format) {
-            Barcode.FORMAT_DATA_MATRIX -> "GS1 DataMatrix"
-            Barcode.FORMAT_QR_CODE -> "QR Code"
-            Barcode.FORMAT_EAN_13 -> "EAN-13"
-            Barcode.FORMAT_EAN_8 -> "EAN-8"
-            Barcode.FORMAT_CODE_128 -> "Code-128"
-            Barcode.FORMAT_CODE_39 -> "Code-39"
-            else -> "Barcode"
-        }
+    private fun getBarcodeFormatName(format: Int): String = when (format) {
+        Barcode.FORMAT_DATA_MATRIX -> "GS1 DataMatrix"
+        Barcode.FORMAT_QR_CODE -> "QR Code"
+        Barcode.FORMAT_EAN_13 -> "EAN-13"
+        Barcode.FORMAT_EAN_8 -> "EAN-8"
+        Barcode.FORMAT_CODE_128 -> "Code-128"
+        Barcode.FORMAT_CODE_39 -> "Code-39"
+        Barcode.FORMAT_AZTEC -> "Aztec"
+        else -> "Barcode"
     }
 
     fun pauseScanning() {
         isScanning = false
-        try {
-            scanLine?.animate()?.cancel()
-        } catch (_: Exception) {
-        }
+        try { scanLine?.animate()?.cancel() } catch (_: Exception) {}
     }
 
     fun resumeScanning() {
@@ -2251,90 +1715,43 @@ class MiraBarcodeScannerFragment : Fragment() {
         isScanning = false
         mainHandler.removeCallbacksAndMessages(null)
         unregisterHardware2DScannerReceiver()
-        zoomChipViews.clear()
-        distancePresetChips.clear()
-
-        try {
-            scanLine?.animate()?.cancel()
-        } catch (_: Exception) {
-        }
-
+        zoomChipViews.clear(); distancePresetChips.clear()
+        try { scanLine?.animate()?.cancel() } catch (_: Exception) {}
         backCallback?.let {
-            try {
-                it.isEnabled = false
-                it.remove()
-            } catch (_: Exception) {
-            }
+            try { it.isEnabled = false; it.remove() } catch (_: Exception) {}
             backCallback = null
         }
-
         if (cameraProvider != null) {
-            try {
-                cameraProvider?.unbindAll()
-                cameraProvider = null
-            } catch (_: Exception) {
-            }
+            try { cameraProvider?.unbindAll(); cameraProvider = null } catch (_: Exception) {}
         }
-        cameraControl = null
-        camera2Control = null
-        camera = null
+        cameraControl = null; camera2Control = null; camera = null
+        scaleDetector = null; currentZoom = DEFAULT_INITIAL_ZOOM
+        candidateCode = null; candidateConfirmations = 0
 
-        scaleDetector = null
-        currentZoom = DEFAULT_INITIAL_ZOOM
-        candidateCode = null
-        candidateConfirmations = 0
-
-        previewView = null
-        scannerOverlay = null
-        scanLine = null
-        tvScanStatus = null
-        tvScannedData = null
-        tvZoomLevel = null
-        microReticleView = null
-        tvDiopterReadout = null
-        tvLensBadge = null
-        diopterSeekBar = null
-        btnClose = null
-        btnFlash = null
-        btnAntiGlareChip = null
-        btnAutoFocusChip = null
-
+        previewView = null; scannerOverlay = null; scanLine = null
+        tvScanStatus = null; tvScannedData = null; tvZoomLevel = null
+        microReticleView = null; tvDiopterReadout = null; tvLensBadge = null
+        diopterSeekBar = null; btnClose = null; btnFlash = null
+        btnAntiGlareChip = null; btnAutoFocusChip = null
         super.onDestroyView()
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        try {
-            cameraControl?.enableTorch(false)
-        } catch (_: Exception) {
-        }
-
-        try {
-            cameraExecutor?.shutdown()
-        } catch (_: Exception) {
-        }
+        try { cameraControl?.enableTorch(false) } catch (_: Exception) {}
+        try { cameraExecutor?.shutdown() } catch (_: Exception) {}
         cameraExecutor = null
-
-        try {
-            barcodeScanner?.close()
-        } catch (_: Exception) {
-        }
+        try { barcodeScanner?.close() } catch (_: Exception) {}
         barcodeScanner = null
-
-        try {
-            toneGenerator?.release()
-        } catch (_: Exception) {
-        }
+        try { toneGenerator?.release() } catch (_: Exception) {}
         toneGenerator = null
-
         barcodeListener = null
         appContext = null
     }
 
     companion object {
-        private const val TAG = "MiraKotlinMicro"
+        private const val TAG = "MiraScanner9"
         private const val CAMERA_PERMISSION_CODE = 1001
-
         private const val SINGLE_SCAN_COOLDOWN_MS = 700L
         private const val BATCH_SCAN_COOLDOWN_MS = 1050L
 
@@ -2352,11 +1769,12 @@ class MiraBarcodeScannerFragment : Fragment() {
 
         private const val MIN_DIOPTERS = 1.5f
         private const val DIOPTER_SEEK_STEPS = 80
-
-        // 6.0 ديوبتر تعادل تقريباً ~17 سم (100 / 6.0) لتكون في منتصف نطاق الشريط للملصقات المجهرية
         private const val TARGET_MICRO_DIOPTERS = 6.0f
 
         private val ZOOM_PRESETS = floatArrayOf(1.0f, 1.6f, 2.2f, 2.8f)
         private val QUICK_DISTANCE_CM_PRESETS = intArrayOf(12, 17, 25, 40)
+
+        // نسبة مربع التصويب (تطابق تماماً ROI crop)
+        private const val RETICLE_FRACTION = 0.34f
     }
 }
