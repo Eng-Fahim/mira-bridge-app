@@ -39,6 +39,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -68,7 +69,6 @@ import com.example.uhf.MiraRfid.RFIDManager
 import com.example.uhf.activity.BaseTabFragmentActivity
 import com.example.uhf.activity.UHFMainActivity
 import com.example.uhf.api.MiraApiClient
-import com.example.uhf.dialog.PosPowerSettingsDialog
 import com.example.uhf.manager.*
 import com.example.uhf.tools.DeviceDetector
 import com.example.uhf.tools.MiraLanguageHelper
@@ -83,6 +83,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
@@ -100,18 +101,18 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * MiraInventoryProFragment v5.0 — Enterprise Zero-Lag & Dual-Identity (EPC + TID) Edition
- * • تحييد ذكي لإطار البداية المبتور (3008) مع مطابقة مزدوجة فورية O(1) عبر EPC و TID (24/32 Hex)
- * • دمج ذكي للبطاقات غير المسجلة لمنع الازدواجية عند قراءة TID ثم EPC
- * • عزل وتسلسل كامل لأوامر UART/RFID لمنع التصادم، وصفر تسريب للذاكرة (Zero Activity/Bitmap Leaks)
- * • رادار تتبع صوتي وبصري (Geiger Locator) + حفظ تلقائي كل 15 ثانية أثناء المسح
- * • تصدير تقارير PDF (RTL عربي كامل عبر StaticLayout) و CSV ورسالة نصية فورية
+ * MiraInventoryProFragment v6.0 — Autonomous Hardware Isolation & Full-Screen Edition
+ * • سيطرة حصرية ومستقلة تماماً على قارئ RFID مع تفعيل EPC+TID عند الدخول واستعادة الحالة الأصلية عند الخروج
+ * • إخفاء شريط القائمة السفلي للتطبيق (Host Bottom Navigation) طوال فترة الجرد واستعادته تلقائياً
+ * • نافذة إعدادات متكاملة (EPC+TID / Power 5-33dBm / Session S0-S3 / Target / Q / RFLink)
+ * • تحييد إطار البداية المبتور (3008) + مطابقة مزدوجة O(1) + رادار تتبع صوتي وبصري (Geiger Locator)
  */
 class MiraInventoryProFragment : MiraBaseFragment() {
 
     companion object {
         private const val TAG = "MiraInventoryPro"
-        private const val PREFS_DRAFT = "MIRA_INV_PRO_DRAFT_V5"
+        private const val PREFS_DRAFT = "MIRA_INV_PRO_DRAFT_V6"
+        private const val KEY_EPC_TID_MODE = "inv_epc_tid_dual_mode"
 
         private const val KEYCODE_RFID_TRIGGER_1 = 139
         private const val KEYCODE_RFID_TRIGGER_2 = 280
@@ -224,8 +225,17 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         val errorMessage: String?
     )
 
+    private data class SavedHostReaderSnapshot(
+        val powerDbm: Int,
+        val session: Int,
+        val target: Int,
+        val qValue: Int,
+        val qMode: Int,
+        val rfLink: Int
+    )
+
     // ═══════════════════════════════════════════════════════════════════
-    //  Executors (Serialized SDK Thread + Single Background Worker)
+    //  Executors (Serialized Hardware Thread + Background Worker)
     // ═══════════════════════════════════════════════════════════════════
     private val sdkExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "MIRA-INV-SDK").apply {
@@ -249,7 +259,9 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     private val lastDraftSaveMs = AtomicLong(0L)
 
     @Volatile private var lastTriggerToggleMs: Long = 0L
+    @Volatile private var isInventoryOwnerActive: Boolean = false
     @Volatile private var denseSessionConfigured: Boolean = false
+    @Volatile private var savedHostSnapshot: SavedHostReaderSnapshot? = null
 
     // Radar state for locating missing items
     @Volatile private var radarTargetEpc: String = ""
@@ -266,6 +278,9 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     private var rfidListener: MiraIRFIDReader.OnTagReadListener? = null
     private var backPressedCallback: OnBackPressedCallback? = null
 
+    // Weak references to hidden host bottom navigation views (Zero Activity Leak)
+    private val hiddenHostNavViews = ArrayList<Pair<WeakReference<View>, Int>>()
+
     // O(1) Lookups
     private val catalogByCode = ConcurrentHashMap<String, CatalogJewelryItem>()
     private val allCatalogItems = ConcurrentHashMap<String, CatalogJewelryItem>()
@@ -277,7 +292,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     @Volatile private var auditStartedAtMs: Long = System.currentTimeMillis()
     @Volatile private var accumulatedElapsedMs: Long = 0L
     @Volatile private var currentScanSegmentStartMs: Long = 0L
-    @Volatile private var savedPowerBeforeAudit: Int = -1
 
     // ═══════════════════════════════════════════════════════════════════
     //  Reactive Compose UI States
@@ -290,7 +304,15 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     private var isFinalizingState by mutableStateOf(false)
     private var hasRfidHardwareState by mutableStateOf(true)
     private var isRfidReadyState by mutableStateOf(false)
+
+    // Controlled Reader Settings States
     private var activePowerDbmState by mutableIntStateOf(DEFAULT_INVENTORY_POWER_DBM)
+    private var epcTidDualModeState by mutableStateOf(true)
+    private var readerSessionState by mutableIntStateOf(1)
+    private var readerTargetState by mutableIntStateOf(0)
+    private var readerQValueState by mutableIntStateOf(4)
+    private var readerQModeState by mutableIntStateOf(1)
+    private var readerRfLinkState by mutableIntStateOf(0)
 
     private var expectedCountState by mutableIntStateOf(0)
     private var matchedCountState by mutableIntStateOf(0)
@@ -319,6 +341,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     private var radarRssiState by mutableIntStateOf(-95)
 
     // Dialogs
+    private var showAdvancedSettingsDialogState by mutableStateOf(false)
     private var selectedItemDetailState by mutableStateOf<AuditDisplayItem?>(null)
     private var approvedReportDialogState by mutableStateOf<ReconciledAuditReport?>(null)
     private var showResetConfirmDialogState by mutableStateOf(false)
@@ -342,9 +365,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         savedInstanceState: Bundle?
     ): View {
         val ctx = requireContext()
+        val appCtx = ctx.applicationContext
         val arabic = resolveIsArabic(ctx)
         isArabicUiState = arabic
-        activePowerDbmState = readControlledInventoryPower(ctx.applicationContext)
+        loadInventoryReaderPreferences(appCtx)
         val composeDir = if (arabic) LayoutDirection.Rtl else LayoutDirection.Ltr
 
         return ComposeView(ctx).apply {
@@ -373,14 +397,14 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         branchIdState = getActiveBranchId()
         branchNameState = branchesManager?.activeBranchDisplayName?.takeIf { it.isNotBlank() }
             ?: if (isArabicUiState) "المعرض الرئيسي" else "Main Branch"
-        activePowerDbmState = readControlledInventoryPower(appCtx)
+        loadInventoryReaderPreferences(appCtx)
 
         hasRfidHardwareState = runCatching { DeviceDetector.isRfidHardwareSupported() }.getOrDefault(true)
 
         setupRfidManager(appCtx)
         setupBackHandler()
 
-        // إقلاع فوري من الكاش المحلي (< 20ms) مع جلب تلقائي فقط إذا كان الكاش فارغاً تماماً
+        // إقلاع فوري من الكاش المحلي (< 20ms) مع جلب تلقائي فقط إذا كان الكاش فارغاً بالكامل
         loadCatalogFromLocalCache(checkDraftRestore = true, syncIfEmpty = true)
     }
 
@@ -388,6 +412,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         super.onResume()
         try {
             isArabicUiState = resolveIsArabic(context)
+            hideHostBottomNavigation()
+
             val newBranchId = getActiveBranchId()
             if (newBranchId != branchIdState && !isScanningState) {
                 branchIdState = newBranchId
@@ -395,8 +421,9 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     ?: if (isArabicUiState) "المعرض الرئيسي" else "Main Branch"
                 loadCatalogFromLocalCache(checkDraftRestore = false, syncIfEmpty = true)
             }
+
             (activity as? UHFMainActivity)?.setActiveInventoryFragment(this)
-            warmUpRfidReaderForInventory()
+            acquireExclusiveReaderOwnership()
             startLoops()
         } catch (e: Exception) {
             Log.e(TAG, "onResume error", e)
@@ -412,6 +439,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 scheduleDraftAutoSave(force = true)
             }
             stopLoops()
+            releaseExclusiveReaderOwnership(unregisterListener = false)
+            restoreHostBottomNavigation()
             (activity as? UHFMainActivity)?.setActiveInventoryFragment(null)
         } catch (e: Exception) {
             Log.e(TAG, "onPause error", e)
@@ -426,6 +455,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             }
             isScanningState = false
             stopLoops()
+            restoreHostBottomNavigation()
 
             backPressedCallback?.let {
                 it.isEnabled = false
@@ -433,38 +463,9 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             }
             backPressedCallback = null
 
-            rfidListener?.let { listener ->
-                rfidManager?.removeListener(listener)
-            }
-            rfidListener = null
+            releaseExclusiveReaderOwnership(unregisterListener = true)
             reconcileDirty.set(false)
             mainHandler.removeCallbacksAndMessages(null)
-
-            // تنفيذ تسلسلي آمن لأوامر إغلاق الهاردوير لمنع أي تصادم على منفذ UART
-            val manager = rfidManager
-            val wasDense = denseSessionConfigured
-            val restoreTarget = savedPowerBeforeAudit
-            denseSessionConfigured = false
-            savedPowerBeforeAudit = -1
-            val appCtx = getSafeAppContext()
-
-            if (!sdkExecutor.isShutdown) {
-                sdkExecutor.execute {
-                    runCatching { manager?.stopScan() }
-                    if (wasDense) {
-                        runCatching { manager?.clearDenseJewelrySession() }
-                    }
-                    if (restoreTarget > 0) {
-                        runCatching {
-                            if (appCtx != null) {
-                                MiraReaderSettings.getInstance(appCtx).powerDbm = restoreTarget
-                            }
-                            manager?.setPower(restoreTarget)
-                            BaseTabFragmentActivity.getSharedReader()?.setPower(restoreTarget)
-                        }
-                    }
-                }
-            }
         } catch (e: Exception) {
             Log.e(TAG, "onDestroyView error", e)
         }
@@ -478,67 +479,407 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //  Power Control Authority (12 / 27 dBm + Advanced Dialog)
+    //  Host Bottom Navigation Hiding & Restoration (Zero-Leak)
     // ═══════════════════════════════════════════════════════════════════
 
-    private fun readControlledInventoryPower(appCtx: Context): Int {
-        return try {
-            val settings = MiraReaderSettings.getInstance(appCtx)
-            val raw = settings.inventoryPowerDbm
-            if (raw > 0) raw else DEFAULT_INVENTORY_POWER_DBM
-        } catch (_: Exception) {
-            DEFAULT_INVENTORY_POWER_DBM
+    private fun hideHostBottomNavigation() {
+        val act = activity ?: return
+        if (hiddenHostNavViews.isNotEmpty()) {
+            for ((ref, _) in hiddenHostNavViews) {
+                ref.get()?.visibility = View.GONE
+            }
+            return
+        }
+
+        // 1. محاولة استدعاء أي دالة مخصصة في UHFMainActivity إن وُجدت
+        runCatching {
+            val hideMethod = act.javaClass.methods.firstOrNull {
+                (it.name == "hideBottomNavigation" || it.name == "hideBottomNav") && it.parameterTypes.isEmpty()
+            }
+            hideMethod?.invoke(act)
+        }
+
+        // 2. البحث الآمن في شجرة واجهة الـ Activity خارج حاوية شاشة الجرد
+        val contentRoot = act.findViewById<ViewGroup>(android.R.id.content) ?: return
+        val ownFragmentRoot = view
+        collectAndHideNavViews(contentRoot, ownFragmentRoot)
+    }
+
+    private fun collectAndHideNavViews(node: View, ownFragmentRoot: View?) {
+        if (ownFragmentRoot != null && (node === ownFragmentRoot || isDescendantOf(node, ownFragmentRoot))) {
+            return
+        }
+
+        val className = node.javaClass.name
+        val resName = runCatching {
+            if (node.id != View.NO_ID) node.resources.getResourceEntryName(node.id).lowercase(Locale.US) else ""
+        }.getOrDefault("")
+
+        val isBottomNavWidget = className.contains("BottomNavigationView") ||
+            className.contains("NavigationBarView") ||
+            resName == "bottom_nav" ||
+            resName == "bottom_navigation" ||
+            resName == "bottom_navigation_view" ||
+            resName == "nav_view" ||
+            resName == "bottom_bar" ||
+            resName == "bottombar" ||
+            resName == "tab_bar"
+
+        if (isBottomNavWidget && node.visibility != View.GONE) {
+            hiddenHostNavViews.add(WeakReference(node) to node.visibility)
+            node.visibility = View.GONE
+            return
+        }
+
+        if (node is ViewGroup) {
+            for (i in 0 until node.childCount) {
+                collectAndHideNavViews(node.getChildAt(i), ownFragmentRoot)
+            }
         }
     }
 
-    private fun applyControlledPowerToHardware(newPower: Int, persistAsInventoryAuthority: Boolean) {
-        val clamped = newPower.coerceIn(5, 33)
-        activePowerDbmState = clamped
-        val appCtx = getSafeAppContext() ?: return
+    private fun isDescendantOf(child: View, ancestor: View): Boolean {
+        var parent = child.parent
+        while (parent is View) {
+            if (parent === ancestor) return true
+            parent = parent.parent
+        }
+        return false
+    }
 
-        try {
-            val settings = MiraReaderSettings.getInstance(appCtx)
-            if (savedPowerBeforeAudit <= 0) {
-                savedPowerBeforeAudit = settings.inventoryPowerDbm.takeIf { it > 0 }
-                    ?: settings.powerDbm.takeIf { it > 0 }
-                    ?: clamped
+    private fun restoreHostBottomNavigation() {
+        val act = activity
+        if (act != null) {
+            runCatching {
+                val showMethod = act.javaClass.methods.firstOrNull {
+                    (it.name == "showBottomNavigation" || it.name == "showBottomNav") && it.parameterTypes.isEmpty()
+                }
+                showMethod?.invoke(act)
             }
-            if (persistAsInventoryAuthority) {
-                settings.inventoryPowerDbm = clamped
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "applyControlledPowerToHardware warning: ${e.message}")
         }
 
-        if (!sdkExecutor.isShutdown) {
+        for ((ref, originalVis) in hiddenHostNavViews) {
+            ref.get()?.visibility = originalVis
+        }
+        hiddenHostNavViews.clear()
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  Exclusive Reader Ownership & Independent RF Configuration
+    // ═══════════════════════════════════════════════════════════════════
+
+    private fun loadInventoryReaderPreferences(appCtx: Context) {
+        try {
+            val settings = MiraReaderSettings.getInstance(appCtx)
+            activePowerDbmState = settings.inventoryPowerDbm.takeIf { it > 0 } ?: DEFAULT_INVENTORY_POWER_DBM
+            readerSessionState = settings.session.coerceIn(0, 3)
+            readerTargetState = settings.target.coerceIn(0, 1)
+            readerQValueState = settings.qValue.coerceIn(0, 15)
+            readerQModeState = settings.qMode.coerceIn(0, 1)
+            readerRfLinkState = settings.rfLink.coerceAtLeast(0)
+
+            val prefs = appCtx.getSharedPreferences(PREFS_DRAFT, Context.MODE_PRIVATE)
+            epcTidDualModeState = prefs.getBoolean(KEY_EPC_TID_MODE, true)
+        } catch (e: Exception) {
+            Log.w(TAG, "loadInventoryReaderPreferences warning: ${e.message}")
+        }
+    }
+
+    private fun acquireExclusiveReaderOwnership() {
+        isInventoryOwnerActive = true
+        if (!hasRfidHardwareState) return
+        val manager = rfidManager ?: return
+        val appCtx = getSafeAppContext() ?: return
+
+        loadInventoryReaderPreferences(appCtx)
+        val targetPower = activePowerDbmState
+        val targetEpcTid = epcTidDualModeState
+        val targetSession = readerSessionState
+        val targetTarget = readerTargetState
+        val targetQVal = readerQValueState
+        val targetQMode = readerQModeState
+        val targetRfLink = readerRfLinkState
+
+        manager.ensureReady(object : RFIDManager.ReadyCallback {
+            override fun onReady(reader: MiraIRFIDReader) {
+                safeRun { isRfidReadyState = true }
+                if (sdkExecutor.isShutdown) return
+
+                sdkExecutor.execute {
+                    runCatching {
+                        // 1. إيقاف أي مسح عالق من شاشة سابقة فوراً
+                        if (manager.isScanning) {
+                            runCatching { manager.stopScan() }
+                        }
+
+                        // 2. حفظ إعدادات القارئ السابقة مرة واحدة لاستعادتها عند الخروج
+                        val settings = MiraReaderSettings.getInstance(appCtx)
+                        if (savedHostSnapshot == null) {
+                            savedHostSnapshot = SavedHostReaderSnapshot(
+                                powerDbm = settings.powerDbm.takeIf { it > 0 } ?: targetPower,
+                                session = settings.session,
+                                target = settings.target,
+                                qValue = settings.qValue,
+                                qMode = settings.qMode,
+                                rfLink = settings.rfLink
+                            )
+                        }
+
+                        // 3. تطبيق إعدادات الجرد الحصرية على القارئ
+                        settings.session = targetSession
+                        settings.target = targetTarget
+                        settings.qValue = targetQVal
+                        settings.qMode = targetQMode
+                        settings.rfLink = targetRfLink
+
+                        manager.configureDenseJewelrySession()
+                        denseSessionConfigured = true
+
+                        applyHardwareParametersInternal(
+                            manager = manager,
+                            powerDbm = targetPower,
+                            epcTidDual = targetEpcTid,
+                            session = targetSession,
+                            target = targetTarget,
+                            qValue = targetQVal,
+                            qMode = targetQMode,
+                            rfLink = targetRfLink
+                        )
+                    }
+                }
+            }
+
+            override fun onError(reason: String) {
+                Log.w(TAG, "acquireExclusiveReaderOwnership warning: $reason")
+            }
+        })
+    }
+
+    private fun releaseExclusiveReaderOwnership(unregisterListener: Boolean) {
+        isInventoryOwnerActive = false
+        val manager = rfidManager
+        val listener = rfidListener
+        if (unregisterListener && listener != null) {
+            manager?.removeListener(listener)
+            rfidListener = null
+        }
+
+        val wasDense = denseSessionConfigured
+        val snapshot = savedHostSnapshot
+        denseSessionConfigured = false
+        savedHostSnapshot = null
+        val appCtx = getSafeAppContext()
+
+        if (manager != null && !sdkExecutor.isShutdown) {
             sdkExecutor.execute {
                 runCatching {
-                    if (!denseSessionConfigured) {
-                        rfidManager?.configureDenseJewelrySession()
-                        denseSessionConfigured = true
+                    if (manager.isScanning) {
+                        runCatching { manager.stopScan() }
                     }
-                    rfidManager?.setPower(clamped)
-                    BaseTabFragmentActivity.getSharedReader()?.setPower(clamped)
+                    if (wasDense) {
+                        runCatching { manager.clearDenseJewelrySession() }
+                    }
+                    // إعادة القارئ لوضع EPC القياسي
+                    invokeHardwareMethodOnTargets(
+                        listOfNotNull(manager, BaseTabFragmentActivity.getSharedReader()),
+                        listOf("setEPCMode", "disableEpcAndTid", "setSingleEpcMode")
+                    )
+                    if (snapshot != null) {
+                        if (appCtx != null) {
+                            val s = MiraReaderSettings.getInstance(appCtx)
+                            s.powerDbm = snapshot.powerDbm
+                            s.session = snapshot.session
+                            s.target = snapshot.target
+                            s.qValue = snapshot.qValue
+                            s.qMode = snapshot.qMode
+                            s.rfLink = snapshot.rfLink
+                        }
+                        manager.setPower(snapshot.powerDbm)
+                        BaseTabFragmentActivity.getSharedReader()?.setPower(snapshot.powerDbm)
+                    }
                 }
             }
         }
     }
 
-    private fun openInventoryPowerDialog() {
-        val dialogCtx = activity ?: return
-        val currentControlledPower = readControlledInventoryPower(dialogCtx.applicationContext)
-        activePowerDbmState = currentControlledPower
+    private fun applyAndPersistInventorySettings(
+        newPower: Int,
+        epcTidDual: Boolean,
+        session: Int,
+        target: Int,
+        qValue: Int,
+        qMode: Int,
+        rfLink: Int
+    ) {
+        val clampedPower = newPower.coerceIn(5, 33)
+        val clampedSession = session.coerceIn(0, 3)
+        val clampedTarget = target.coerceIn(0, 1)
+        val clampedQ = qValue.coerceIn(0, 15)
+        val clampedQMode = qMode.coerceIn(0, 1)
+        val clampedRfLink = rfLink.coerceAtLeast(0)
 
-        PosPowerSettingsDialog.show(dialogCtx, isArabicUiState) { selectedPower ->
-            applyControlledPowerToHardware(
-                newPower = selectedPower,
-                persistAsInventoryAuthority = true
+        activePowerDbmState = clampedPower
+        epcTidDualModeState = epcTidDual
+        readerSessionState = clampedSession
+        readerTargetState = clampedTarget
+        readerQValueState = clampedQ
+        readerQModeState = clampedQMode
+        readerRfLinkState = clampedRfLink
+
+        val appCtx = getSafeAppContext() ?: return
+        try {
+            val settings = MiraReaderSettings.getInstance(appCtx)
+            settings.inventoryPowerDbm = clampedPower
+            settings.session = clampedSession
+            settings.target = clampedTarget
+            settings.qValue = clampedQ
+            settings.qMode = clampedQMode
+            settings.rfLink = clampedRfLink
+
+            appCtx.getSharedPreferences(PREFS_DRAFT, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_EPC_TID_MODE, epcTidDual)
+                .apply()
+        } catch (e: Exception) {
+            Log.w(TAG, "applyAndPersistInventorySettings warning: ${e.message}")
+        }
+
+        val manager = rfidManager ?: return
+        if (!sdkExecutor.isShutdown) {
+            sdkExecutor.execute {
+                runCatching {
+                    val wasRunning = manager.isScanning
+                    if (wasRunning) {
+                        runCatching { manager.stopScan() }
+                    }
+                    if (!denseSessionConfigured) {
+                        manager.configureDenseJewelrySession()
+                        denseSessionConfigured = true
+                    }
+                    applyHardwareParametersInternal(
+                        manager = manager,
+                        powerDbm = clampedPower,
+                        epcTidDual = epcTidDual,
+                        session = clampedSession,
+                        target = clampedTarget,
+                        qValue = clampedQ,
+                        qMode = clampedQMode,
+                        rfLink = clampedRfLink
+                    )
+                    if (wasRunning && isScanningState) {
+                        manager.startScan(object : RFIDManager.ReadyCallback {
+                            override fun onReady(reader: MiraIRFIDReader) {}
+                            override fun onError(reason: String) {}
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applyHardwareParametersInternal(
+        manager: RFIDManager,
+        powerDbm: Int,
+        epcTidDual: Boolean,
+        session: Int,
+        target: Int,
+        qValue: Int,
+        qMode: Int,
+        rfLink: Int
+    ) {
+        val shared = BaseTabFragmentActivity.getSharedReader()
+        val targets = listOfNotNull(manager, shared)
+
+        manager.setPower(powerDbm)
+        shared?.setPower(powerDbm)
+
+        // تفعيل أو تعطيل قراءة EPC + TID المزدوجة على شريحة UHF
+        if (epcTidDual) {
+            invokeHardwareMethodOnTargets(
+                targets,
+                listOf("setEPCAndTIDMode", "enableEpcAndTid", "setDualBankMode", "setEpcTidMode")
             )
+            invokeHardwareBooleanMethodOnTargets(
+                targets,
+                listOf("setEpcTidMode", "setReadTid", "enableTid"),
+                true
+            )
+        } else {
+            invokeHardwareMethodOnTargets(
+                targets,
+                listOf("setEPCMode", "disableEpcAndTid", "setSingleEpcMode")
+            )
+            invokeHardwareBooleanMethodOnTargets(
+                targets,
+                listOf("setEpcTidMode", "setReadTid", "enableTid"),
+                false
+            )
+        }
+
+        // تطبيق معاملات Gen2 (Session / Target / Q / RFLink)
+        invokeHardwareIntMethodOnTargets(targets, listOf("setSession"), session)
+        invokeHardwareIntMethodOnTargets(targets, listOf("setTarget"), target)
+        invokeHardwareIntMethodOnTargets(targets, listOf("setQValue", "setQ"), qValue)
+        invokeHardwareIntMethodOnTargets(targets, listOf("setQMode"), qMode)
+        invokeHardwareIntMethodOnTargets(targets, listOf("setRFLink", "setRfLink"), rfLink)
+        invokeHardwareMethodOnTargets(targets, listOf("applySettings", "applyReaderSettings"))
+    }
+
+    private fun invokeHardwareMethodOnTargets(targets: List<Any>, methodNames: List<String>) {
+        for (target in targets) {
+            for (name in methodNames) {
+                try {
+                    val m = target.javaClass.methods.firstOrNull {
+                        it.name == name && it.parameterTypes.isEmpty()
+                    }
+                    if (m != null) {
+                        m.invoke(target)
+                        break
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun invokeHardwareBooleanMethodOnTargets(targets: List<Any>, methodNames: List<String>, value: Boolean) {
+        for (target in targets) {
+            for (name in methodNames) {
+                try {
+                    val m = target.javaClass.methods.firstOrNull {
+                        it.name == name && it.parameterTypes.size == 1 &&
+                            (it.parameterTypes[0] == Boolean::class.javaPrimitiveType || it.parameterTypes[0] == Boolean::class.java)
+                    }
+                    if (m != null) {
+                        m.invoke(target, value)
+                        break
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun invokeHardwareIntMethodOnTargets(targets: List<Any>, methodNames: List<String>, value: Int) {
+        for (target in targets) {
+            for (name in methodNames) {
+                try {
+                    val m = target.javaClass.methods.firstOrNull {
+                        it.name == name && it.parameterTypes.size == 1 &&
+                            (it.parameterTypes[0] == Int::class.javaPrimitiveType || it.parameterTypes[0] == Int::class.java)
+                    }
+                    if (m != null) {
+                        m.invoke(target, value)
+                        break
+                    }
+                } catch (_: Exception) {
+                }
+            }
         }
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //  RFID Reader Setup & Hardware Trigger
+    //  RFID Listener Setup & Hardware Trigger
     // ═══════════════════════════════════════════════════════════════════
 
     private fun setupRfidManager(appCtx: Context) {
@@ -547,28 +888,36 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             isRfidReadyState = manager.isReady
             val listener = object : MiraIRFIDReader.OnTagReadListener {
                 override fun onTagRead(epc: String, rssi: Int) {
-                    if (isScanningState && !isFinalizingState) {
+                    if (isInventoryOwnerActive && isScanningState && !isFinalizingState) {
                         onTagScanned(epc, rssi)
                     }
                 }
 
                 override fun onScanStarted() {
-                    safeRun { isScanningState = true }
+                    if (isInventoryOwnerActive) {
+                        safeRun { isScanningState = true }
+                    }
                 }
 
                 override fun onScanStopped() {
-                    safeRun {
-                        isScanningState = false
-                        requestRecomputeImmediate(sortItems = true)
+                    if (isInventoryOwnerActive) {
+                        safeRun {
+                            isScanningState = false
+                            requestRecomputeImmediate(sortItems = true)
+                        }
                     }
                 }
 
                 override fun onConnectionChanged(connected: Boolean) {
-                    safeRun { isRfidReadyState = connected }
+                    if (isInventoryOwnerActive) {
+                        safeRun { isRfidReadyState = connected }
+                    }
                 }
 
                 override fun onError(error: String) {
-                    Log.e(TAG, "RFID Error: $error")
+                    if (isInventoryOwnerActive) {
+                        Log.e(TAG, "RFID Error: $error")
+                    }
                 }
             }
             rfidListener = listener
@@ -576,29 +925,9 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         }
     }
 
-    private fun warmUpRfidReaderForInventory() {
-        if (!hasRfidHardwareState) return
-        val manager = rfidManager ?: return
-        val appCtx = getSafeAppContext() ?: return
-
-        try {
-            val controlledPower = readControlledInventoryPower(appCtx)
-            manager.ensureReady(object : RFIDManager.ReadyCallback {
-                override fun onReady(reader: MiraIRFIDReader) {
-                    safeRun { isRfidReadyState = true }
-                    applyControlledPowerToHardware(controlledPower, persistAsInventoryAuthority = false)
-                }
-
-                override fun onError(reason: String) {
-                    Log.w(TAG, "warmUpRfidReader warning: $reason")
-                }
-            })
-        } catch (e: Exception) {
-            Log.e(TAG, "warmUpRfidReaderForInventory error", e)
-        }
-    }
-
     override fun myOnKeyDwon(keyCode: Int, event: KeyEvent): Boolean {
+        if (!isInventoryOwnerActive) return false
+
         val isTrigger = keyCode == KEYCODE_RFID_TRIGGER_1 ||
             keyCode == KEYCODE_RFID_TRIGGER_2 ||
             keyCode == KEYCODE_RFID_TRIGGER_3 ||
@@ -607,7 +936,9 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         if (!isTrigger) return false
 
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-            if (approvedReportDialogState != null || isFinalizingState) return false
+            if (approvedReportDialogState != null || showAdvancedSettingsDialogState || isFinalizingState) {
+                return false
+            }
             val now = System.currentTimeMillis()
             if (now - lastTriggerToggleMs < TRIGGER_DEBOUNCE_MS) return true
             lastTriggerToggleMs = now
@@ -624,28 +955,43 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
     private fun startInventoryScan() {
         val manager = rfidManager ?: return
-        if (isScanningState || isFinalizingState || sdkExecutor.isShutdown) return
+        if (!isInventoryOwnerActive || isScanningState || isFinalizingState || sdkExecutor.isShutdown) return
 
         val appCtx = getSafeAppContext()
-        val controlledPower = if (appCtx != null) {
-            readControlledInventoryPower(appCtx)
-        } else {
-            activePowerDbmState
+        if (appCtx != null) {
+            loadInventoryReaderPreferences(appCtx)
         }
+        val controlledPower = activePowerDbmState
+        val controlledEpcTid = epcTidDualModeState
+        val controlledSession = readerSessionState
+        val controlledTarget = readerTargetState
+        val controlledQVal = readerQValueState
+        val controlledQMode = readerQModeState
+        val controlledRfLink = readerRfLinkState
 
         currentScanSegmentStartMs = System.currentTimeMillis()
         isScanningState = true
-        activePowerDbmState = controlledPower
 
         sdkExecutor.execute {
             try {
+                if (manager.isScanning) {
+                    runCatching { manager.stopScan() }
+                }
                 if (!denseSessionConfigured) {
                     manager.configureDenseJewelrySession()
                     denseSessionConfigured = true
                 }
-                if (manager.isScanning) {
-                    runCatching { manager.stopScan() }
-                }
+                applyHardwareParametersInternal(
+                    manager = manager,
+                    powerDbm = controlledPower,
+                    epcTidDual = controlledEpcTid,
+                    session = controlledSession,
+                    target = controlledTarget,
+                    qValue = controlledQVal,
+                    qMode = controlledQMode,
+                    rfLink = controlledRfLink
+                )
+
                 manager.startScan(object : RFIDManager.ReadyCallback {
                     override fun onReady(reader: MiraIRFIDReader) {
                         safeRun {
@@ -712,7 +1058,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     private fun normalizeHexIdentifier(raw: String): String {
         val trimmed = raw.trim().uppercase(Locale.US)
         if (trimmed.isEmpty()) return ""
-        // الحفاظ على الأرقام التسلسلية والباركود كما هي، وتنظيف رموز Hex من الفواصل فقط
         return if (trimmed.contains(":") || trimmed.contains(" ")) {
             trimmed.replace(HEX_CLEAN_REGEX, "")
         } else {
@@ -748,7 +1093,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         var tidPart = ""
         var parsedRssi = rssi
 
-        // دعم الصيغ المركبة: EPC|TID|RSSI أو EPC|RSSI أو EPC:...,TID:...
         if (epcPart.contains("|")) {
             val parts = epcPart.split("|")
             epcPart = parts[0].trim()
@@ -789,7 +1133,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         val now = System.currentTimeMillis()
         readsInLastSecond.incrementAndGet()
 
-        // فحص وضع الرادار لتتبع قطعة مفقودة محددة (EPC أو TID)
         if (radarTargetEpc.isNotEmpty() || radarTargetTid.isNotEmpty()) {
             val epcHit = radarTargetEpc.isNotEmpty() && cleanEpc.isNotEmpty() && radarTargetEpc == cleanEpc
             val tidHit = radarTargetTid.isNotEmpty() && (
@@ -807,7 +1150,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         val canonicalKey: String = if (catalogItem != null) {
             buildCanonicalItemKey(catalogItem)
         } else {
-            // منع ازدواجية الشرائح غير المسجلة إذا قُرئت بـ TID أولاً ثم بـ EPC لاحقاً
             val existingAlias = (if (cleanEpc.isNotEmpty()) unregisteredAliasMap[cleanEpc] else null)
                 ?: (if (cleanTid.isNotEmpty()) unregisteredAliasMap[cleanTid] else null)
                 ?: (if (cleanTid.length >= 24) unregisteredAliasMap[cleanTid.substring(0, 24)] else null)
@@ -1009,7 +1351,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 val cache = MiraLocalItemCache.getInstance(appCtx)
                 val mergedByKey = LinkedHashMap<String, CatalogJewelryItem>()
 
-                // الاحتفاظ بالبيانات المحلية أولاً لضمان عدم ضياع أي قطعة
                 for (item in extractBranchItemsFromCache(cache, targetBranchId)) {
                     val k = buildCanonicalItemKey(item)
                     if (k.isNotEmpty()) mergedByKey[k] = item
@@ -1709,7 +2050,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 unregisteredItems = unregList
             )
 
-            // حفظ نسخة PDF في الأرشيف المحلي باستخدام ApplicationContext فقط (Zero Activity Leak)
             if (appCtx != null) {
                 runCatching { generateDetailedPdfFile(appCtx, report) }
             }
@@ -2127,7 +2467,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             appendLine("التاريخ والوقت : ${dateFmt.format(Date(report.approvedAtMs))}")
             appendLine("الفرع / الموقع : ${report.branchName} (#${report.branchId})")
             appendLine("قوة الإرسال    : ${activePowerDbmState} dBm")
-            appendLine("آلية المطابقة  : EPC + TID معاً")
+            appendLine("آلية المطابقة  : ${if (epcTidDualModeState) "EPC + TID معاً" else "EPC فقط"}")
             appendLine("──────────────────────────────────────")
             appendLine("📌 الملخص التنفيذي:")
             appendLine("• إجمالي قطع السيرفر   : ${report.expectedCount} قطعة (${String.format(Locale.US, "%.2f", report.expectedWeight)} g)")
@@ -2615,6 +2955,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     private fun handleBackNavigation() {
+        if (showAdvancedSettingsDialogState) {
+            showAdvancedSettingsDialogState = false
+            return
+        }
         if (selectedItemDetailState != null) {
             selectedItemDetailState = null
             return
@@ -2636,6 +2980,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
     private fun navigateAway() {
         stopInventoryScan()
+        restoreHostBottomNavigation()
         val act = activity as? UHFMainActivity ?: return
         act.navigationManager?.goToDashboard()
         act.syncCurrentFragment()
@@ -2691,9 +3036,18 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     branchId = branchIdState,
                     branchName = branchNameState,
                     powerDbm = activePowerDbmState,
+                    epcTidDual = epcTidDualModeState,
                     isSyncing = isSyncingCatalogState,
                     onQuickPowerSelect = { dbm ->
-                        applyControlledPowerToHardware(dbm, persistAsInventoryAuthority = true)
+                        applyAndPersistInventorySettings(
+                            newPower = dbm,
+                            epcTidDual = epcTidDualModeState,
+                            session = readerSessionState,
+                            target = readerTargetState,
+                            qValue = readerQValueState,
+                            qMode = readerQModeState,
+                            rfLink = readerRfLinkState
+                        )
                     },
                     onSyncClick = { syncBranchCatalogWithServer(silent = false) },
                     onRefreshClick = {
@@ -2808,9 +3162,33 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     onToggleScanClick = {
                         if (isScanningState) stopInventoryScan() else startInventoryScan()
                     },
-                    onPowerSettingsClick = { openInventoryPowerDialog() }
+                    onPowerSettingsClick = { showAdvancedSettingsDialogState = true }
                 )
             }
+        }
+
+        // نافذة الإعدادات المتكاملة الخاصة بشاشة الجرد
+        if (showAdvancedSettingsDialogState) {
+            InventoryAdvancedSettingsDialog(
+                isArabic = isAr,
+                composeDir = composeDir,
+                currentPower = activePowerDbmState,
+                currentEpcTid = epcTidDualModeState,
+                currentSession = readerSessionState,
+                currentTarget = readerTargetState,
+                currentQValue = readerQValueState,
+                currentQMode = readerQModeState,
+                currentRfLink = readerRfLinkState,
+                onApply = { pwr, epcTid, sess, tgt, qVal, qMod, link ->
+                    showAdvancedSettingsDialogState = false
+                    applyAndPersistInventorySettings(pwr, epcTid, sess, tgt, qVal, qMod, link)
+                    showToast(
+                        if (isAr) "✅ تم تطبيق إعدادات الجرد (${pwr}dBm • ${if (epcTid) "EPC+TID" else "EPC"} • S$sess)"
+                        else "✅ Inventory RF applied (${pwr}dBm • ${if (epcTid) "EPC+TID" else "EPC"} • S$sess)"
+                    )
+                },
+                onDismiss = { showAdvancedSettingsDialogState = false }
+            )
         }
 
         selectedItemDetailState?.let { item ->
@@ -2964,11 +3342,362 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     @Composable
+    private fun InventoryAdvancedSettingsDialog(
+        isArabic: Boolean,
+        composeDir: LayoutDirection,
+        currentPower: Int,
+        currentEpcTid: Boolean,
+        currentSession: Int,
+        currentTarget: Int,
+        currentQValue: Int,
+        currentQMode: Int,
+        currentRfLink: Int,
+        onApply: (Int, Boolean, Int, Int, Int, Int, Int) -> Unit,
+        onDismiss: () -> Unit
+    ) {
+        val colors = MiraTheme.colors
+        var power by remember { mutableIntStateOf(currentPower) }
+        var epcTid by remember { mutableStateOf(currentEpcTid) }
+        var session by remember { mutableIntStateOf(currentSession) }
+        var target by remember { mutableIntStateOf(currentTarget) }
+        var qValue by remember { mutableIntStateOf(currentQValue) }
+        var qMode by remember { mutableIntStateOf(currentQMode) }
+        var rfLink by remember { mutableIntStateOf(currentRfLink) }
+
+        val rfLinkLabels = remember {
+            MiraReaderSettings.RFLINK_LABELS.takeIf { it.isNotEmpty() }
+                ?: arrayOf("Profile 0", "Profile 1", "Profile 2", "Profile 3")
+        }
+
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            CompositionLocalProvider(LocalLayoutDirection provides composeDir) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    shape = RoundedCornerShape(22.dp),
+                    colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
+                    border = BorderStroke(1.5.dp, colors.goldPrimary.copy(alpha = 0.45f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (isArabic) "⚙️ إعدادات القارئ المستقلة للجرد" else "⚙️ Exclusive Inventory RF Settings",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = colors.goldPrimary
+                            )
+                            IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
+                                Icon(Icons.Rounded.Close, contentDescription = null, tint = colors.textSecondary)
+                            }
+                        }
+
+                        // 1. وضع القراءة (EPC + TID vs EPC Only)
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = colors.backgroundTop.copy(alpha = 0.6f),
+                            border = BorderStroke(1.dp, colors.goldPrimary.copy(alpha = 0.25f))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (isArabic) "قراءة مزدوجة EPC + TID" else "Dual-Bank EPC + TID Mode",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp,
+                                        color = colors.textPrimary
+                                    )
+                                    Text(
+                                        text = if (isArabic) "منع التزييف ومطابقة الشريحة حتى لو بُتر الـ EPC"
+                                        else "Anti-clone verification & fallback TID matching",
+                                        fontSize = 11.sp,
+                                        color = colors.textSecondary
+                                    )
+                                }
+                                Switch(
+                                    checked = epcTid,
+                                    onCheckedChange = { epcTid = it },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = Color(0xFF0A0F1D),
+                                        checkedTrackColor = colors.goldPrimary
+                                    )
+                                )
+                            }
+                        }
+
+                        // 2. قدرة الإرسال (TX Power 5 - 33 dBm)
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = if (isArabic) "قدرة الهوائي (TX Power)" else "Antenna TX Power",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = colors.textPrimary
+                                )
+                                Text(
+                                    text = "$power dBm",
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 13.sp,
+                                    color = colors.goldPrimary
+                                )
+                            }
+                            Slider(
+                                value = power.toFloat(),
+                                onValueChange = { power = it.roundToInt().coerceIn(5, 33) },
+                                valueRange = 5f..33f,
+                                steps = 27,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = colors.goldPrimary,
+                                    activeTrackColor = colors.goldPrimary
+                                )
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(12 to "فاترينة 12", 20 to "طاولة 20", 27 to "معرض 27", 30 to "أقصى 30").forEach { (db, lbl) ->
+                                    val sel = power == db
+                                    Surface(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable { power = db },
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (sel) colors.goldPrimary else colors.backgroundTop.copy(alpha = 0.6f),
+                                        border = BorderStroke(1.dp, if (sel) colors.goldPrimary else colors.textSecondary.copy(alpha = 0.25f))
+                                    ) {
+                                        Text(
+                                            text = if (isArabic) lbl else "${db}dBm",
+                                            modifier = Modifier.padding(vertical = 6.dp),
+                                            textAlign = TextAlign.Center,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (sel) Color(0xFF0A0F1D) else colors.textSecondary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3. Gen2 Session (S0 - S3) & Target (A / B)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1.3f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "Gen2 Session",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    color = colors.textSecondary
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    (0..3).forEach { sIdx ->
+                                        val sel = session == sIdx
+                                        Surface(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clickable { session = sIdx },
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = if (sel) colors.goldPrimary else colors.backgroundTop.copy(alpha = 0.6f)
+                                        ) {
+                                            Text(
+                                                text = "S$sIdx",
+                                                modifier = Modifier.padding(vertical = 7.dp),
+                                                textAlign = TextAlign.Center,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (sel) Color(0xFF0A0F1D) else colors.textPrimary
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            Column(modifier = Modifier.weight(0.7f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "Target",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    color = colors.textSecondary
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    listOf(0 to "A", 1 to "B").forEach { (tIdx, tLbl) ->
+                                        val sel = target == tIdx
+                                        Surface(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clickable { target = tIdx },
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = if (sel) colors.goldPrimary else colors.backgroundTop.copy(alpha = 0.6f)
+                                        ) {
+                                            Text(
+                                                text = tLbl,
+                                                modifier = Modifier.padding(vertical = 7.dp),
+                                                textAlign = TextAlign.Center,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (sel) Color(0xFF0A0F1D) else colors.textPrimary
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 4. Q-Mode & Q-Value
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (isArabic) "معامل التكدس (Q-Value): $qValue" else "Anti-Collision Q-Value: $qValue",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    color = colors.textPrimary
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    listOf(0 to (if (isArabic) "ثابت" else "Fixed"), 1 to (if (isArabic) "ديناميكي" else "Dynamic")).forEach { (mIdx, mLbl) ->
+                                        val sel = qMode == mIdx
+                                        Surface(
+                                            modifier = Modifier.clickable { qMode = mIdx },
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = if (sel) Color(0xFF10B981) else colors.backgroundTop.copy(alpha = 0.6f)
+                                        ) {
+                                            Text(
+                                                text = mLbl,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (sel) Color.White else colors.textSecondary
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            Slider(
+                                value = qValue.toFloat(),
+                                onValueChange = { qValue = it.roundToInt().coerceIn(0, 15) },
+                                valueRange = 0f..15f,
+                                steps = 14,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Color(0xFF10B981),
+                                    activeTrackColor = Color(0xFF10B981)
+                                )
+                            )
+                        }
+
+                        // 5. RF Link Profile
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "RF Link Profile",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = colors.textSecondary
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                rfLinkLabels.forEachIndexed { idx, label ->
+                                    val sel = rfLink == idx
+                                    Surface(
+                                        modifier = Modifier.clickable { rfLink = idx },
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (sel) colors.goldPrimary else colors.backgroundTop.copy(alpha = 0.6f),
+                                        border = BorderStroke(1.dp, if (sel) colors.goldPrimary else colors.textSecondary.copy(alpha = 0.25f))
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (sel) Color(0xFF0A0F1D) else colors.textPrimary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(4.dp))
+
+                        // أزرار الحفظ والاستعادة الافتراضية
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    power = 27
+                                    epcTid = true
+                                    session = 1
+                                    target = 0
+                                    qValue = 4
+                                    qMode = 1
+                                    rfLink = 0
+                                },
+                                modifier = Modifier.weight(0.9f)
+                            ) {
+                                Text(
+                                    text = if (isArabic) "افتراضي" else "Default",
+                                    fontSize = 12.sp,
+                                    color = colors.textPrimary
+                                )
+                            }
+
+                            Button(
+                                onClick = { onApply(power, epcTid, session, target, qValue, qMode, rfLink) },
+                                modifier = Modifier.weight(1.3f),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = colors.goldPrimary,
+                                    contentColor = Color(0xFF0A0F1D)
+                                )
+                            ) {
+                                Text(
+                                    text = if (isArabic) "تطبيق وحفظ" else "Apply & Save",
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 13.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
     private fun InventoryTopHeader(
         isArabic: Boolean,
         branchId: Int,
         branchName: String,
         powerDbm: Int,
+        epcTidDual: Boolean,
         isSyncing: Boolean,
         onQuickPowerSelect: (Int) -> Unit,
         onSyncClick: () -> Unit,
@@ -3006,8 +3735,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (isArabic) "فرع #$branchId • $branchName"
-                    else "Branch #$branchId • $branchName",
+                    text = if (isArabic) "فرع #$branchId • $branchName • ${if (epcTidDual) "EPC+TID" else "EPC"}"
+                    else "Branch #$branchId • $branchName • ${if (epcTidDual) "EPC+TID" else "EPC"}",
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.textSecondary,
                     maxLines = 1,
@@ -4271,38 +5000,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     fun showInventoryScannerSettings() {
-        openInventoryPowerDialog()
+        showAdvancedSettingsDialogState = true
     }
 
     fun showInventorySessionSettings() {
-        try {
-            val appCtx = getSafeAppContext() ?: return
-            val s = MiraReaderSettings.getInstance(appCtx)
-            val rfLinkLabel = MiraReaderSettings.RFLINK_LABELS.getOrNull(s.rfLink) ?: "?"
-            val currentPower = readControlledInventoryPower(appCtx)
-            val summary = if (isArabicUiState) {
-                buildString {
-                    appendLine("📊 إعدادات جلسة المسح الحالية:")
-                    appendLine("• Session: S${s.session}   |   Target: ${if (s.target == 0) "A" else "B"}")
-                    appendLine("• Q: ${s.qValue} (${if (s.qMode == 0) "ثابت" else "ديناميكي"})")
-                    appendLine("• Miller: ${s.miller}   |   LinkFreq: ${s.linkFreq}")
-                    appendLine("• RFLink: $rfLinkLabel")
-                    append("• القدرة المعتمدة للجرد: $currentPower dBm")
-                }
-            } else {
-                buildString {
-                    appendLine("📊 Session Settings:")
-                    appendLine("• Session: S${s.session}   |   Target: ${if (s.target == 0) "A" else "B"}")
-                    appendLine("• Q: ${s.qValue} (${if (s.qMode == 0) "fixed" else "dynamic"})")
-                    appendLine("• Miller: ${s.miller}   |   LinkFreq: ${s.linkFreq}")
-                    appendLine("• RFLink: $rfLinkLabel")
-                    append("• Audit Power: $currentPower dBm")
-                }
-            }
-            showToast(summary)
-        } catch (e: Exception) {
-            Log.e(TAG, "showInventorySessionSettings error", e)
-            showToast(if (isArabicUiState) "⚠️ تعذر عرض إعدادات الجلسة" else "⚠️ Failed to show session settings")
-        }
+        showAdvancedSettingsDialogState = true
     }
 }
