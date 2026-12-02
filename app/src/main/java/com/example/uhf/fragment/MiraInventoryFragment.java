@@ -385,30 +385,31 @@ public class MiraInventoryFragment extends Fragment {
         }
 
         totalReads.incrementAndGet();
-        String key = cleanEpc.isEmpty() ? cleanTid : cleanEpc;
-        String known = knownCatalogMap.get(cleanEpc);
-        if (known == null && !cleanTid.isEmpty()) {
-            known = knownCatalogMap.get(cleanTid);
+        final String finalKey = cleanEpc.isEmpty() ? cleanTid : cleanEpc;
+        String foundTitle = knownCatalogMap.get(cleanEpc);
+        if (foundTitle == null && !cleanTid.isEmpty()) {
+            foundTitle = knownCatalogMap.get(cleanTid);
         }
+        final String finalKnown = foundTitle;
 
         synchronized (stateLock) {
-            InventoryTagEntry existing = tagIndexMap.get(key);
+            InventoryTagEntry existing = tagIndexMap.get(finalKey);
             if (existing != null) {
                 existing.count++;
                 if (rssiVal != 0) existing.rssi = rssiVal;
                 if (!cleanTid.isEmpty() && existing.tid.isEmpty()) existing.tid = cleanTid;
-                if (known != null && existing.knownTitle == null) existing.knownTitle = known;
+                if (finalKnown != null && existing.knownTitle == null) existing.knownTitle = finalKnown;
             } else {
                 InventoryTagEntry entry = new InventoryTagEntry(
-                        key,
-                        cleanEpc.isEmpty() ? key : cleanEpc,
+                        finalKey,
+                        cleanEpc.isEmpty() ? finalKey : cleanEpc,
                         cleanTid,
                         1,
                         rssiVal,
-                        known
+                        finalKnown
                 );
-                tagIndexMap.put(key, entry);
-                orderedTagKeys.add(key);
+                tagIndexMap.put(finalKey, entry);
+                orderedTagKeys.add(finalKey);
             }
         }
 
@@ -418,7 +419,7 @@ public class MiraInventoryFragment extends Fragment {
         mainHandler.post(() -> {
             if (!isAdded()) return;
             if (tvLastScan != null) {
-                String label = known != null ? (known + " (" + key + ")") : key;
+                String label = finalKnown != null ? (finalKnown + " (" + finalKey + ")") : finalKey;
                 tvLastScan.setText(label);
             }
             if (tvRssi != null) {
