@@ -54,7 +54,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -82,25 +81,23 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.lang.reflect.Method
 import java.text.SimpleDateFormat
-import java.util.Collections
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
  * MiraInventoryFragment — محرك الجرد الذكي (Kotlin + Jetpack Compose)
- * • مطابقة فورية O(1) في الذاكرة عبر EPC + TID + Serial دون تأخير شبكة
- * • تحكم مباشر بقوة إرسال القارئ (10 / 20 / 30 dBm) وقراءة EPC/TID/RSSI الحقيقية
- * • وضع الرادار الصوتي والبصري (Geiger Locator) لتتبع القطع المفقودة
- * • حفظ تلقائي لحظي للجلسة + تقرير طباعة ومشاركة يعمل 100% بدون إنترنت
+ * • مصدر حقيقة موحد ومزامنة آمنة بين خيط القارئ والخلفية والواجهة
+ * • تحديث مجدول للواجهة بدون تقطيع مع حفظ تلقائي واسترجاع صامت للمسودات
+ * • رادار تتبع صوتي وبصري (Geiger Locator) + طباعة آمنة لمرة واحدة وتنظيف WebView
  */
 class MiraInventoryFragment : Fragment() {
 
@@ -121,6 +118,8 @@ class MiraInventoryFragment : Fragment() {
         const val STATUS_MISSING = 2
         const val STATUS_SURPLUS = 3
         const val STATUS_INACTIVE = 4
+
+        private const val UI_REFRESH_INTERVAL_MS = 250L
     }
 
     // ═══════════════════════════════════════════════════════
@@ -139,7 +138,7 @@ class MiraInventoryFragment : Fragment() {
     private val TextSecondary = Color(0xFF94A3B8)
 
     // ═══════════════════════════════════════════════════════
-    //  حالة Compose التفاعلية (تُحدّث بسلاسة 60 FPS)
+    //  حالة Compose التفاعلية
     // ═══════════════════════════════════════════════════════
     private var uiScanState by mutableIntStateOf(STATE_IDLE)
     private var uiExpectedCount by mutableIntStateOf(0)
@@ -157,7 +156,6 @@ class MiraInventoryFragment : Fragment() {
     private var uiCurrentFilter by mutableIntStateOf(FILTER_ALL)
     private var uiRfPower by mutableIntStateOf(30)
 
-    // حالة رادار تتبع القطع المفقودة
     private var uiRadarActive by mutableStateOf(false)
     private var uiRadarTitle by mutableStateOf("")
     private var uiRadarSignalPct by mutableIntStateOf(0)
@@ -167,9 +165,12 @@ class MiraInventoryFragment : Fragment() {
     private var uiSelectedItemForDialog by mutableStateOf<InventoryItem?>(null)
 
     // ═══════════════════════════════════════════════════════
-    //  حالة المحرك والخيوط الخلفية
+    //  حالة المحرك والخيوط الخلفية (مصدر حقيقة موحد)
     // ═══════════════════════════════════════════════════════
+    private val stateLock = Any()
     private val scanState = AtomicInteger(STATE_IDLE)
+    private val snapshotDirty = AtomicBoolean(false)
+
     private var soundEnabled = true
     private var vibrateEnabled = true
     private var autoStopEnabled = false
@@ -182,10 +183,10 @@ class MiraInventoryFragment : Fragment() {
     private var expectedTotalWeight = 0.0
     private var foundTotalWeight = 0.0
 
-    private var sessionId = 0L
-    private var startTime = 0L
-    private var activeBranchId = 1
-    private var activeBranchName = ""
+    @Volatile private var sessionId = 0L
+    @Volatile private var startTime = 0L
+    @Volatile private var activeBranchId = 1
+    @Volatile private var activeBranchName = ""
 
     private val totalRawReads = AtomicLong(0L)
     private val lastFeedbackMs = AtomicLong(0L)
@@ -198,7 +199,7 @@ class MiraInventoryFragment : Fragment() {
     @Volatile private var radarLastSeenMs = 0L
 
     private val expectedByKey = ConcurrentHashMap<String, ExpectedItem>()
-    private val expectedItemsList = Collections.synchronizedList(ArrayList<ExpectedItem>())
+    private val expectedItemsList = ArrayList<ExpectedItem>()
     private val scannedByAlias = ConcurrentHashMap<String, InventoryItem>()
     private val uniqueScannedMap = LinkedHashMap<String, InventoryItem>()
     private val serverLookupAttempted = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
@@ -217,9 +218,10 @@ class MiraInventoryFragment : Fragment() {
     private var uiRefreshRunnable: Runnable? = null
     private var batchSyncRunnable: Runnable? = null
     private var draftSaveRunnable: Runnable? = null
-    private var activePrintWebView: WebView? = null
 
-    // جسر قارئ Chainway C72 المباشر
+    private var activePrintWebView: WebView? = null
+    private var printJobLaunched = false
+
     private var mainActivity: UHFMainActivity? = null
     private var listenerRegistered = false
     @Volatile private var directHardwarePolling = false
@@ -252,7 +254,6 @@ class MiraInventoryFragment : Fragment() {
         initChainwayHardwareBridge()
         loadInventorySettings()
         resolveBranchLabel()
-
         loadExpectedInventoryAsync(checkDraftRestore = true)
 
         return ComposeView(requireContext()).apply {
@@ -310,6 +311,8 @@ class MiraInventoryFragment : Fragment() {
         }
         if (isScanning()) {
             stopInventory()
+        } else if (hasScannedItems()) {
+            saveSessionDraftSnapshot()
         }
     }
 
@@ -333,13 +336,29 @@ class MiraInventoryFragment : Fragment() {
             }
         }
         mainActivity = null
-        activePrintWebView = null
+        destroyPrintWebView()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         if (!ioExecutor.isShutdown) {
             ioExecutor.shutdown()
+        }
+    }
+
+    private fun destroyPrintWebView() {
+        try {
+            activePrintWebView?.apply {
+                stopLoading()
+                webViewClient = WebViewClient()
+                loadUrl("about:blank")
+                removeAllViews()
+                destroy()
+            }
+        } catch (_: Exception) {
+        } finally {
+            activePrintWebView = null
+            printJobLaunched = false
         }
     }
 
@@ -364,37 +383,21 @@ class MiraInventoryFragment : Fragment() {
                     .fillMaxSize()
                     .padding(horizontal = 12.dp, vertical = 8.dp)
             ) {
-                // 1. الترويسة وحالة الجلسة والوقت
                 HeaderStatusBar(arabic = arabic)
-
                 Spacer(modifier = Modifier.height(8.dp))
-
-                // 2. بطاقات الإحصاء الثلاث (المتوقع / الموجود / المفقود) + شريط التقدم
-                KpiSummaryCard(
-                    arabic = arabic,
-                    progressFraction = progressFraction,
-                    accuracyPct = accuracyPct
-                )
-
+                KpiSummaryCard(arabic = arabic, progressFraction = progressFraction, accuracyPct = accuracyPct)
                 Spacer(modifier = Modifier.height(8.dp))
-
-                // 3. شريط القياسات الحية (الوزن المجرد + سرعة القراءة + قدرة القارئ dBm)
                 TelemetryAndPowerCard(arabic = arabic)
 
-                // 4. بانر الرادار الصوتي والبصري (يظهر عند تتبع قطعة مفقودة)
                 if (uiRadarActive) {
                     Spacer(modifier = Modifier.height(8.dp))
                     GeigerRadarCard(arabic = arabic)
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
-
-                // 5. شريط الفلترة التفاعلي
                 FilterTabsRow(arabic = arabic)
-
                 Spacer(modifier = Modifier.height(6.dp))
 
-                // 6. قائمة القطع الحية
                 Box(modifier = Modifier.weight(1f)) {
                     if (uiDisplayedItems.isEmpty()) {
                         EmptyInventoryPlaceholder(arabic = arabic)
@@ -419,13 +422,10 @@ class MiraInventoryFragment : Fragment() {
                 }
 
                 Spacer(modifier = Modifier.height(6.dp))
-
-                // 7. أزرار التحكم السفلية (بدء / إيقاف / تقرير ومشاركة)
                 BottomActionControls(arabic = arabic)
             }
         }
 
-        // نافذة تفاصيل القطعة وتفعيل الرادار
         uiSelectedItemForDialog?.let { selected ->
             ItemDetailsDialog(
                 item = selected,
@@ -516,11 +516,7 @@ class MiraInventoryFragment : Fragment() {
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(16.dp))
-                .background(
-                    Brush.verticalGradient(
-                        listOf(CardElevated, CardGlass)
-                    )
-                )
+                .background(Brush.verticalGradient(listOf(CardElevated, CardGlass)))
                 .border(1.dp, BorderSubtle, RoundedCornerShape(16.dp))
                 .padding(12.dp)
         ) {
@@ -553,7 +549,6 @@ class MiraInventoryFragment : Fragment() {
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // شريط التقدم والدقة
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -594,9 +589,7 @@ class MiraInventoryFragment : Fragment() {
                         .fillMaxWidth(progressFraction)
                         .fillMaxHeight()
                         .clip(CircleShape)
-                        .background(
-                            Brush.horizontalGradient(listOf(GoldPrimary, EmeraldOk))
-                        )
+                        .background(Brush.horizontalGradient(listOf(GoldPrimary, EmeraldOk)))
                 )
             }
         }
@@ -651,7 +644,7 @@ class MiraInventoryFragment : Fragment() {
                 Text(
                     text = String.format(
                         Locale.US,
-                        if (arabic) "⚖️ %.2fg / %.2fg" else "⚖️ %.2fg / %.2fg",
+                        "⚖️ %.2fg / %.2fg",
                         uiFoundWeight,
                         uiExpectedWeight
                     ),
@@ -670,7 +663,6 @@ class MiraInventoryFragment : Fragment() {
                 )
             }
 
-            // أزرار التحكم بقوة إرسال القارئ (10 / 20 / 30 dBm)
             Row(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -924,10 +916,7 @@ class MiraInventoryFragment : Fragment() {
             contentAlignment = Alignment.Center
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = "📡",
-                    fontSize = 32.sp
-                )
+                Text(text = "📡", fontSize = 32.sp)
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = when (uiCurrentFilter) {
@@ -1112,7 +1101,7 @@ class MiraInventoryFragment : Fragment() {
     }
 
     // ═══════════════════════════════════════════════════════
-    //  التحكم المباشر بقارئ Chainway C72 UHF
+    //  التحكم بقارئ Chainway C72 UHF
     // ═══════════════════════════════════════════════════════
 
     private fun initChainwayHardwareBridge() {
@@ -1155,6 +1144,7 @@ class MiraInventoryFragment : Fragment() {
         val arabic = isArabic()
         val reader = uhfReaderInstance ?: return
         val setter = mSetPower ?: return
+        if (ioExecutor.isShutdown) return
         ioExecutor.execute {
             try {
                 val ok = setter.invoke(reader, powerDbm)
@@ -1194,6 +1184,7 @@ class MiraInventoryFragment : Fragment() {
             } catch (t: Throwable) {
                 Log.w(TAG, "Direct hardware polling stopped: ${t.message}")
             } finally {
+                directHardwarePolling = false
                 try {
                     mStopInventory?.invoke(reader)
                 } catch (_: Throwable) {
@@ -1271,8 +1262,8 @@ class MiraInventoryFragment : Fragment() {
 
         totalRawReads.incrementAndGet()
 
-        // تحديث رادار تتبع القطع المفقودة
-        if (radarTargetEpc.isNotEmpty() || radarTargetTid.isNotEmpty()) {
+        val isRadarTracking = radarTargetEpc.isNotEmpty() || radarTargetTid.isNotEmpty()
+        if (isRadarTracking) {
             val isRadarMatch = (radarTargetEpc.isNotEmpty() && radarTargetEpc == cleanEpc) ||
                 (radarTargetTid.isNotEmpty() && (radarTargetTid == cleanTid || radarTargetTid == cleanEpc))
             if (isRadarMatch) {
@@ -1293,43 +1284,51 @@ class MiraInventoryFragment : Fragment() {
                 existing.tid = cleanTid
                 scannedByAlias[cleanTid] = existing
             }
+            snapshotDirty.set(true)
             return
         }
 
-        processNewScannedTagFast(cleanEpc, cleanTid, rssiVal)
+        processNewScannedTagFast(cleanEpc, cleanTid, rssiVal, isRestore = false, allowFeedback = !isRadarTracking)
     }
 
-    private fun processNewScannedTagFast(cleanEpc: String, cleanTid: String, rssiVal: Int) {
+    private fun processNewScannedTagFast(
+        cleanEpc: String,
+        cleanTid: String,
+        rssiVal: Int,
+        isRestore: Boolean,
+        allowFeedback: Boolean
+    ) {
         val arabic = isArabic()
         val defaultLoc = activeBranchName.ifEmpty { if (arabic) "المعرض الرئيسي" else "Main Showroom" }
 
         val matched = findExpectedItem(cleanEpc, cleanTid)
         val newItem: InventoryItem
+        var shouldStopAuto = false
 
-        if (matched != null) {
-            val firstTimeFound = !matched.found
-            matched.found = true
-            matched.readCount++
-            if (rssiVal != 0) matched.lastRssi = rssiVal
+        synchronized(stateLock) {
+            if (matched != null) {
+                val firstTimeFound = !matched.found
+                matched.found = true
+                matched.readCount++
+                if (rssiVal != 0) matched.lastRssi = rssiVal
 
-            newItem = InventoryItem(
-                epc = matched.epc.ifEmpty { cleanEpc },
-                tid = matched.tid.ifEmpty { cleanTid },
-                serial = matched.serial,
-                gtin13 = matched.gtin13,
-                title = matched.title,
-                karat = matched.karat,
-                weightGrams = matched.weightGrams,
-                statusType = STATUS_MATCHED,
-                location = matched.location.ifEmpty { defaultLoc },
-                priceUsd = matched.priceUsd,
-                priceLocal = matched.priceLocal,
-                currencySymbol = matched.currencySymbol,
-                rssi = rssiVal
-            )
+                newItem = InventoryItem(
+                    epc = matched.epc.ifEmpty { cleanEpc },
+                    tid = matched.tid.ifEmpty { cleanTid },
+                    serial = matched.serial,
+                    gtin13 = matched.gtin13,
+                    title = matched.title,
+                    karat = matched.karat,
+                    weightGrams = matched.weightGrams,
+                    statusType = STATUS_MATCHED,
+                    location = matched.location.ifEmpty { defaultLoc },
+                    priceUsd = matched.priceUsd,
+                    priceLocal = matched.priceLocal,
+                    currencySymbol = matched.currencySymbol,
+                    rssi = rssiVal
+                )
 
-            val canonicalKey = newItem.epc.ifEmpty { newItem.tid.ifEmpty { newItem.serial } }
-            synchronized(uniqueScannedMap) {
+                val canonicalKey = newItem.epc.ifEmpty { newItem.tid.ifEmpty { newItem.serial } }
                 if (!uniqueScannedMap.containsKey(canonicalKey)) {
                     uniqueScannedMap[canonicalKey] = newItem
                     scannedCount++
@@ -1338,85 +1337,97 @@ class MiraInventoryFragment : Fragment() {
                     foundCount++
                     foundTotalWeight += matched.weightGrams
                 }
-            }
-            if (cleanEpc.isNotEmpty()) scannedByAlias[cleanEpc] = newItem
-            if (cleanTid.isNotEmpty()) scannedByAlias[cleanTid] = newItem
-            if (matched.epc.isNotEmpty()) scannedByAlias[matched.epc] = newItem
-            if (matched.tid.isNotEmpty()) scannedByAlias[matched.tid] = newItem
 
-            playThrottledFeedback("scan")
-        } else {
-            val lookupKey = cleanEpc.ifEmpty { cleanTid }
-            val anyCached = localCache?.let { cache ->
-                (if (cleanEpc.isNotEmpty()) cache.findItemComprehensive(cleanEpc) else null)
-                    ?: (if (cleanTid.isNotEmpty()) cache.findItemComprehensive(cleanTid) else null)
-            }
+                if (cleanEpc.isNotEmpty()) scannedByAlias[cleanEpc] = newItem
+                if (cleanTid.isNotEmpty()) scannedByAlias[cleanTid] = newItem
+                if (matched.epc.isNotEmpty()) scannedByAlias[matched.epc] = newItem
+                if (matched.tid.isNotEmpty()) scannedByAlias[matched.tid] = newItem
 
-            if (anyCached != null) {
-                val st = anyCached.optString("vault_status", anyCached.optString("status", "")).lowercase(Locale.US)
-                val title = extractTitle(anyCached, lookupKey)
-                val karat = extractKarat(anyCached)
-                val w = extractWeight(anyCached)
-                val serial = extractSerial(anyCached, lookupKey)
-                val epc = anyCached.optString("rfid_epc", cleanEpc).trim().uppercase(Locale.US)
-                val tid = anyCached.optString("tag_tid", cleanTid).trim().uppercase(Locale.US)
-
-                val isInactive = st in setOf("sold", "exited", "deleted", "scrapped")
-                val statusType = if (isInactive) STATUS_INACTIVE else STATUS_SURPLUS
-
-                newItem = InventoryItem(
-                    epc = epc.ifEmpty { cleanEpc },
-                    tid = tid.ifEmpty { cleanTid },
-                    serial = serial,
-                    gtin13 = anyCached.optString("gtin13", ""),
-                    title = title + if (isInactive) (if (arabic) " [مباع/مخرج]" else " [Sold/Exited]") else (if (arabic) " [فرع آخر]" else " [Other Branch]"),
-                    karat = karat,
-                    weightGrams = w,
-                    statusType = statusType,
-                    location = anyCached.optString("current_location", defaultLoc),
-                    priceUsd = anyCached.optDouble("retail_price_usd", anyCached.optDouble("retail_price", 0.0)),
-                    priceLocal = anyCached.optDouble("retail_price_local", 0.0),
-                    currencySymbol = anyCached.optString("currency_symbol", "﷼"),
-                    rssi = rssiVal
-                )
+                if (!isRestore && allowFeedback) {
+                    playThrottledFeedback("scan")
+                }
             } else {
-                newItem = InventoryItem(
-                    epc = cleanEpc,
-                    tid = cleanTid,
-                    serial = lookupKey,
-                    gtin13 = "",
-                    title = if (arabic) "شريحة غير مدرجة بالمخزون" else "Unregistered Tag",
-                    karat = "—",
-                    weightGrams = 0.0,
-                    statusType = STATUS_SURPLUS,
-                    location = defaultLoc,
-                    priceUsd = 0.0,
-                    priceLocal = 0.0,
-                    currencySymbol = "﷼",
-                    rssi = rssiVal
-                )
-                triggerBackgroundTagResolve(lookupKey)
-            }
+                val lookupKey = cleanEpc.ifEmpty { cleanTid }
+                val anyCached = localCache?.let { cache ->
+                    (if (cleanEpc.isNotEmpty()) cache.findItemComprehensive(cleanEpc) else null)
+                        ?: (if (cleanTid.isNotEmpty()) cache.findItemComprehensive(cleanTid) else null)
+                }
 
-            synchronized(uniqueScannedMap) {
+                if (anyCached != null) {
+                    val st = anyCached.optString("vault_status", anyCached.optString("status", "")).lowercase(Locale.US)
+                    val title = extractTitle(anyCached, lookupKey)
+                    val karat = extractKarat(anyCached)
+                    val w = extractWeight(anyCached)
+                    val serial = extractSerial(anyCached, lookupKey)
+                    val epc = anyCached.optString("rfid_epc", cleanEpc).trim().uppercase(Locale.US)
+                    val tid = anyCached.optString("tag_tid", cleanTid).trim().uppercase(Locale.US)
+
+                    val isInactive = st in setOf("sold", "exited", "deleted", "scrapped")
+                    val statusType = if (isInactive) STATUS_INACTIVE else STATUS_SURPLUS
+
+                    newItem = InventoryItem(
+                        epc = epc.ifEmpty { cleanEpc },
+                        tid = tid.ifEmpty { cleanTid },
+                        serial = serial,
+                        gtin13 = anyCached.optString("gtin13", ""),
+                        title = title + if (isInactive) (if (arabic) " [مباع/مخرج]" else " [Sold/Exited]") else (if (arabic) " [فرع آخر]" else " [Other Branch]"),
+                        karat = karat,
+                        weightGrams = w,
+                        statusType = statusType,
+                        location = anyCached.optString("current_location", defaultLoc),
+                        priceUsd = anyCached.optDouble("retail_price_usd", anyCached.optDouble("retail_price", 0.0)),
+                        priceLocal = anyCached.optDouble("retail_price_local", 0.0),
+                        currencySymbol = anyCached.optString("currency_symbol", "﷼"),
+                        rssi = rssiVal
+                    )
+                } else {
+                    newItem = InventoryItem(
+                        epc = cleanEpc,
+                        tid = cleanTid,
+                        serial = lookupKey,
+                        gtin13 = "",
+                        title = if (arabic) "شريحة غير مدرجة بالمخزون" else "Unregistered Tag",
+                        karat = "—",
+                        weightGrams = 0.0,
+                        statusType = STATUS_SURPLUS,
+                        location = defaultLoc,
+                        priceUsd = 0.0,
+                        priceLocal = 0.0,
+                        currencySymbol = "﷼",
+                        rssi = rssiVal
+                    )
+                    if (!isRestore) {
+                        triggerBackgroundTagResolve(lookupKey)
+                    }
+                }
+
                 if (!uniqueScannedMap.containsKey(lookupKey)) {
                     uniqueScannedMap[lookupKey] = newItem
                     scannedCount++
                     surplusCount++
                 }
+                if (cleanEpc.isNotEmpty()) scannedByAlias[cleanEpc] = newItem
+                if (cleanTid.isNotEmpty()) scannedByAlias[cleanTid] = newItem
+
+                if (!isRestore && allowFeedback) {
+                    playThrottledFeedback("alert")
+                }
             }
-            if (cleanEpc.isNotEmpty()) scannedByAlias[cleanEpc] = newItem
-            if (cleanTid.isNotEmpty()) scannedByAlias[cleanTid] = newItem
 
-            playThrottledFeedback("alert")
+            if (!isRestore) {
+                val syncCode = newItem.epc.ifEmpty { newItem.tid }
+                if (syncCode.isNotEmpty()) {
+                    pendingSyncQueue.offer(PendingSyncTag(syncCode, rssiVal))
+                }
+            }
+
+            if (!isRestore && autoStopEnabled && expectedCount > 0 && foundCount >= expectedCount && surplusCount == 0 && radarTargetEpc.isEmpty()) {
+                shouldStopAuto = true
+            }
         }
 
-        val syncCode = newItem.epc.ifEmpty { newItem.tid }
-        if (syncCode.isNotEmpty()) {
-            pendingSyncQueue.offer(PendingSyncTag(syncCode, rssiVal))
-        }
-
-        if (autoStopEnabled && expectedCount > 0 && foundCount >= expectedCount && surplusCount == 0 && radarTargetEpc.isEmpty()) {
+        snapshotDirty.set(true)
+        if (shouldStopAuto) {
             runOnUiSafe { stopInventory() }
         }
     }
@@ -1457,8 +1468,8 @@ class MiraInventoryFragment : Fragment() {
                         val st = item.optString("status", item.optString("vault_status", "in_stock")).lowercase(Locale.US)
                         val inactive = st in setOf("sold", "exited", "deleted", "scrapped")
 
-                        scannedByAlias[tagId]?.let { target ->
-                            synchronized(uniqueScannedMap) {
+                        synchronized(stateLock) {
+                            scannedByAlias[tagId]?.let { target ->
                                 target.title = title + if (inactive) (if (arabic) " [مباع/مخرج]" else " [Sold]") else ""
                                 target.karat = karat
                                 target.weightGrams = w
@@ -1474,6 +1485,7 @@ class MiraInventoryFragment : Fragment() {
                                 }
                             }
                         }
+                        snapshotDirty.set(true)
                     }
                 }
             } catch (_: Exception) {
@@ -1503,33 +1515,31 @@ class MiraInventoryFragment : Fragment() {
         activeBranchId = branchesManager?.getActiveBranchId() ?: activeBranchId
         resolveBranchLabel()
 
-        uiScanState = STATE_SCANNING
-        startTime = System.currentTimeMillis()
-        totalRawReads.set(0L)
-
-        scannedByAlias.clear()
-        synchronized(uniqueScannedMap) {
+        synchronized(stateLock) {
+            startTime = System.currentTimeMillis()
+            totalRawReads.set(0L)
+            scannedByAlias.clear()
             uniqueScannedMap.clear()
-        }
-        serverLookupAttempted.clear()
-        pendingSyncQueue.clear()
+            serverLookupAttempted.clear()
+            pendingSyncQueue.clear()
 
-        scannedCount = 0
-        foundCount = 0
-        surplusCount = 0
-        foundTotalWeight = 0.0
+            scannedCount = 0
+            foundCount = 0
+            surplusCount = 0
+            foundTotalWeight = 0.0
 
-        synchronized(expectedItemsList) {
             for (ei in expectedItemsList) {
                 ei.found = false
                 ei.readCount = 0
                 ei.lastRssi = 0
             }
         }
+
         if (expectedItemsList.isEmpty()) {
             rebuildExpectedIndexFromCache()
         }
 
+        uiScanState = STATE_SCANNING
         playInventorySound("start")
         startSessionOnServer()
         startTimers()
@@ -1580,23 +1590,28 @@ class MiraInventoryFragment : Fragment() {
         closeSessionOnServer()
         refreshComposeSnapshot()
 
-        val missingNow = computeActualMissingCount()
+        val (fnd, exp, missingNow) = synchronized(stateLock) {
+            Triple(foundCount, expectedCount, computeActualMissingCountLocked())
+        }
+
         if (missingNow > 0) {
             showToastSafe(
-                if (arabic) "⚠️ اكتمل الجرد: تم العثور على $foundCount من $expectedCount (مفقود: $missingNow)"
-                else "⚠️ Completed: Found $foundCount/$expectedCount (Missing: $missingNow)",
+                if (arabic) "⚠️ اكتمل الجرد: تم العثور على $fnd من $exp (مفقود: $missingNow)"
+                else "⚠️ Completed: Found $fnd/$exp (Missing: $missingNow)",
                 Toast.LENGTH_LONG
             )
         } else {
             showToastSafe(
-                if (arabic) "✅ جرد مطابق 100%: جميع القطع موجودة ($foundCount/$expectedCount)"
-                else "✅ 100% Matched: All $foundCount/$expectedCount items found",
+                if (arabic) "✅ جرد مطابق 100%: جميع القطع موجودة ($fnd/$exp)"
+                else "✅ 100% Matched: All $fnd/$exp items found",
                 Toast.LENGTH_LONG
             )
         }
     }
 
     fun isScanning(): Boolean = scanState.get() == STATE_SCANNING
+
+    private fun hasScannedItems(): Boolean = synchronized(stateLock) { uniqueScannedMap.isNotEmpty() }
 
     // ═══════════════════════════════════════════════════════
     //  فهرسة المخزون المتوقع O(1)
@@ -1606,9 +1621,10 @@ class MiraInventoryFragment : Fragment() {
         if (ioExecutor.isShutdown) return
         ioExecutor.execute {
             rebuildExpectedIndexFromCache()
+            val shouldPromptDraft = checkDraftRestore && !isScanning() && !hasScannedItems()
             runOnUiSafe {
                 refreshComposeSnapshot()
-                if (checkDraftRestore && !isScanning() && uniqueScannedMap.isEmpty()) {
+                if (shouldPromptDraft) {
                     promptRestoreDraftIfExists()
                 }
             }
@@ -1665,22 +1681,21 @@ class MiraInventoryFragment : Fragment() {
             if (serial.isNotEmpty()) newMap[serial.uppercase(Locale.US)] = ei
         }
 
-        expectedByKey.clear()
-        expectedByKey.putAll(newMap)
-        synchronized(expectedItemsList) {
+        synchronized(stateLock) {
+            expectedByKey.clear()
+            expectedByKey.putAll(newMap)
             expectedItemsList.clear()
             expectedItemsList.addAll(newList)
+            expectedCount = newList.size
+            expectedTotalWeight = weightSum
         }
-        expectedCount = newList.size
-        expectedTotalWeight = weightSum
+        snapshotDirty.set(true)
     }
 
-    private fun computeActualMissingCount(): Int {
+    private fun computeActualMissingCountLocked(): Int {
         var missing = 0
-        synchronized(expectedItemsList) {
-            for (ei in expectedItemsList) {
-                if (!ei.found) missing++
-            }
+        for (ei in expectedItemsList) {
+            if (!ei.found) missing++
         }
         return missing
     }
@@ -1762,28 +1777,30 @@ class MiraInventoryFragment : Fragment() {
     private fun restoreDraftFromJson(root: JSONObject) {
         val arr = root.optJSONArray("items") ?: return
         sessionId = root.optLong("session_id", 0L)
-        scannedByAlias.clear()
-        synchronized(uniqueScannedMap) {
-            uniqueScannedMap.clear()
-        }
-        scannedCount = 0
-        foundCount = 0
-        surplusCount = 0
-        foundTotalWeight = 0.0
 
-        synchronized(expectedItemsList) {
+        synchronized(stateLock) {
+            scannedByAlias.clear()
+            uniqueScannedMap.clear()
+            scannedCount = 0
+            foundCount = 0
+            surplusCount = 0
+            foundTotalWeight = 0.0
+
             for (ei in expectedItemsList) {
                 ei.found = false
                 ei.readCount = 0
+                ei.lastRssi = 0
             }
         }
 
         for (i in arr.length() - 1 downTo 0) {
             val o = arr.optJSONObject(i) ?: continue
             processNewScannedTagFast(
-                o.optString("epc", ""),
-                o.optString("tid", ""),
-                o.optInt("rssi", 0)
+                cleanEpc = o.optString("epc", ""),
+                cleanTid = o.optString("tid", ""),
+                rssiVal = o.optInt("rssi", 0),
+                isRestore = true,
+                allowFeedback = false
             )
         }
 
@@ -1802,49 +1819,18 @@ class MiraInventoryFragment : Fragment() {
     }
 
     private fun refreshComposeSnapshot() {
-        val missingNow = computeActualMissingCount()
-        val ordered = getOrderedScannedItems()
+        snapshotDirty.set(false)
 
-        uiExpectedCount = expectedCount
-        uiFoundCount = foundCount
-        uiMissingCount = missingNow
-        uiSurplusCount = surplusCount
-        uiUniqueScannedCount = ordered.size
-        uiExpectedWeight = expectedTotalWeight
-        uiFoundWeight = foundTotalWeight
-        uiBranchName = activeBranchName
-
-        if (isScanning()) {
-            val elapsedMs = max(1000L, System.currentTimeMillis() - startTime)
-            uiReadsPerSec = totalRawReads.get() * 1000.0 / elapsedMs
-        } else {
-            uiReadsPerSec = 0.0
-        }
-
-        if (ordered.isNotEmpty()) {
-            val latest = ordered[0]
-            uiLastScanTitle = "${latest.title} (${latest.serial})"
-            uiLastScanRssi = latest.rssi
-        }
-
-        // تحديث حالة الرادار
-        if (radarTargetEpc.isNotEmpty() || radarTargetTid.isNotEmpty()) {
-            uiRadarActive = true
-            uiRadarTitle = radarTargetTitle
-            val fresh = (System.currentTimeMillis() - radarLastSeenMs) < 1200L
-            if (fresh && radarLastRssi < 0) {
-                uiRadarSignalPct = min(100, max(5, ((radarLastRssi + 85) * 100) / 55))
-                uiRadarRssi = radarLastRssi
-            } else {
-                uiRadarSignalPct = 0
+        val snapshot = synchronized(stateLock) {
+            val missingNow = computeActualMissingCountLocked()
+            val ordered = ArrayList<InventoryItem>(uniqueScannedMap.size)
+            val vals = ArrayList(uniqueScannedMap.values)
+            for (i in vals.indices.reversed()) {
+                ordered.add(vals[i])
             }
-        } else {
-            uiRadarActive = false
-        }
 
-        val nextList = ArrayList<InventoryItem>()
-        if (uiCurrentFilter == FILTER_MISSING) {
-            synchronized(expectedItemsList) {
+            val nextList = ArrayList<InventoryItem>()
+            if (uiCurrentFilter == FILTER_MISSING) {
                 for (ei in expectedItemsList) {
                     if (!ei.found) {
                         nextList.add(
@@ -1866,30 +1852,89 @@ class MiraInventoryFragment : Fragment() {
                         )
                     }
                 }
-            }
-        } else {
-            for (item in ordered) {
-                when (uiCurrentFilter) {
-                    FILTER_ALL -> nextList.add(item)
-                    FILTER_MATCHED -> if (item.statusType == STATUS_MATCHED) nextList.add(item)
-                    FILTER_SURPLUS -> if (item.statusType == STATUS_SURPLUS || item.statusType == STATUS_INACTIVE) nextList.add(item)
+            } else {
+                for (item in ordered) {
+                    when (uiCurrentFilter) {
+                        FILTER_ALL -> nextList.add(item)
+                        FILTER_MATCHED -> if (item.statusType == STATUS_MATCHED) nextList.add(item)
+                        FILTER_SURPLUS -> if (item.statusType == STATUS_SURPLUS || item.statusType == STATUS_INACTIVE) nextList.add(item)
+                    }
                 }
             }
+
+            SnapshotData(
+                expected = expectedCount,
+                found = foundCount,
+                missing = missingNow,
+                surplus = surplusCount,
+                uniqueCount = ordered.size,
+                expectedWeight = expectedTotalWeight,
+                foundWeight = foundTotalWeight,
+                latestItem = ordered.firstOrNull(),
+                displayedItems = nextList
+            )
+        }
+
+        uiExpectedCount = snapshot.expected
+        uiFoundCount = snapshot.found
+        uiMissingCount = snapshot.missing
+        uiSurplusCount = snapshot.surplus
+        uiUniqueScannedCount = snapshot.uniqueCount
+        uiExpectedWeight = snapshot.expectedWeight
+        uiFoundWeight = snapshot.foundWeight
+        uiBranchName = activeBranchName
+
+        if (isScanning()) {
+            val elapsedMs = max(1000L, System.currentTimeMillis() - startTime)
+            uiReadsPerSec = totalRawReads.get() * 1000.0 / elapsedMs
+        } else {
+            uiReadsPerSec = 0.0
+        }
+
+        snapshot.latestItem?.let { latest ->
+            uiLastScanTitle = "${latest.title} (${latest.serial})"
+            uiLastScanRssi = latest.rssi
+        }
+
+        if (radarTargetEpc.isNotEmpty() || radarTargetTid.isNotEmpty()) {
+            uiRadarActive = true
+            uiRadarTitle = radarTargetTitle
+            val fresh = (System.currentTimeMillis() - radarLastSeenMs) < 1200L
+            if (fresh && radarLastRssi < 0) {
+                uiRadarSignalPct = min(100, max(5, ((radarLastRssi + 85) * 100) / 55))
+                uiRadarRssi = radarLastRssi
+            } else {
+                uiRadarSignalPct = 0
+            }
+        } else {
+            uiRadarActive = false
         }
 
         uiDisplayedItems.clear()
-        uiDisplayedItems.addAll(nextList)
+        uiDisplayedItems.addAll(snapshot.displayedItems)
     }
 
+    private data class SnapshotData(
+        val expected: Int,
+        val found: Int,
+        val missing: Int,
+        val surplus: Int,
+        val uniqueCount: Int,
+        val expectedWeight: Double,
+        val foundWeight: Double,
+        val latestItem: InventoryItem?,
+        val displayedItems: List<InventoryItem>
+    )
+
     private fun getOrderedScannedItems(): List<InventoryItem> {
-        val result = ArrayList<InventoryItem>()
-        synchronized(uniqueScannedMap) {
+        return synchronized(stateLock) {
+            val result = ArrayList<InventoryItem>(uniqueScannedMap.size)
             val vals = ArrayList(uniqueScannedMap.values)
             for (i in vals.indices.reversed()) {
                 result.add(vals[i])
             }
+            result
         }
-        return result
     }
 
     private fun startRadarForItem(item: InventoryItem) {
@@ -1913,7 +1958,7 @@ class MiraInventoryFragment : Fragment() {
 
     private fun playGeigerProximityBeep(rssi: Int) {
         val clamped = min(-30, max(-85, rssi))
-        val intervalMs = 40L + ((-30 - clamped) * 6L)
+        val intervalMs = 75L + ((-30 - clamped) * 5L)
         val now = System.currentTimeMillis()
         val prev = lastFeedbackMs.get()
         if (now - prev >= intervalMs && lastFeedbackMs.compareAndSet(prev, now)) {
@@ -1943,9 +1988,13 @@ class MiraInventoryFragment : Fragment() {
                 if (resp != null && resp.isSuccess && resp.data != null) {
                     val dataObj = resp.data.optJSONObject("data") ?: resp.data
                     val srvSessionId = dataObj.optLong("session_id", dataObj.optLong("id", 0L))
-                    val srvExpected = dataObj.optInt("expected_count", expectedCount)
+                    val srvExpected = dataObj.optInt("expected_count", 0)
                     if (srvSessionId > 0L) sessionId = srvSessionId
-                    if (srvExpected > 0 && expectedItemsList.isEmpty()) expectedCount = srvExpected
+                    synchronized(stateLock) {
+                        if (srvExpected > 0 && expectedItemsList.isEmpty()) {
+                            expectedCount = srvExpected
+                        }
+                    }
                 } else if (sessionId <= 0L) {
                     sessionId = System.currentTimeMillis() / 1000L
                 }
@@ -1953,22 +2002,24 @@ class MiraInventoryFragment : Fragment() {
                 Log.w(TAG, "startSessionOnServer warning: ${e.message}")
                 if (sessionId <= 0L) sessionId = System.currentTimeMillis() / 1000L
             }
+            snapshotDirty.set(true)
             runOnUiSafe { refreshComposeSnapshot() }
         }
     }
 
     private fun flushPendingSyncTags() {
         val client = apiClient ?: return
-        if (sessionId <= 0L || ioExecutor.isShutdown) return
         val sid = sessionId.toInt()
+        if (sid <= 0 || ioExecutor.isShutdown) return
         ioExecutor.execute {
             var sent = 0
-            while (sent < 50) {
+            while (sent < 100) {
                 val item = pendingSyncQueue.poll() ?: break
                 try {
                     client.scanInventoryItem(sid, item.epc, item.rssi.toString())
                     sent++
                 } catch (_: Exception) {
+                    pendingSyncQueue.offer(item)
                     break
                 }
             }
@@ -1979,10 +2030,9 @@ class MiraInventoryFragment : Fragment() {
         val client = apiClient ?: return
         if (ioExecutor.isShutdown) return
         val currentSid = sessionId
-        val exp = expectedCount
-        val scn = scannedCount
-        val fnd = foundCount
-        val mis = computeActualMissingCount()
+        val (exp, scn, fnd, mis) = synchronized(stateLock) {
+            listOf(expectedCount, scannedCount, foundCount, computeActualMissingCountLocked())
+        }
 
         ioExecutor.execute {
             try {
@@ -2025,8 +2075,21 @@ class MiraInventoryFragment : Fragment() {
 
     private fun shareAuditTextSummary() {
         val arabic = isArabic()
-        val finalMissing = computeActualMissingCount()
-        val acc = if (expectedCount > 0) (foundCount * 100.0 / expectedCount) else 0.0
+        val (exp, fnd, finalMissing, foundWt, expectedWt, missingList) = synchronized(stateLock) {
+            val missItems = ArrayList<ExpectedItem>()
+            for (ei in expectedItemsList) {
+                if (!ei.found) missItems.add(ei)
+            }
+            DataSummary(
+                expectedCount,
+                foundCount,
+                missItems.size,
+                foundTotalWeight,
+                expectedTotalWeight,
+                missItems
+            )
+        }
+        val acc = if (exp > 0) (fnd * 100.0 / exp) else 0.0
 
         val sb = StringBuilder()
         sb.append(if (arabic) "📊 *تقرير جرد MIRA ID™*\n" else "📊 *MIRA ID™ Inventory Audit*\n")
@@ -2037,18 +2100,14 @@ class MiraInventoryFragment : Fragment() {
                 Locale.US,
                 if (arabic) "• المتوقع: %d | الموجود: %d | المفقود: %d\n• الدقة: %.1f%%\n• الوزن المجرد: %.2fg / %.2fg\n"
                 else "• Expected: %d | Found: %d | Missing: %d\n• Accuracy: %.1f%%\n• Weight: %.2fg / %.2fg\n",
-                expectedCount, foundCount, finalMissing, acc, foundTotalWeight, expectedTotalWeight
+                exp, fnd, finalMissing, acc, foundWt, expectedWt
             )
         )
 
-        if (finalMissing > 0) {
+        if (missingList.isNotEmpty()) {
             sb.append(if (arabic) "\n🚨 *القطع المفقودة:*\n" else "\n🚨 *Missing Items:*\n")
-            synchronized(expectedItemsList) {
-                for (ei in expectedItemsList) {
-                    if (!ei.found) {
-                        sb.append("- ").append(ei.title).append(" (").append(ei.serial).append(" | ").append(ei.karat).append(")\n")
-                    }
-                }
+            for (ei in missingList) {
+                sb.append("- ").append(ei.title).append(" (").append(ei.serial).append(" | ").append(ei.karat).append(")\n")
             }
         }
 
@@ -2060,26 +2119,46 @@ class MiraInventoryFragment : Fragment() {
         clearSessionDraftSnapshot()
     }
 
+    private data class DataSummary(
+        val expected: Int,
+        val found: Int,
+        val missing: Int,
+        val foundWeight: Double,
+        val expectedWeight: Double,
+        val missingItems: List<ExpectedItem>
+    )
+
     private fun generatePrintableReport() {
         val ctx = context ?: return
+        if (!isAdded) return
+        destroyPrintWebView()
+
         val arabic = isArabic()
         val reportHtml = buildReportHtml()
 
-        val webView = WebView(ctx)
+        val webView = WebView(ctx).apply {
+            settings.javaScriptEnabled = false
+        }
         activePrintWebView = webView
-        webView.settings.javaScriptEnabled = false
-        webView.loadDataWithBaseURL(null, reportHtml, "text/html", "UTF-8", null)
+        printJobLaunched = false
 
         webView.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String) {
+                if (printJobLaunched) return
                 val c = context ?: return
                 if (!isAdded) return
-                val printManager = c.getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return
-                val printAdapter = view.createPrintDocumentAdapter("MIRA_Inventory_Report")
-                printManager.print("MIRA Inventory Report", printAdapter, PrintAttributes.Builder().build())
-                clearSessionDraftSnapshot()
+                printJobLaunched = true
+                val printManager = c.getSystemService(Context.PRINT_SERVICE) as? PrintManager
+                if (printManager != null) {
+                    val printAdapter = view.createPrintDocumentAdapter("MIRA_Inventory_Report")
+                    printManager.print("MIRA Inventory Report", printAdapter, PrintAttributes.Builder().build())
+                    clearSessionDraftSnapshot()
+                }
+                handler.postDelayed({ destroyPrintWebView() }, 2500L)
             }
         }
+
+        webView.loadDataWithBaseURL(null, reportHtml, "text/html", "UTF-8", null)
 
         showToastSafe(
             if (arabic) "🖨️ جاري فتح نافذة الطباعة..." else "🖨️ Opening print dialog...",
@@ -2092,20 +2171,24 @@ class MiraInventoryFragment : Fragment() {
         val dir = if (arabic) "rtl" else "ltr"
         val align = if (arabic) "right" else "left"
 
+        val (expCount, fndCount, foundWt, missingItems) = synchronized(stateLock) {
+            val missList = ArrayList<ExpectedItem>()
+            for (ei in expectedItemsList) {
+                if (!ei.found) missList.add(ei)
+            }
+            QuadSummary(expectedCount, foundCount, foundTotalWeight, missList)
+        }
+
         val missingRows = StringBuilder()
         var mIdx = 1
-        synchronized(expectedItemsList) {
-            for (ei in expectedItemsList) {
-                if (!ei.found) {
-                    missingRows.append(
-                        String.format(
-                            Locale.US,
-                            "<tr style='background:#FEF2F2;'><td>%d</td><td style='color:#DC2626;font-weight:700;'>❌ %s</td><td style='text-align:%s;'>%s</td><td style='text-align:%s;'>%s</td><td>%s</td><td>%.2fg</td></tr>",
-                            mIdx++, if (arabic) "مفقود" else "Missing", align, ei.serial, align, ei.title, ei.karat, ei.weightGrams
-                        )
-                    )
-                }
-            }
+        for (ei in missingItems) {
+            missingRows.append(
+                String.format(
+                    Locale.US,
+                    "<tr style='background:#FEF2F2;'><td>%d</td><td style='color:#DC2626;font-weight:700;'>❌ %s</td><td style='text-align:%s;'>%s</td><td style='text-align:%s;'>%s</td><td>%s</td><td>%.2fg</td></tr>",
+                    mIdx++, if (arabic) "مفقود" else "Missing", align, ei.serial, align, ei.title, ei.karat, ei.weightGrams
+                )
+            )
         }
 
         val scannedRows = StringBuilder()
@@ -2126,8 +2209,8 @@ class MiraInventoryFragment : Fragment() {
             )
         }
 
-        val finalMissing = computeActualMissingCount()
-        val accuracyVal = if (expectedCount > 0) (foundCount * 100.0 / expectedCount) else 0.0
+        val finalMissing = missingItems.size
+        val accuracyVal = if (expCount > 0) (fndCount * 100.0 / expCount) else 0.0
         val accuracyColor = when {
             accuracyVal >= 98.0 -> "#16A34A"
             accuracyVal >= 90.0 -> "#D97706"
@@ -2166,11 +2249,11 @@ class MiraInventoryFragment : Fragment() {
             <div class='sub'>${SimpleDateFormat("yyyy-MM-dd | HH:mm:ss", Locale.US).format(Date())} • $activeBranchName</div>
             </div>
             <div class='summary'>
-            <div class='card'><div class='val'>$expectedCount</div><div class='lbl'>${if (arabic) "المتوقع" else "Expected"}</div></div>
-            <div class='card'><div class='val' style='color:#16A34A;'>$foundCount</div><div class='lbl'>${if (arabic) "الموجود" else "Found"}</div></div>
+            <div class='card'><div class='val'>$expCount</div><div class='lbl'>${if (arabic) "المتوقع" else "Expected"}</div></div>
+            <div class='card'><div class='val' style='color:#16A34A;'>$fndCount</div><div class='lbl'>${if (arabic) "الموجود" else "Found"}</div></div>
             <div class='card'><div class='val' style='color:#DC2626;'>$finalMissing</div><div class='lbl'>${if (arabic) "المفقود" else "Missing"}</div></div>
             <div class='card'><div class='val' style='color:$accuracyColor;'>${String.format(Locale.US, "%.1f%%", accuracyVal)}</div><div class='lbl'>${if (arabic) "الدقة" else "Accuracy"}</div></div>
-            <div class='card'><div class='val' style='color:#D97706;font-size:15px;'>${String.format(Locale.US, "%.2fg", foundTotalWeight)}</div><div class='lbl'>${if (arabic) "الوزن المجرد" else "Weight"}</div></div>
+            <div class='card'><div class='val' style='color:#D97706;font-size:15px;'>${String.format(Locale.US, "%.2fg", foundWt)}</div><div class='lbl'>${if (arabic) "الوزن المجرد" else "Weight"}</div></div>
             </div>
             $missingSection
             <h2 style='color:#1E3A8A;font-size:15px;margin-top:20px;'>${if (arabic) "📋 تفاصيل القطع الممسوحة (${scanned.size})" else "📋 Scanned Items Details (${scanned.size})"}</h2>
@@ -2180,6 +2263,13 @@ class MiraInventoryFragment : Fragment() {
             </body></html>
         """.trimIndent()
     }
+
+    private data class QuadSummary(
+        val expected: Int,
+        val found: Int,
+        val foundWeight: Double,
+        val missingItems: List<ExpectedItem>
+    )
 
     // ═══════════════════════════════════════════════════════
     //  المؤقتات والأدوات المساعدة
@@ -2202,10 +2292,12 @@ class MiraInventoryFragment : Fragment() {
         uiRefreshRunnable = object : Runnable {
             override fun run() {
                 if (!isAdded || !isScanning()) return
-                refreshComposeSnapshot()
-                handler.postDelayed(this, 160)
+                if (snapshotDirty.get() || radarTargetEpc.isNotEmpty() || radarTargetTid.isNotEmpty()) {
+                    refreshComposeSnapshot()
+                }
+                handler.postDelayed(this, UI_REFRESH_INTERVAL_MS)
             }
-        }.also { handler.postDelayed(it, 160) }
+        }.also { handler.postDelayed(it, UI_REFRESH_INTERVAL_MS) }
 
         batchSyncRunnable = object : Runnable {
             override fun run() {
@@ -2213,7 +2305,7 @@ class MiraInventoryFragment : Fragment() {
                 flushPendingSyncTags()
                 handler.postDelayed(this, 2500)
             }
-        }.also { handler.postDelayed(it, 2500) }
+        }.also { handler.postDelayed(this, 2500) }
 
         draftSaveRunnable = object : Runnable {
             override fun run() {
@@ -2221,7 +2313,7 @@ class MiraInventoryFragment : Fragment() {
                 saveSessionDraftSnapshot()
                 handler.postDelayed(this, 3000)
             }
-        }.also { handler.postDelayed(it, 3000) }
+        }.also { handler.postDelayed(this, 3000) }
     }
 
     private fun stopTimers() {
@@ -2308,9 +2400,9 @@ class MiraInventoryFragment : Fragment() {
         val priceLocal: Double,
         val currencySymbol: String
     ) {
-        @Volatile var found: Boolean = false
-        @Volatile var readCount: Int = 0
-        @Volatile var lastRssi: Int = 0
+        var found: Boolean = false
+        var readCount: Int = 0
+        var lastRssi: Int = 0
     }
 
     private class PendingSyncTag(val epc: String, val rssi: Int)
@@ -2346,7 +2438,7 @@ class MiraInventoryFragment : Fragment() {
     private fun playThrottledFeedback(type: String) {
         val now = System.currentTimeMillis()
         val prev = lastFeedbackMs.get()
-        if (now - prev < 85L) return
+        if (now - prev < 95L) return
         if (lastFeedbackMs.compareAndSet(prev, now)) {
             playInventorySound(type)
         }
