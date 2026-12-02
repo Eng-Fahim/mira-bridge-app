@@ -1099,11 +1099,18 @@ class MiraBarcodeScannerFragment : Fragment() {
         }
     }
 
-    private fun hasCameraPermission(): Boolean = try {
+
+    private fun hasCameraPermission(): Boolean {
+    return try {
         val ctx = appContext ?: return false
-        ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
-    } catch (_: Exception) { false }
+        ContextCompat.checkSelfPermission(
+            ctx,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+    } catch (_: Exception) {
+        false
+    }
+    }
 
     private fun requestCameraPermission() {
         try {
