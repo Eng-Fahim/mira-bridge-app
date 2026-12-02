@@ -100,28 +100,32 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * MiraInventoryProFragment v4.0 — Autonomous Zero-Lag Edition
- * • إقلاع فوري 100% من الكاش المحلي (SQLite) في أقل من 30ms دون انتظار السيرفر
- * • استيعاب O(1) بدون قفل على خيط القارئ + تحديث واجهة ذكي 60 FPS دون نسخ القوائم الضخمة
- * • رادار تتبع صوتي وبصري (Geiger Locator) للعثور على أي قطعة مفقودة بدقة RSSI
- * • حفظ تلقائي لحظي للجلسة لمنع فقدان البيانات + طابور مزامنة خلفية
- * • توليد تقارير PDF (بدعم عربي كامل RTL عبر StaticLayout) و CSV وأرشيف تقارير متكامل
+ * MiraInventoryProFragment v5.0 — Enterprise Zero-Lag & Dual-Identity (EPC + TID) Edition
+ * • تحييد ذكي لإطار البداية المبتور (3008) مع مطابقة مزدوجة فورية O(1) عبر EPC و TID (24/32 Hex)
+ * • دمج ذكي للبطاقات غير المسجلة لمنع الازدواجية عند قراءة TID ثم EPC
+ * • عزل وتسلسل كامل لأوامر UART/RFID لمنع التصادم، وصفر تسريب للذاكرة (Zero Activity/Bitmap Leaks)
+ * • رادار تتبع صوتي وبصري (Geiger Locator) + حفظ تلقائي كل 15 ثانية أثناء المسح
+ * • تصدير تقارير PDF (RTL عربي كامل عبر StaticLayout) و CSV ورسالة نصية فورية
  */
 class MiraInventoryProFragment : MiraBaseFragment() {
 
     companion object {
         private const val TAG = "MiraInventoryPro"
-        private const val PREFS_DRAFT = "MIRA_INV_PRO_DRAFT_V4"
+        private const val PREFS_DRAFT = "MIRA_INV_PRO_DRAFT_V5"
 
         private const val KEYCODE_RFID_TRIGGER_1 = 139
         private const val KEYCODE_RFID_TRIGGER_2 = 280
         private const val KEYCODE_RFID_TRIGGER_3 = 293
         private const val KEYCODE_RFID_TRIGGER_4 = 294
 
-        private const val UI_SNAPSHOT_INTERVAL_MS = 280L
-        private const val BEEP_COOLDOWN_MS = 110L
+        private const val UI_SNAPSHOT_INTERVAL_MS = 260L
+        private const val AUTO_SAVE_DRAFT_INTERVAL_MS = 15_000L
+        private const val BEEP_COOLDOWN_MS = 105L
         private const val TRIGGER_DEBOUNCE_MS = 180L
         private const val DEFAULT_INVENTORY_POWER_DBM = 27
+
+        private val HEX_CLEAN_REGEX = Regex("[^0-9A-Fa-f]")
+        private val TID_HEX_REGEX = Regex("^[0-9A-F]{12,32}$")
     }
 
     enum class AuditFilterTab { ALL, MATCHED, MISSING, UNREGISTERED }
@@ -142,8 +146,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     )
 
     data class LiveTagMetric(
-        val epc: String,
-        val tid: String,
+        @Volatile var epc: String,
+        @Volatile var tid: String,
         @Volatile var rssi: Int,
         @Volatile var readCount: Int,
         @Volatile var tidVerified: Boolean,
@@ -221,7 +225,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     )
 
     // ═══════════════════════════════════════════════════════════════════
-    //  Executors (Isolated SDK Thread + Single Background Worker)
+    //  Executors (Serialized SDK Thread + Single Background Worker)
     // ═══════════════════════════════════════════════════════════════════
     private val sdkExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "MIRA-INV-SDK").apply {
@@ -242,6 +246,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     private val isRecomputing = AtomicBoolean(false)
     private val readsInLastSecond = AtomicInteger(0)
     private val lastBeepTimestampMs = AtomicLong(0L)
+    private val lastDraftSaveMs = AtomicLong(0L)
 
     @Volatile private var lastTriggerToggleMs: Long = 0L
     @Volatile private var denseSessionConfigured: Boolean = false
@@ -265,6 +270,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     private val catalogByCode = ConcurrentHashMap<String, CatalogJewelryItem>()
     private val allCatalogItems = ConcurrentHashMap<String, CatalogJewelryItem>()
     private val scannedMetricsByKey = ConcurrentHashMap<String, LiveTagMetric>()
+    private val unregisteredAliasMap = ConcurrentHashMap<String, String>()
 
     @Volatile private var currentSessionUuid: String = UUID.randomUUID().toString()
     @Volatile private var activeServerSessionId: Long = 0L
@@ -357,25 +363,25 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
 
-        val ctx = requireContext().applicationContext
-        isArabicUiState = resolveIsArabic(ctx)
-        sessionManager = SessionManager(ctx)
-        branchesManager = MiraBranchesManager.getInstance(ctx)
-        priceManager = MiraPriceManager.getInstance(ctx)
-        apiClient = MiraApiClient.getInstance(ctx)
+        val appCtx = requireContext().applicationContext
+        isArabicUiState = resolveIsArabic(appCtx)
+        sessionManager = SessionManager(appCtx)
+        branchesManager = MiraBranchesManager.getInstance(appCtx)
+        priceManager = MiraPriceManager.getInstance(appCtx)
+        apiClient = MiraApiClient.getInstance(appCtx)
 
         branchIdState = getActiveBranchId()
         branchNameState = branchesManager?.activeBranchDisplayName?.takeIf { it.isNotBlank() }
             ?: if (isArabicUiState) "المعرض الرئيسي" else "Main Branch"
-        activePowerDbmState = readControlledInventoryPower(ctx)
+        activePowerDbmState = readControlledInventoryPower(appCtx)
 
         hasRfidHardwareState = runCatching { DeviceDetector.isRfidHardwareSupported() }.getOrDefault(true)
 
-        setupRfidManager(ctx)
+        setupRfidManager(appCtx)
         setupBackHandler()
 
-        // إقلاع فوري من الكاش المحلي فقط (Zero Network Latency)
-        loadCatalogFromLocalCache(checkDraftRestore = true)
+        // إقلاع فوري من الكاش المحلي (< 20ms) مع جلب تلقائي فقط إذا كان الكاش فارغاً تماماً
+        loadCatalogFromLocalCache(checkDraftRestore = true, syncIfEmpty = true)
     }
 
     override fun onResume() {
@@ -387,7 +393,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 branchIdState = newBranchId
                 branchNameState = branchesManager?.activeBranchDisplayName?.takeIf { it.isNotBlank() }
                     ?: if (isArabicUiState) "المعرض الرئيسي" else "Main Branch"
-                loadCatalogFromLocalCache(checkDraftRestore = false)
+                loadCatalogFromLocalCache(checkDraftRestore = false, syncIfEmpty = true)
             }
             (activity as? UHFMainActivity)?.setActiveInventoryFragment(this)
             warmUpRfidReaderForInventory()
@@ -402,8 +408,9 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         try {
             if (isScanningState) {
                 stopInventoryScan()
+            } else {
+                scheduleDraftAutoSave(force = true)
             }
-            saveSessionDraftSnapshot()
             stopLoops()
             (activity as? UHFMainActivity)?.setActiveInventoryFragment(null)
         } catch (e: Exception) {
@@ -413,13 +420,12 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
     override fun onDestroyView() {
         try {
-            stopInventoryScan()
-            stopLoops()
-            if (denseSessionConfigured) {
-                rfidManager?.clearDenseJewelrySession()
-                denseSessionConfigured = false
+            if (currentScanSegmentStartMs > 0L) {
+                accumulatedElapsedMs += (System.currentTimeMillis() - currentScanSegmentStartMs)
+                currentScanSegmentStartMs = 0L
             }
-            restoreOriginalPower()
+            isScanningState = false
+            stopLoops()
 
             backPressedCallback?.let {
                 it.isEnabled = false
@@ -433,6 +439,32 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             rfidListener = null
             reconcileDirty.set(false)
             mainHandler.removeCallbacksAndMessages(null)
+
+            // تنفيذ تسلسلي آمن لأوامر إغلاق الهاردوير لمنع أي تصادم على منفذ UART
+            val manager = rfidManager
+            val wasDense = denseSessionConfigured
+            val restoreTarget = savedPowerBeforeAudit
+            denseSessionConfigured = false
+            savedPowerBeforeAudit = -1
+            val appCtx = getSafeAppContext()
+
+            if (!sdkExecutor.isShutdown) {
+                sdkExecutor.execute {
+                    runCatching { manager?.stopScan() }
+                    if (wasDense) {
+                        runCatching { manager?.clearDenseJewelrySession() }
+                    }
+                    if (restoreTarget > 0) {
+                        runCatching {
+                            if (appCtx != null) {
+                                MiraReaderSettings.getInstance(appCtx).powerDbm = restoreTarget
+                            }
+                            manager?.setPower(restoreTarget)
+                            BaseTabFragmentActivity.getSharedReader()?.setPower(restoreTarget)
+                        }
+                    }
+                }
+            }
         } catch (e: Exception) {
             Log.e(TAG, "onDestroyView error", e)
         }
@@ -446,7 +478,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //  Power Control Authority (10 / 20 / 30 dBm + Advanced Dialog)
+    //  Power Control Authority (12 / 27 dBm + Advanced Dialog)
     // ═══════════════════════════════════════════════════════════════════
 
     private fun readControlledInventoryPower(appCtx: Context): Int {
@@ -493,7 +525,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     private fun openInventoryPowerDialog() {
-        val dialogCtx = activity ?: context ?: return
+        val dialogCtx = activity ?: return
         val currentControlledPower = readControlledInventoryPower(dialogCtx.applicationContext)
         activePowerDbmState = currentControlledPower
 
@@ -509,8 +541,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     //  RFID Reader Setup & Hardware Trigger
     // ═══════════════════════════════════════════════════════════════════
 
-    private fun setupRfidManager(ctx: Context) {
-        rfidManager = RFIDManager.getInstance(ctx)
+    private fun setupRfidManager(appCtx: Context) {
+        rfidManager = RFIDManager.getInstance(appCtx)
         rfidManager?.let { manager ->
             isRfidReadyState = manager.isReady
             val listener = object : MiraIRFIDReader.OnTagReadListener {
@@ -563,21 +595,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             })
         } catch (e: Exception) {
             Log.e(TAG, "warmUpRfidReaderForInventory error", e)
-        }
-    }
-
-    private fun restoreOriginalPower() {
-        val restoreTarget = savedPowerBeforeAudit
-        savedPowerBeforeAudit = -1
-        if (restoreTarget <= 0 || sdkExecutor.isShutdown) return
-
-        sdkExecutor.execute {
-            runCatching {
-                val appCtx = getSafeAppContext() ?: return@execute
-                MiraReaderSettings.getInstance(appCtx).powerDbm = restoreTarget
-                rfidManager?.setPower(restoreTarget)
-                BaseTabFragmentActivity.getSharedReader()?.setPower(restoreTarget)
-            }
         }
     }
 
@@ -674,7 +691,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         isScanningState = false
         tagRatePerSecState = 0
         if (wasScanning) {
-            saveSessionDraftSnapshot()
+            scheduleDraftAutoSave(force = true)
             requestRecomputeImmediate(sortItems = true)
         }
 
@@ -689,63 +706,137 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //  Zero-Lag O(1) Tag Ingestion + Geiger Radar Locator
+    //  Zero-Lag O(1) Dual-Identity Ingestion (EPC + TID + Anti-3008)
     // ═══════════════════════════════════════════════════════════════════
+
+    private fun normalizeHexIdentifier(raw: String): String {
+        val trimmed = raw.trim().uppercase(Locale.US)
+        if (trimmed.isEmpty()) return ""
+        // الحفاظ على الأرقام التسلسلية والباركود كما هي، وتنظيف رموز Hex من الفواصل فقط
+        return if (trimmed.contains(":") || trimmed.contains(" ")) {
+            trimmed.replace(HEX_CLEAN_REGEX, "")
+        } else {
+            trimmed
+        }
+    }
+
+    private fun normalizeRssi(rawRssi: Int): Int {
+        if (rawRssi == 0) return -60
+        var r = rawRssi
+        if (r < -120) r /= 10
+        if (r > 0) r = -r
+        return r.coerceIn(-105, -20)
+    }
+
+    private fun findCatalogItem(cleanEpc: String, cleanTid: String): CatalogJewelryItem? {
+        if (cleanEpc.isNotEmpty()) {
+            catalogByCode[cleanEpc]?.let { return it }
+        }
+        if (cleanTid.isNotEmpty()) {
+            catalogByCode[cleanTid]?.let { return it }
+            if (cleanTid.length >= 24) {
+                catalogByCode[cleanTid.substring(0, 24)]?.let { return it }
+            }
+        }
+        return null
+    }
 
     fun onTagScanned(rawPayload: String?, rssi: Int = -55) {
         if (rawPayload.isNullOrBlank() || isFinalizingState) return
 
-        // دعم الصيغ المركبة EPC|TID|RSSI أو EPC
         var epcPart = rawPayload.trim()
         var tidPart = ""
         var parsedRssi = rssi
+
+        // دعم الصيغ المركبة: EPC|TID|RSSI أو EPC|RSSI أو EPC:...,TID:...
         if (epcPart.contains("|")) {
             val parts = epcPart.split("|")
             epcPart = parts[0].trim()
             if (parts.size > 1) {
-                val p1 = parts[1].trim()
-                if (p1.matches(Regex("^[0-9A-Fa-f]{12,32}$"))) {
-                    tidPart = p1.uppercase(Locale.US)
-                    if (parts.size > 2) parsedRssi = parts[2].trim().toIntOrNull() ?: rssi
+                val p1 = parts[1].trim().uppercase(Locale.US).replace(HEX_CLEAN_REGEX, "")
+                if (TID_HEX_REGEX.matches(p1)) {
+                    tidPart = p1
+                    if (parts.size > 2) {
+                        parsedRssi = parts[2].trim().toIntOrNull() ?: rssi
+                    }
                 } else {
-                    parsedRssi = p1.toIntOrNull() ?: rssi
+                    parsedRssi = parts[1].trim().toIntOrNull() ?: rssi
+                }
+            }
+        } else if (epcPart.contains("TID:", ignoreCase = true)) {
+            val segments = epcPart.split(",", ";")
+            for (seg in segments) {
+                val s = seg.trim()
+                when {
+                    s.startsWith("EPC:", ignoreCase = true) -> epcPart = s.substring(4).trim()
+                    s.startsWith("TID:", ignoreCase = true) -> tidPart = s.substring(4).trim()
+                    s.startsWith("RSSI:", ignoreCase = true) -> parsedRssi = s.substring(5).trim().toIntOrNull() ?: rssi
                 }
             }
         }
 
-        val cleanEpc = epcPart.uppercase(Locale.US)
-        if (cleanEpc.isEmpty() && tidPart.isEmpty()) return
+        var cleanEpc = normalizeHexIdentifier(epcPart)
+        val cleanTid = tidPart.trim().uppercase(Locale.US).replace(HEX_CLEAN_REGEX, "")
+        val safeRssi = normalizeRssi(parsedRssi)
+
+        // استبعاد كلمة التحكم المبتورة (3008) كـ EPC مع السماح بمطابقتها عبر TID
+        if (cleanEpc == "3008") {
+            cleanEpc = ""
+        }
+
+        if (cleanEpc.isEmpty() && cleanTid.isEmpty()) return
 
         val now = System.currentTimeMillis()
         readsInLastSecond.incrementAndGet()
 
-        // فحص وضع الرادار لتتبع قطعة مفقودة محددة
+        // فحص وضع الرادار لتتبع قطعة مفقودة محددة (EPC أو TID)
         if (radarTargetEpc.isNotEmpty() || radarTargetTid.isNotEmpty()) {
-            val isTarget = (radarTargetEpc.isNotEmpty() && radarTargetEpc == cleanEpc) ||
-                (radarTargetTid.isNotEmpty() && (radarTargetTid == tidPart || radarTargetTid == cleanEpc))
-            if (isTarget) {
-                radarLastRssi = if (parsedRssi < 0) parsedRssi else -55
+            val epcHit = radarTargetEpc.isNotEmpty() && cleanEpc.isNotEmpty() && radarTargetEpc == cleanEpc
+            val tidHit = radarTargetTid.isNotEmpty() && (
+                (cleanTid.isNotEmpty() && (radarTargetTid == cleanTid || radarTargetTid.take(24) == cleanTid.take(24))) ||
+                    (cleanEpc.isNotEmpty() && radarTargetTid == cleanEpc)
+                )
+            if (epcHit || tidHit) {
+                radarLastRssi = safeRssi
                 radarLastSeenMs = now
-                playGeigerProximityBeep(radarLastRssi)
+                playGeigerProximityBeep(safeRssi)
             }
         }
 
-        val catalogItem = catalogByCode[cleanEpc]
-            ?: (if (tidPart.isNotEmpty()) catalogByCode[tidPart] else null)
-        val canonicalKey = if (catalogItem != null) {
+        val catalogItem = findCatalogItem(cleanEpc, cleanTid)
+        val canonicalKey: String = if (catalogItem != null) {
             buildCanonicalItemKey(catalogItem)
         } else {
-            cleanEpc.ifEmpty { tidPart }
+            // منع ازدواجية الشرائح غير المسجلة إذا قُرئت بـ TID أولاً ثم بـ EPC لاحقاً
+            val existingAlias = (if (cleanEpc.isNotEmpty()) unregisteredAliasMap[cleanEpc] else null)
+                ?: (if (cleanTid.isNotEmpty()) unregisteredAliasMap[cleanTid] else null)
+                ?: (if (cleanTid.length >= 24) unregisteredAliasMap[cleanTid.substring(0, 24)] else null)
+
+            if (existingAlias != null) {
+                existingAlias
+            } else {
+                val chosen = cleanEpc.ifEmpty { cleanTid }
+                if (cleanEpc.isNotEmpty()) unregisteredAliasMap.putIfAbsent(cleanEpc, chosen)
+                if (cleanTid.isNotEmpty()) {
+                    unregisteredAliasMap.putIfAbsent(cleanTid, chosen)
+                    if (cleanTid.length >= 24) {
+                        unregisteredAliasMap.putIfAbsent(cleanTid.substring(0, 24), chosen)
+                    }
+                }
+                chosen
+            }
         }
 
         val existing = scannedMetricsByKey[canonicalKey]
         if (existing == null) {
+            val resolvedEpc = catalogItem?.epc?.ifEmpty { catalogItem.serialNo.ifEmpty { cleanEpc } } ?: cleanEpc
+            val resolvedTid = catalogItem?.tid?.ifEmpty { cleanTid } ?: cleanTid
             val newMetric = LiveTagMetric(
-                epc = catalogItem?.epc?.ifEmpty { catalogItem.serialNo.ifEmpty { cleanEpc } } ?: cleanEpc,
-                tid = catalogItem?.tid?.ifEmpty { tidPart } ?: tidPart,
-                rssi = parsedRssi,
+                epc = resolvedEpc,
+                tid = resolvedTid,
+                rssi = safeRssi,
                 readCount = 1,
-                tidVerified = (catalogItem != null && catalogItem.tid.isNotEmpty()) || tidPart.isNotEmpty(),
+                tidVerified = (catalogItem != null && catalogItem.tid.isNotEmpty()) || cleanTid.isNotEmpty(),
                 firstSeenMs = now,
                 lastSeenMs = now
             )
@@ -754,19 +845,39 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 playThrottledBeep(isAlert = catalogItem == null)
                 reconcileDirty.set(true)
             } else {
-                prev.readCount += 1
-                if (parsedRssi > prev.rssi && parsedRssi < 0) prev.rssi = parsedRssi
-                prev.lastSeenMs = now
+                mergeMetricUpdate(prev, cleanEpc, cleanTid, safeRssi, now)
             }
         } else {
-            existing.readCount += 1
-            if (parsedRssi > existing.rssi && parsedRssi < 0) {
-                existing.rssi = parsedRssi
-            }
-            existing.lastSeenMs = now
-            if (existing.readCount % 25 == 0) {
-                reconcileDirty.set(true)
-            }
+            mergeMetricUpdate(existing, cleanEpc, cleanTid, safeRssi, now)
+        }
+    }
+
+    private fun mergeMetricUpdate(
+        target: LiveTagMetric,
+        cleanEpc: String,
+        cleanTid: String,
+        safeRssi: Int,
+        now: Long
+    ) {
+        target.readCount += 1
+        if (safeRssi > target.rssi) {
+            target.rssi = safeRssi
+        }
+        target.lastSeenMs = now
+
+        var upgraded = false
+        if (target.epc.isEmpty() && cleanEpc.isNotEmpty()) {
+            target.epc = cleanEpc
+            upgraded = true
+        }
+        if (target.tid.isEmpty() && cleanTid.isNotEmpty()) {
+            target.tid = cleanTid
+            target.tidVerified = true
+            upgraded = true
+        }
+
+        if (upgraded || target.readCount % 25 == 0) {
+            reconcileDirty.set(true)
         }
     }
 
@@ -777,8 +888,9 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     private fun startRadarForItem(item: AuditDisplayItem) {
-        radarTargetEpc = item.epc.trim().uppercase(Locale.US)
-        radarTargetTid = item.tid.trim().uppercase(Locale.US)
+        val normEpc = normalizeHexIdentifier(item.epc)
+        radarTargetEpc = if (normEpc == "3008") "" else normEpc
+        radarTargetTid = item.tid.trim().uppercase(Locale.US).replace(HEX_CLEAN_REGEX, "")
         radarTargetTitle = item.title
         radarLastRssi = -95
         radarLastSeenMs = 0L
@@ -822,8 +934,9 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     private fun buildCanonicalItemKey(item: CatalogJewelryItem): String {
+        val normEpc = normalizeHexIdentifier(item.epc)
         val base = when {
-            item.epc.isNotEmpty() -> item.epc
+            normEpc.isNotEmpty() && normEpc != "3008" -> normEpc
             item.serialNo.isNotEmpty() -> item.serialNo
             item.tid.isNotEmpty() -> item.tid
             item.gtin.isNotEmpty() -> item.gtin
@@ -852,10 +965,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //  100% Instant Local SQLite Boot + Optional Manual Sync
+    //  100% Instant Local SQLite Boot + Safe Remote Sync
     // ═══════════════════════════════════════════════════════════════════
 
-    private fun loadCatalogFromLocalCache(checkDraftRestore: Boolean) {
+    private fun loadCatalogFromLocalCache(checkDraftRestore: Boolean, syncIfEmpty: Boolean) {
         val appCtx = getSafeAppContext() ?: return
         val targetBranchId = getActiveBranchId()
         if (workerExecutor.isShutdown) return
@@ -871,6 +984,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
                 if (checkDraftRestore && scannedMetricsByKey.isEmpty()) {
                     checkPendingDraftSnapshot()
+                }
+
+                if (cachedList.isEmpty() && syncIfEmpty) {
+                    safeRun { syncBranchCatalogWithServer(silent = true) }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "loadCatalogFromLocalCache error", e)
@@ -898,7 +1015,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     if (k.isNotEmpty()) mergedByKey[k] = item
                 }
 
-                // جلب التحديثات من السيرفر عند الطلب اليدوي فقط
                 val client = apiClient ?: MiraApiClient.getInstance(appCtx)
                 if (client != null) {
                     val remoteItems = fetchBranchCatalogSafely(client, cache, targetBranchId)
@@ -946,7 +1062,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         val seenIds = HashSet<String>()
         var page = 1
 
-        // حد أقصى 25 صفحة (5000 قطعة) لتجنب التعليق اللانهائي
         while (page <= 25) {
             val endpoint = "/branches/$branchId/inventory/items?page=$page&per_page=200"
             val resp = runCatching { client.getWithAuth(endpoint) }.getOrNull()
@@ -1026,12 +1141,17 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             val primaryKey = buildCanonicalItemKey(item)
             nextAll[primaryKey] = item
 
-            if (item.epc.isNotEmpty()) nextByCode[item.epc.trim().uppercase(Locale.US)] = item
+            val uEpc = normalizeHexIdentifier(item.epc)
+            if (uEpc.isNotEmpty() && uEpc != "3008") {
+                nextByCode[uEpc] = item
+            }
             if (item.tid.isNotEmpty()) {
-                val uTid = item.tid.trim().uppercase(Locale.US)
-                nextByCode[uTid] = item
-                if (uTid.length >= 24) {
-                    nextByCode.putIfAbsent(uTid.substring(0, 24), item)
+                val uTid = item.tid.trim().uppercase(Locale.US).replace(HEX_CLEAN_REGEX, "")
+                if (uTid.isNotEmpty()) {
+                    nextByCode[uTid] = item
+                    if (uTid.length >= 24) {
+                        nextByCode.putIfAbsent(uTid.substring(0, 24), item)
+                    }
                 }
             }
             if (item.serialNo.isNotEmpty()) nextByCode[item.serialNo.trim().uppercase(Locale.US)] = item
@@ -1048,35 +1168,49 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //  Crash-Safe Session Snapshot (Auto-Save & Restore)
+    //  Crash-Safe Session Snapshot (Auto-Save Every 15s & Restore)
     // ═══════════════════════════════════════════════════════════════════
 
-    private fun saveSessionDraftSnapshot() {
+    private fun scheduleDraftAutoSave(force: Boolean) {
         val appCtx = getSafeAppContext() ?: return
-        if (scannedMetricsByKey.isEmpty()) return
-        try {
-            val arr = JSONArray()
-            for ((k, m) in scannedMetricsByKey) {
-                arr.put(JSONObject().apply {
-                    put("key", k)
-                    put("epc", m.epc)
-                    put("tid", m.tid)
-                    put("rssi", m.rssi)
-                    put("reads", m.readCount)
-                    put("tid_ok", m.tidVerified)
-                })
+        if (scannedMetricsByKey.isEmpty() || workerExecutor.isShutdown) return
+
+        val now = System.currentTimeMillis()
+        val last = lastDraftSaveMs.get()
+        if (!force && (now - last) < AUTO_SAVE_DRAFT_INTERVAL_MS) return
+        if (!lastDraftSaveMs.compareAndSet(last, now)) return
+
+        val branchIdSnapshot = branchIdState
+        val elapsedSnapshot = getCurrentElapsedSeconds() * 1000L
+        val entriesSnapshot = scannedMetricsByKey.entries.map { (k, m) ->
+            Triple(k, m.epc, m.tid) to Triple(m.rssi, m.readCount, m.tidVerified)
+        }
+
+        workerExecutor.execute {
+            try {
+                val arr = JSONArray()
+                for ((ids, stats) in entriesSnapshot) {
+                    arr.put(JSONObject().apply {
+                        put("key", ids.first)
+                        put("epc", ids.second)
+                        put("tid", ids.third)
+                        put("rssi", stats.first)
+                        put("reads", stats.second)
+                        put("tid_ok", stats.third)
+                    })
+                }
+                val root = JSONObject().apply {
+                    put("branch_id", branchIdSnapshot)
+                    put("saved_at", System.currentTimeMillis())
+                    put("elapsed_ms", elapsedSnapshot)
+                    put("items", arr)
+                }
+                appCtx.getSharedPreferences(PREFS_DRAFT, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("draft_branch_$branchIdSnapshot", root.toString())
+                    .apply()
+            } catch (_: Exception) {
             }
-            val root = JSONObject().apply {
-                put("branch_id", branchIdState)
-                put("saved_at", System.currentTimeMillis())
-                put("elapsed_ms", accumulatedElapsedMs)
-                put("items", arr)
-            }
-            appCtx.getSharedPreferences(PREFS_DRAFT, Context.MODE_PRIVATE)
-                .edit()
-                .putString("draft_branch_$branchIdState", root.toString())
-                .apply()
-        } catch (_: Exception) {
         }
     }
 
@@ -1109,6 +1243,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     private fun restoreDraftFromJson(root: JSONObject) {
         val arr = root.optJSONArray("items") ?: return
         scannedMetricsByKey.clear()
+        unregisteredAliasMap.clear()
         accumulatedElapsedMs = root.optLong("elapsed_ms", 0L)
         elapsedSecondsState = accumulatedElapsedMs / 1000L
         val now = System.currentTimeMillis()
@@ -1116,15 +1251,22 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             val o = arr.optJSONObject(i) ?: continue
             val key = o.optString("key", "").trim().uppercase(Locale.US)
             if (key.isEmpty()) continue
+            val epcVal = o.optString("epc", key)
+            val tidVal = o.optString("tid", "")
             scannedMetricsByKey[key] = LiveTagMetric(
-                epc = o.optString("epc", key),
-                tid = o.optString("tid", ""),
-                rssi = o.optInt("rssi", -55),
+                epc = epcVal,
+                tid = tidVal,
+                rssi = normalizeRssi(o.optInt("rssi", -55)),
                 readCount = max(1, o.optInt("reads", 1)),
                 tidVerified = o.optBoolean("tid_ok", false),
                 firstSeenMs = now,
                 lastSeenMs = now
             )
+            if (epcVal.isNotEmpty()) unregisteredAliasMap[epcVal] = key
+            if (tidVal.isNotEmpty()) {
+                unregisteredAliasMap[tidVal] = key
+                if (tidVal.length >= 24) unregisteredAliasMap[tidVal.substring(0, 24)] = key
+            }
         }
         requestRecomputeImmediate(sortItems = true)
         showToast(if (isArabicUiState) "✅ تم استرجاع جلسة الجرد السابقة" else "✅ Previous session restored")
@@ -1152,17 +1294,29 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         for (item in catalogSnapshot) {
             val key = buildCanonicalItemKey(item)
-            val uEpc = item.epc.trim().uppercase(Locale.US)
-            val uTid = item.tid.trim().uppercase(Locale.US)
+            val uEpc = normalizeHexIdentifier(item.epc)
+            val uTid = item.tid.trim().uppercase(Locale.US).replace(HEX_CLEAN_REGEX, "")
+            val uTid24 = if (uTid.length >= 24) uTid.substring(0, 24) else ""
             val uSerial = item.serialNo.trim().uppercase(Locale.US)
             val uGtin = item.gtin.trim().uppercase(Locale.US)
 
             var matchedKey: String? = null
             var metric: LiveTagMetric? = scannedSnapshot[key]?.also { matchedKey = key }
-            if (metric == null && uEpc.isNotEmpty()) metric = scannedSnapshot[uEpc]?.also { matchedKey = uEpc }
-            if (metric == null && uTid.isNotEmpty()) metric = scannedSnapshot[uTid]?.also { matchedKey = uTid }
-            if (metric == null && uSerial.isNotEmpty()) metric = scannedSnapshot[uSerial]?.also { matchedKey = uSerial }
-            if (metric == null && uGtin.isNotEmpty()) metric = scannedSnapshot[uGtin]?.also { matchedKey = uGtin }
+            if (metric == null && uEpc.isNotEmpty() && uEpc != "3008") {
+                metric = scannedSnapshot[uEpc]?.also { matchedKey = uEpc }
+            }
+            if (metric == null && uTid.isNotEmpty()) {
+                metric = scannedSnapshot[uTid]?.also { matchedKey = uTid }
+            }
+            if (metric == null && uTid24.isNotEmpty()) {
+                metric = scannedSnapshot[uTid24]?.also { matchedKey = uTid24 }
+            }
+            if (metric == null && uSerial.isNotEmpty()) {
+                metric = scannedSnapshot[uSerial]?.also { matchedKey = uSerial }
+            }
+            if (metric == null && uGtin.isNotEmpty()) {
+                metric = scannedSnapshot[uGtin]?.also { matchedKey = uGtin }
+            }
 
             val isMatched = metric != null
             val normKarat = normalizeKaratLabel(item.karat)
@@ -1186,6 +1340,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 if (key.isNotEmpty()) matchedScannedKeys.add(key)
                 if (uEpc.isNotEmpty()) matchedScannedKeys.add(uEpc)
                 if (uTid.isNotEmpty()) matchedScannedKeys.add(uTid)
+                if (uTid24.isNotEmpty()) matchedScannedKeys.add(uTid24)
                 if (uSerial.isNotEmpty()) matchedScannedKeys.add(uSerial)
 
                 matchedList.add(
@@ -1239,13 +1394,21 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         for ((scannedKey, metric) in scannedSnapshot) {
             val upperKey = scannedKey.trim().uppercase(Locale.US)
             val upperEpc = metric.epc.trim().uppercase(Locale.US)
-            if (!matchedScannedKeys.contains(upperKey) && !matchedScannedKeys.contains(upperEpc)) {
+            val upperTid = metric.tid.trim().uppercase(Locale.US)
+            val upperTid24 = if (upperTid.length >= 24) upperTid.substring(0, 24) else ""
+
+            val alreadyMatched = matchedScannedKeys.contains(upperKey) ||
+                (upperEpc.isNotEmpty() && matchedScannedKeys.contains(upperEpc)) ||
+                (upperTid.isNotEmpty() && matchedScannedKeys.contains(upperTid)) ||
+                (upperTid24.isNotEmpty() && matchedScannedKeys.contains(upperTid24))
+
+            if (!alreadyMatched) {
                 unregisteredCount += 1
                 unregList.add(
                     AuditDisplayItem(
                         key = "UNREG_$upperKey",
                         itemId = 0,
-                        epc = metric.epc.ifEmpty { upperKey },
+                        epc = metric.epc.ifEmpty { if (upperTid.isEmpty()) upperKey else "" },
                         tid = metric.tid,
                         serialNo = "",
                         title = if (isArabicUiState) "بطاقة غير مسجلة في الفرع" else "Unregistered Tag",
@@ -1345,6 +1508,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     private fun captureAuditScreenshot(onCaptured: (base64: String?, savedFile: File?) -> Unit) {
         val act = activity
         val rootView = view
+        val appCtx = getSafeAppContext()
         if (act == null || rootView == null || rootView.width <= 0 || rootView.height <= 0) {
             onCaptured(null, null)
             return
@@ -1370,17 +1534,17 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     bitmap,
                     { copyResult ->
                         if (copyResult == PixelCopy.SUCCESS) {
-                            encodeAndSaveScreenshot(bitmap, onCaptured)
+                            encodeAndSaveScreenshot(appCtx, bitmap, onCaptured)
                         } else {
                             runCatching { rootView.draw(Canvas(bitmap)) }
-                            encodeAndSaveScreenshot(bitmap, onCaptured)
+                            encodeAndSaveScreenshot(appCtx, bitmap, onCaptured)
                         }
                     },
                     mainHandler
                 )
             } else {
                 rootView.draw(Canvas(bitmap))
-                encodeAndSaveScreenshot(bitmap, onCaptured)
+                encodeAndSaveScreenshot(appCtx, bitmap, onCaptured)
             }
         } catch (e: Exception) {
             Log.e(TAG, "captureAuditScreenshot error", e)
@@ -1389,6 +1553,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     private fun encodeAndSaveScreenshot(
+        appCtx: Context?,
         rawBitmap: Bitmap,
         onCaptured: (base64: String?, savedFile: File?) -> Unit
     ) {
@@ -1415,7 +1580,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 val bytes = baos.toByteArray()
                 val base64Str = "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
 
-                val appCtx = getSafeAppContext()
                 var savedFile: File? = null
                 if (appCtx != null) {
                     val dir = File(appCtx.cacheDir, "audit_screenshots").apply { mkdirs() }
@@ -1442,6 +1606,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     private fun finalizeAndSaveAuditSession(screenshotBase64: String?, screenshotFile: File?) {
         val approvedAtMs = System.currentTimeMillis()
         val durationSec = getCurrentElapsedSeconds()
+        val appCtx = getSafeAppContext()
 
         val allItems = ArrayList(allDisplayItemsState)
         val matchedList = allItems.filter { it.auditStatus == ItemAuditStatus.MATCHED }
@@ -1544,9 +1709,9 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 unregisteredItems = unregList
             )
 
-            // حفظ نسخة PDF تلقائياً في الأرشيف المحلي حتى يعمل زر الأرشيف دائماً
-            getSafeAppContext()?.let { ctx ->
-                runCatching { generateDetailedPdfFile(ctx, report) }
+            // حفظ نسخة PDF في الأرشيف المحلي باستخدام ApplicationContext فقط (Zero Activity Leak)
+            if (appCtx != null) {
+                runCatching { generateDetailedPdfFile(appCtx, report) }
             }
 
             safeRun {
@@ -1554,10 +1719,10 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 approvedReportDialogState = report
                 playAlertSound(1)
 
-                getSafeAppContext()?.let { appCtx ->
-                    appCtx.sendBroadcast(
+                getSafeAppContext()?.let { ctx ->
+                    ctx.sendBroadcast(
                         Intent("com.example.uhf.REFRESH_INVENTORY").apply {
-                            setPackage(appCtx.packageName)
+                            setPackage(ctx.packageName)
                         }
                     )
                 }
@@ -1698,7 +1863,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
     private fun syncAuditSessionWithServer(payload: JSONObject): ServerSyncOutcome {
         val client = apiClient
-        var sessionId = payload.optLong("session_id", 0L)
+        val sessionId = payload.optLong("session_id", 0L)
         var lastError: String? = null
 
         if (client != null) {
@@ -1880,6 +2045,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         stopRadarMode()
         clearSessionDraftSnapshot()
         scannedMetricsByKey.clear()
+        unregisteredAliasMap.clear()
         readsInLastSecond.set(0)
         currentSessionUuid = UUID.randomUUID().toString()
         activeServerSessionId = 0L
@@ -1896,18 +2062,17 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //  Arabic-Capable PDF (StaticLayout RTL) & UTF-8 CSV Generator
+    //  Arabic-Capable PDF (StaticLayout RTL), CSV & Plain-Text Share
     // ═══════════════════════════════════════════════════════════════════
 
     private fun exportAndSharePdfReport(report: ReconciledAuditReport) {
-        val ctx = context ?: return
+        val appCtx = getSafeAppContext() ?: return
         if (workerExecutor.isShutdown) return
         workerExecutor.execute {
             try {
-                val pdfFile = generateDetailedPdfFile(ctx, report)
+                val pdfFile = generateDetailedPdfFile(appCtx, report)
                 safeRun {
                     shareGeneratedFile(
-                        ctx = ctx,
                         file = pdfFile,
                         mimeType = "application/pdf",
                         chooserTitle = if (isArabicUiState) "مشاركة أو طباعة تقرير الجرد PDF" else "Share or Print Audit PDF"
@@ -1926,14 +2091,13 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     private fun exportAndShareCsvReport(report: ReconciledAuditReport) {
-        val ctx = context ?: return
+        val appCtx = getSafeAppContext() ?: return
         if (workerExecutor.isShutdown) return
         workerExecutor.execute {
             try {
-                val csvFile = generateDetailedCsvFile(ctx, report)
+                val csvFile = generateDetailedCsvFile(appCtx, report)
                 safeRun {
                     shareGeneratedFile(
-                        ctx = ctx,
                         file = csvFile,
                         mimeType = "text/csv",
                         chooserTitle = if (isArabicUiState) "تصدير تقرير الجرد CSV" else "Export Audit CSV"
@@ -1948,6 +2112,62 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     )
                 }
             }
+        }
+    }
+
+    private fun sharePlainTextReport(report: ReconciledAuditReport) {
+        if (!isFragmentAlive()) return
+        val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        val text = buildString {
+            appendLine("══════════════════════════════════════")
+            appendLine("منظومة الذهب الدولية • MIRA ID™")
+            appendLine("تقرير الجرد الفعلي والمطابقة الفورية")
+            appendLine("══════════════════════════════════════")
+            appendLine("رقم الجلسة   : #${report.sessionId}")
+            appendLine("التاريخ والوقت : ${dateFmt.format(Date(report.approvedAtMs))}")
+            appendLine("الفرع / الموقع : ${report.branchName} (#${report.branchId})")
+            appendLine("قوة الإرسال    : ${activePowerDbmState} dBm")
+            appendLine("آلية المطابقة  : EPC + TID معاً")
+            appendLine("──────────────────────────────────────")
+            appendLine("📌 الملخص التنفيذي:")
+            appendLine("• إجمالي قطع السيرفر   : ${report.expectedCount} قطعة (${String.format(Locale.US, "%.2f", report.expectedWeight)} g)")
+            appendLine("• المطابق فعلياً       : ${report.matchedCount} قطعة (${String.format(Locale.US, "%.2f", report.scannedWeight)} g)")
+            appendLine("• الناقص / غير الممسوح : ${report.missingCount} قطعة (${String.format(Locale.US, "%.2f", report.missingWeight)} g)")
+            appendLine("• الزائد / غير المسجل  : ${report.unregisteredCount} شريحة")
+            appendLine("• نسبة دقة الجرد       : ${report.accuracyPercent}%")
+            appendLine("• التقييم الأمني       : ${report.riskTitleAr}")
+            if (report.missingItems.isNotEmpty()) {
+                appendLine("──────────────────────────────────────")
+                appendLine("❌ القطع الناقصة (${report.missingItems.size}):")
+                report.missingItems.forEachIndexed { idx, item ->
+                    appendLine("${idx + 1}. ${item.title} | ${item.karat} | ${String.format(Locale.US, "%.2fg", item.weight)}")
+                }
+            }
+            if (report.unregisteredItems.isNotEmpty()) {
+                appendLine("──────────────────────────────────────")
+                appendLine("⚠️ شرائح غير مسجلة (${report.unregisteredItems.size}):")
+                report.unregisteredItems.forEachIndexed { idx, u ->
+                    val idStr = buildString {
+                        if (u.epc.isNotEmpty()) append("EPC: ${u.epc}")
+                        if (u.tid.isNotEmpty()) {
+                            if (isNotEmpty()) append(" | ")
+                            append("TID: ${u.tid}")
+                        }
+                    }
+                    appendLine("${idx + 1}. $idStr (x${u.readCount})")
+                }
+            }
+        }
+
+        try {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "MIRA ID Audit #${report.sessionId}")
+                putExtra(Intent.EXTRA_TEXT, text)
+            }
+            startActivity(Intent.createChooser(sendIntent, if (isArabicUiState) "مشاركة التقرير النصي" else "Share Text Report"))
+        } catch (e: Exception) {
+            Log.e(TAG, "sharePlainTextReport error", e)
         }
     }
 
@@ -1971,7 +2191,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         return layout.height.toFloat()
     }
 
-    private fun generateDetailedPdfFile(context: Context, report: ReconciledAuditReport): File {
+    private fun generateDetailedPdfFile(appCtx: Context, report: ReconciledAuditReport): File {
         val doc = PdfDocument()
         val pageWidth = 595
         val pageHeight = 842
@@ -2036,7 +2256,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             }
         }
 
-        // ترويسة التقرير (تدعم العربية والإنجليزية معاً بفضل StaticLayout)
         canvas.drawRoundRect(margin, y, pageWidth - margin, y + 74f, 8f, 8f, headerBgPaint)
         drawRtlParagraph(
             canvas,
@@ -2224,9 +2443,14 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             ) + 6f
             for (u in report.unregisteredItems) {
                 ensureSpace(20f)
+                val idLine = buildString {
+                    if (u.epc.isNotEmpty()) append("EPC: ${u.epc}  |  ")
+                    if (u.tid.isNotEmpty()) append("TID: ${u.tid}  |  ")
+                    append("RSSI: ${u.rssi} dBm  |  Reads: ×${u.readCount}")
+                }
                 y += drawRtlParagraph(
                     canvas,
-                    "EPC: ${u.epc}  |  RSSI: ${u.rssi} dBm  |  Reads: ×${u.readCount}",
+                    idLine,
                     codePaint,
                     margin + 6f,
                     y + 2f,
@@ -2237,15 +2461,15 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         doc.finishPage(page)
 
-        val outDir = File(context.cacheDir, "audit_reports").apply { mkdirs() }
+        val outDir = File(appCtx.cacheDir, "audit_reports").apply { mkdirs() }
         val outFile = File(outDir, "MIRA_Audit_Session_${report.sessionId}.pdf")
         FileOutputStream(outFile).use { fos -> doc.writeTo(fos) }
         doc.close()
         return outFile
     }
 
-    private fun generateDetailedCsvFile(context: Context, report: ReconciledAuditReport): File {
-        val outDir = File(context.cacheDir, "audit_reports").apply { mkdirs() }
+    private fun generateDetailedCsvFile(appCtx: Context, report: ReconciledAuditReport): File {
+        val outDir = File(appCtx.cacheDir, "audit_reports").apply { mkdirs() }
         val outFile = File(outDir, "MIRA_Audit_Session_${report.sessionId}.csv")
         val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
 
@@ -2301,16 +2525,21 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         return outFile
     }
 
-    private fun shareGeneratedFile(ctx: Context, file: File, mimeType: String, chooserTitle: String) {
+    private fun shareGeneratedFile(file: File, mimeType: String, chooserTitle: String) {
+        val hostAct = activity ?: return
+        if (!isFragmentAlive()) return
         try {
-            val authority = "${ctx.packageName}.fileprovider"
-            val uri: Uri = FileProvider.getUriForFile(ctx, authority, file)
+            val authority = "${hostAct.packageName}.fileprovider"
+            val uri: Uri = FileProvider.getUriForFile(hostAct, authority, file)
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = mimeType
                 putExtra(Intent.EXTRA_STREAM, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            startActivity(Intent.createChooser(intent, chooserTitle))
+            val chooser = Intent.createChooser(intent, chooserTitle).apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            hostAct.startActivity(chooser)
         } catch (e: Exception) {
             Log.e(TAG, "shareGeneratedFile error", e)
             showToast(
@@ -2332,6 +2561,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 if (isScanningState) {
                     elapsedSecondsState = getCurrentElapsedSeconds()
                     tagRatePerSecState = readsInLastSecond.getAndSet(0)
+                    scheduleDraftAutoSave(force = false)
                 } else {
                     readsInLastSecond.set(0)
                 }
@@ -2440,6 +2670,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 val matchesQuery = q.isEmpty() ||
                     item.title.contains(q, ignoreCase = true) ||
                     item.epc.contains(q, ignoreCase = true) ||
+                    item.tid.contains(q, ignoreCase = true) ||
                     item.serialNo.contains(q, ignoreCase = true)
                 matchesTab && matchesKarat && matchesQuery
             }
@@ -2466,7 +2697,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     },
                     onSyncClick = { syncBranchCatalogWithServer(silent = false) },
                     onRefreshClick = {
-                        loadCatalogFromLocalCache(checkDraftRestore = false)
+                        loadCatalogFromLocalCache(checkDraftRestore = false, syncIfEmpty = false)
                         requestRecomputeImmediate(sortItems = true)
                     },
                     onBackClick = { handleBackNavigation() }
@@ -2519,8 +2750,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.textPrimary),
                     placeholder = {
                         Text(
-                            text = if (isAr) "بحث بالاسم، EPC، الباركود، أو الرقم التسلسلي..."
-                            else "Search by name, EPC, barcode, or serial...",
+                            text = if (isAr) "بحث بالاسم، EPC، TID، أو الرقم التسلسلي..."
+                            else "Search by name, EPC, TID, or serial...",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.textSecondary,
                             maxLines = 1,
@@ -2582,7 +2813,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             }
         }
 
-        // نافذة تفاصيل القطعة وتفعيل الرادار الصوتي
         selectedItemDetailState?.let { item ->
             ItemDetailRadarDialog(
                 isArabic = isAr,
@@ -2596,7 +2826,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             )
         }
 
-        // نافذة اعتماد التقرير
         approvedReportDialogState?.let { report ->
             AuditApprovalResultDialog(
                 isArabic = isAr,
@@ -2604,11 +2833,11 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 report = report,
                 onExportCsv = { exportAndShareCsvReport(report) },
                 onExportPdf = { exportAndSharePdfReport(report) },
+                onShareText = { sharePlainTextReport(report) },
                 onDismiss = { approvedReportDialogState = null }
             )
         }
 
-        // نافذة استرجاع مسودة الجرد السابقة
         restoreDraftJsonState?.let { draftJson ->
             val count = draftJson.optJSONArray("items")?.length() ?: 0
             CompositionLocalProvider(LocalLayoutDirection provides composeDir) {
@@ -2786,7 +3015,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                 )
             }
 
-            // أزرار سريعة لقوة الإرسال (12dB للفاترينة / 27dB للمعرض)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(3.dp)
@@ -3289,9 +3517,11 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                                 color = Color(0xFF10B981)
                             )
                         }
+                        val primaryCode = item.epc.ifEmpty { item.tid.ifEmpty { item.serialNo } }
                         Text(
-                            text = item.epc.ifEmpty { item.serialNo },
+                            text = primaryCode,
                             style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
                             color = colors.textSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -3315,13 +3545,16 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                     }
                 }
 
-                if (item.tidVerified) {
+                if (item.tidVerified && item.tid.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = if (isArabic) "فحص TID ✓" else "TID Verified ✓",
+                        text = if (isArabic) "فحص TID ✓  •  ${item.tid}" else "TID Verified ✓  •  ${item.tid}",
                         style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.SemiBold,
-                        color = colors.goldPrimary
+                        color = colors.goldPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -3531,6 +3764,7 @@ class MiraInventoryProFragment : MiraBaseFragment() {
         report: ReconciledAuditReport,
         onExportCsv: () -> Unit,
         onExportPdf: () -> Unit,
+        onShareText: () -> Unit,
         onDismiss: () -> Unit
     ) {
         val colors = MiraTheme.colors
@@ -3672,8 +3906,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = if (isArabic) "تصدير وطباعة التقرير التفصيلي"
-                                        else "Export & Print Detailed Report",
+                                        text = if (isArabic) "تصدير ومشاركة التقرير التفصيلي"
+                                        else "Export & Share Detailed Report",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.Bold,
                                         color = colors.goldPrimary
@@ -3689,15 +3923,15 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Button(
                                         onClick = onExportPdf,
                                         modifier = Modifier
-                                            .weight(1f)
-                                            .height(46.dp),
+                                            .weight(1.2f)
+                                            .height(44.dp),
                                         shape = RoundedCornerShape(50),
-                                        contentPadding = PaddingValues(horizontal = 10.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp),
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = colors.goldPrimary,
                                             contentColor = Color(0xFF0A0F1D)
@@ -3706,13 +3940,13 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                                         Icon(
                                             Icons.Rounded.Print,
                                             contentDescription = null,
-                                            modifier = Modifier.size(18.dp)
+                                            modifier = Modifier.size(17.dp)
                                         )
-                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
                                         Text(
-                                            text = if (isArabic) "PDF / طباعة" else "PDF / Print",
+                                            text = "PDF",
                                             fontWeight = FontWeight.ExtraBold,
-                                            fontSize = 13.sp,
+                                            fontSize = 12.5.sp,
                                             maxLines = 1,
                                             softWrap = false
                                         )
@@ -3722,25 +3956,51 @@ class MiraInventoryProFragment : MiraBaseFragment() {
                                         onClick = onExportCsv,
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(46.dp),
+                                            .height(44.dp),
                                         shape = RoundedCornerShape(50),
-                                        contentPadding = PaddingValues(horizontal = 10.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp),
                                         border = BorderStroke(1.dp, colors.goldPrimary)
                                     ) {
                                         Icon(
                                             Icons.Rounded.Download,
                                             contentDescription = null,
                                             tint = colors.goldPrimary,
-                                            modifier = Modifier.size(18.dp)
+                                            modifier = Modifier.size(17.dp)
                                         )
-                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
                                         Text(
                                             text = "CSV",
                                             fontWeight = FontWeight.Bold,
-                                            fontSize = 13.sp,
+                                            fontSize = 12.5.sp,
                                             maxLines = 1,
                                             softWrap = false,
                                             color = colors.goldPrimary
+                                        )
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = onShareText,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(44.dp),
+                                        shape = RoundedCornerShape(50),
+                                        contentPadding = PaddingValues(horizontal = 8.dp),
+                                        border = BorderStroke(1.dp, Color(0xFF10B981))
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Share,
+                                            contentDescription = null,
+                                            tint = Color(0xFF10B981),
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = if (isArabic) "نص" else "Text",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.5.sp,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            color = Color(0xFF10B981)
                                         )
                                     }
                                 }
@@ -3829,7 +4089,9 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
         val id = obj.optInt("id", obj.optInt("item_id", 0))
         val epc = safeJsonString(obj, "rfid_epc", "epc_final", "epc")
-        val tid = safeJsonString(obj, "tag_tid", "tid")
+        val nestedBinding = obj.optJSONObject("rfid_binding") ?: obj.optJSONObject("tag")
+        val tid = safeJsonString(obj, "tag_tid", "tid", "rfid_tid")
+            .ifEmpty { nestedBinding?.let { safeJsonString(it, "tid", "tag_tid") } ?: "" }
         val serial = safeJsonString(obj, "serial_number", "serial")
         val gtin = safeJsonString(obj, "gtin13", "gtin", "barcode")
         val title = safeJsonString(obj, "item_title", "title")
@@ -3937,7 +4199,8 @@ class MiraInventoryProFragment : MiraBaseFragment() {
     }
 
     private fun showToast(msg: String) {
-        PosUIManager.toast(context, msg)
+        if (!isFragmentAlive()) return
+        PosUIManager.toast(activity, msg)
     }
 
     private fun playAlertSound(id: Int) {
@@ -3949,8 +4212,9 @@ class MiraInventoryProFragment : MiraBaseFragment() {
 
     private fun vibratePulse(ms: Long) {
         try {
+            val appCtx = getSafeAppContext() ?: return
             @Suppress("DEPRECATION")
-            val v = context?.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
+            val v = appCtx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
             if (!v.hasVibrator()) return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
@@ -3993,7 +4257,6 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             val latest = files.first()
             val mime = if (latest.extension == "pdf") "application/pdf" else "text/csv"
             shareGeneratedFile(
-                ctx = appCtx,
                 file = latest,
                 mimeType = mime,
                 chooserTitle = if (isArabicUiState)
