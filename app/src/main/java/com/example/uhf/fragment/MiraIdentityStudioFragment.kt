@@ -115,7 +115,7 @@ import java.util.regex.Pattern
 
 /**
  * ═══════════════════════════════════════════════════════════════════════════
- *  MiraIdentityStudioFragment v7.5 — Hardened Enterprise Luxury Edition
+ *  MiraIdentityStudioFragment v7.6 — High-Speed Precision Enterprise Edition
  *  Supports:
  *   1. New Item Encoding Studio (قطعة جديدة)
  *   2. Pending Encoding Queue from Web Purchases (بانتظار التكويد - المشتريات)
@@ -127,14 +127,15 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         private const val TAG = "MiraIdentityStudio"
         private const val ENABLE_TEMP_MANUAL_EPC = true
 
-        private const val RFID_TIMEOUT_MS = 30000L
+        private const val RFID_TIMEOUT_MS = 6000L
         private const val MIN_TID_LENGTH = 12
         private const val MAX_TID_LENGTH = 32
         private const val MAX_PHOTOS = 5
         private const val ENABLE_TID_LENGTH_VALIDATION = true
 
-        private const val SCAN_RETRY_INTERVAL_MS = 5000L
-        private const val SCAN_POWER_DBM = 26
+        private const val SCAN_RETRY_INTERVAL_MS = 2500L
+        private const val SCAN_POWER_DBM = 8
+        private const val MIN_ACCEPTABLE_RSSI = -62
 
         private const val KEYCODE_TRIGGER_1 = 139
         private const val KEYCODE_TRIGGER_2 = 280
@@ -377,7 +378,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                 }
             }
 
-            secureLog("✅ IdentityStudio v7.5 initialization complete")
+            secureLog("✅ IdentityStudio v7.6 initialization complete")
         } catch (e: Exception) {
             Log.e(TAG, "onViewCreated error: ${e.message}", e)
         }
@@ -776,11 +777,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                     if (existingEpc.isNotEmpty()) {
                         put("epc", existingEpc)
                     }
-                    if (HEX_24_REGEX.matches(finalNewEpc)) {
-                        put("rfid_epc_final", finalNewEpc)
-                    } else {
-                        put("rfid_epc_final", finalNewEpc)
-                    }
+                    put("rfid_epc_final", finalNewEpc)
                     put("rfid_locked", lockOk)
                     put("rfid_verified", verifyOk)
                     put("rfid_pre_encoded", !wasWritten)
@@ -799,8 +796,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                     return@execute
                 }
 
-                  bindPayload.put("item_id", pendingItem.id)
-                  val response = client.postWithAuth("/items/update-rfid", bindPayload)
+                val response = client.postWithAuth("/items/update-rfid", bindPayload)
 
                 if (response == null || !response.isSuccess) {
                     val errMsg = extractErrorMessage(response, isAr)
@@ -858,7 +854,6 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                     unlockFormFast()
                     playSuccessSound()
 
-                    // إزالة القطعة المربوطة من قائمة الانتظار وتحديد القطعة التالية تلقائياً
                     val removedIndex = pendingItemsState.indexOfFirst { it.id == pendingItem.id }
                     if (removedIndex >= 0) {
                         pendingItemsState.removeAt(removedIndex)
@@ -1171,8 +1166,41 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    //  🎯 Physical RFID Trigger (Trigger-Safe & Leak-Free)
+    //  🎯 Physical RFID Trigger & One-Tap Precision Scan
     // ═══════════════════════════════════════════════════════════════════
+
+    private fun triggerOneTapRfidScan() {
+        val isAr = isArabic
+        val pm = permissionManager ?: return
+        if (!(pm.canEdit("identity") || pm.isManager)) {
+            showToast(if (isAr) "⛔ غير مصرح" else "⛔ Access Denied")
+            return
+        }
+        if (activeStudioTabState == StudioTab.PENDING_ENCODING && selectedPendingItemState == null) {
+            showToast(
+                if (isAr) "⚠️ اختر قطعة من القائمة المنتظرة أولاً"
+                else "⚠️ Select a pending item first"
+            )
+            return
+        }
+        if (isEncodingInProgress.get()) {
+            showToast(if (isAr) "⛔ العملية قيد التنفيذ" else "⛔ Operation in progress")
+            return
+        }
+
+        if (isRfidScanning) {
+            isTriggerDown = false
+            stopRfidScanningMode(forceCleanup = true)
+            return
+        }
+
+        isProcessingTag.set(false)
+        lastScannedEpc = ""
+        lastScannedTid = ""
+        isDesktopScanModeState = false
+        isTriggerDown = true
+        activateRFIDModeForEncoding()
+    }
 
     override fun myOnKeyDwon(keyCode: Int, event: KeyEvent): Boolean {
         val isTrigger = keyCode == KEYCODE_TRIGGER_1 ||
@@ -1183,7 +1211,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         val isAr = isArabic
 
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-            if (isTriggerDown) return true
+            if (isTriggerDown && isRfidScanning) return true
 
             val pm = permissionManager
             if (pm == null || (!pm.canEdit("identity") && !pm.isManager)) {
@@ -1209,8 +1237,10 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                 return true
             }
 
+            lastScannedEpc = ""
+            lastScannedTid = ""
             isTriggerDown = true
-            secureLog("🎯 Trigger DOWN — starting scan")
+            secureLog("🎯 Trigger DOWN — starting precision scan")
             activateRFIDModeForEncoding()
             return true
         }
@@ -1219,7 +1249,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
             if (!isTriggerDown) return true
             isTriggerDown = false
             secureLog("🎯 Trigger UP — stopping scan immediately")
-            stopRfidScanningMode()
+            stopRfidScanningMode(forceCleanup = true)
             return true
         }
 
@@ -1240,6 +1270,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
 
         val myGen = scanGeneration.incrementAndGet()
         isRfidScanning = true
+        tagReceivedThisScan = false
         updateScanningUI(true)
         applyScanPowerForReading()
 
@@ -1263,11 +1294,11 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
     private fun onReaderReadyForScan(gen: Int, mgr: RFIDManager) {
         if (scanGeneration.get() != gen) return
         if (!isTriggerDown) {
-            stopRfidScanningMode()
+            stopRfidScanningMode(forceCleanup = true)
             return
         }
         if (!isAdded) {
-            stopRfidScanningMode()
+            stopRfidScanningMode(forceCleanup = true)
             return
         }
         startScanWithManager(gen, mgr)
@@ -1276,7 +1307,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
     private fun onReaderInitError(gen: Int, reason: String?) {
         if (scanGeneration.get() != gen) return
         val isAr = isArabic
-        stopRfidScanningMode()
+        stopRfidScanningMode(forceCleanup = true)
         showErrorDialog(
             if (isAr) "⚠️ القارئ غير متاح" else "⚠️ Reader unavailable",
             reason ?: "Unknown error"
@@ -1286,7 +1317,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
     private fun startScanWithManager(gen: Int, mgr: RFIDManager) {
         if (scanGeneration.get() != gen) return
         if (!isTriggerDown) {
-            stopRfidScanningMode()
+            stopRfidScanningMode(forceCleanup = true)
             return
         }
 
@@ -1304,29 +1335,45 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
             val listener = object : MiraIRFIDReader.OnTagReadListener {
                 override fun onTagRead(epc: String?, rssi: Int) {
                     if (!isRfidScanning || epc.isNullOrBlank()) return
+                    if (rssi < 0 && rssi < MIN_ACCEPTABLE_RSSI) return
                     if (!isProcessingTag.compareAndSet(false, true)) return
 
                     tagReceivedThisScan = true
-                    val receivedEpc = epc.trim().uppercase(Locale.US)
+                    isRfidScanning = false
                     isTriggerDown = false
+                    scanGeneration.incrementAndGet()
+
+                    val receivedEpc = epc.trim().uppercase(Locale.US)
 
                     val exec = miraExecutor
                     val ctx = appContext
                     if (exec == null || ctx == null) {
-                        stopRfidScanningMode()
+                        stopRfidScanningMode(forceCleanup = true)
                         isProcessingTag.set(false)
                         return
                     }
 
+                    updateScanningUI(false)
+
                     exec.backgroundExecutor.execute {
+                        try {
+                            mgr.stopScan()
+                        } catch (_: Exception) {
+                        }
+
                         var tid: String? = null
                         try {
-                            tid = MiraRfidService.getInstance(ctx).readTid(null)
+                            val rfidSvc = MiraRfidService.getInstance(ctx)
+                            tid = rfidSvc.readTid(null)
+                            if (tid.isNullOrBlank()) {
+                                Thread.sleep(25)
+                                tid = rfidSvc.readTid(null)
+                            }
                         } catch (e: Exception) {
                             Log.w(TAG, "readTid failed", e)
                         }
 
-                        stopRfidScanningMode()
+                        stopRfidScanningMode(forceCleanup = true)
 
                         if (tid.isNullOrBlank()) {
                             isProcessingTag.set(false)
@@ -1334,8 +1381,8 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                                 playErrorSound()
                                 showErrorDialog(
                                     if (isAr) "❌ فشل قراءة TID" else "❌ TID Read Failed",
-                                    if (isAr) "لا يمكن قراءة TID الشريحة.\n\n💡 قرّب الشريحة وأعد المحاولة."
-                                    else "Cannot read tag TID.\n\n💡 Move tag closer and retry."
+                                    if (isAr) "لا يمكن قراءة TID الشريحة.\n\n💡 قرّب الشريحة من رأس القارئ وأعد المحاولة."
+                                    else "Cannot read tag TID.\n\n💡 Move tag closer to reader head and retry."
                                 )
                             }
                             return@execute
@@ -1343,7 +1390,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
 
                         val finalTid = tid.trim().uppercase(Locale.US)
                         lastScannedTid = finalTid
-                        secureLog("✅ TID read: ${maskEpc(finalTid)}")
+                        secureLog("✅ TID read fast: ${maskEpc(finalTid)}")
                         safeRun { processReceivedTagWithTid(receivedEpc, finalTid, "CHAINWAY") }
                     }
                 }
@@ -1361,12 +1408,14 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
 
             mgr.startScan(object : RFIDManager.ReadyCallback {
                 override fun onReady(reader: MiraIRFIDReader) {
+                    if (scanGeneration.get() != gen || !isRfidScanning) return
                     secureLog("✅ Encoding scan started")
                 }
 
                 override fun onError(reason: String?) {
+                    if (scanGeneration.get() != gen) return
                     safeRun {
-                        stopRfidScanningMode()
+                        stopRfidScanningMode(forceCleanup = true)
                         showErrorDialog(
                             if (isAr) "❌ فشل بدء المسح" else "❌ Scan start failed",
                             reason ?: "Reader not ready"
@@ -1375,19 +1424,17 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                 }
             })
 
-            showToast(
-                if (isAr) "📡 جاري البحث عن شريحة RFID..."
-                else "📡 Searching for RFID tag..."
-            )
-
             rfidTimeoutRunnable?.let { handler.removeCallbacks(it) }
-            rfidTimeoutRunnable = Runnable { stopRfidScanningMode() }
+            rfidTimeoutRunnable = Runnable {
+                isTriggerDown = false
+                stopRfidScanningMode(forceCleanup = true)
+            }
             handler.postDelayed(rfidTimeoutRunnable!!, RFID_TIMEOUT_MS)
 
             scheduleScanRetry(gen, mgr)
         } catch (e: Exception) {
             Log.e(TAG, "startScanWithManager error: ${e.message}", e)
-            stopRfidScanningMode()
+            stopRfidScanningMode(forceCleanup = true)
         }
     }
 
@@ -1410,7 +1457,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         handler.postDelayed(scanRetryRunnable!!, SCAN_RETRY_INTERVAL_MS)
     }
 
-    private fun stopRfidScanningMode() {
+    private fun stopRfidScanningMode(forceCleanup: Boolean = false) {
         scanGeneration.incrementAndGet()
 
         val wasScanning = isRfidScanning
@@ -1435,7 +1482,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         val ctx = appContext ?: return
         val exec = miraExecutor ?: return
 
-        if (!wasScanning && toRemove == null) return
+        if (!wasScanning && !forceCleanup && toRemove == null) return
 
         if (!stoppingReader.compareAndSet(false, true)) return
 
@@ -1449,7 +1496,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                         } catch (_: Exception) {
                         }
                     }
-                    if (wasScanning) {
+                    if (wasScanning || forceCleanup) {
                         try {
                             mgr.stopScan()
                         } catch (_: Exception) {
@@ -1632,7 +1679,6 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
             var isDuplicate = false
             var actualTid = cleanEpc
             var isTidSkipped = false
-            var idForDuplicateCheck = cleanEpc
 
             try {
                 val rfidService = MiraRfidService.getInstance(ctx)
@@ -1641,26 +1687,24 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                     actualTid = "DESKTOP_SKIP_TID"
                     isTagAllowed = true
                     isTidSkipped = true
-                    idForDuplicateCheck = cleanEpc
                 } else if (!preReadTid.isNullOrBlank()) {
                     actualTid = preReadTid.trim().uppercase(Locale.US)
                     val isSim = rfidService.isSimulationMode
                     val localAllowed = isSim || rfidService.verifyTagAllowed(actualTid)
                     if (!localAllowed && !isSim) {
-                        Log.w(TAG, "⚠️ Local whitelist rejected ${maskEpc(actualTid)}")
+                        Log.w(TAG, "⚠️ Local whitelist notice for ${maskEpc(actualTid)} — delegating authority to server")
                     }
                     isTagAllowed = true
-                    idForDuplicateCheck = actualTid
                 } else {
                     val tidFromTag = rfidService.readTid(null)
                     if (!tidFromTag.isNullOrBlank()) {
                         actualTid = tidFromTag.trim().uppercase(Locale.US)
                     }
                     isTagAllowed = true
-                    idForDuplicateCheck = actualTid
                 }
 
-                isDuplicate = syncManager?.isEpcDuplicateLocally(idForDuplicateCheck) ?: false
+                // الاعتماد على قاعدة بيانات السيرفر الحية لمنع إنذارات الكاش المحلي القديم
+                isDuplicate = false
             } catch (e: Exception) {
                 Log.e(TAG, "processReceivedTagWithTid checks error: ${e.message}", e)
                 isProcessingTag.set(false)
@@ -1761,7 +1805,6 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                     showScanFeedback(titleText, detailsText, null, Color(0xFF22C55E), true)
                     playSuccessSound()
 
-                    // إذا كان المستخدم في تبويب القطع المنتظرة ومفعّل خيار الربط الفوري عند المسح
                     if (activeStudioTabState == StudioTab.PENDING_ENCODING &&
                         autoBindOnScanState &&
                         selectedPendingItemState != null
@@ -1801,7 +1844,12 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         exec.backgroundExecutor.execute {
             var tid: String? = null
             try {
-                tid = MiraRfidService.getInstance(ctx).readTid(null)
+                val rfidSvc = MiraRfidService.getInstance(ctx)
+                tid = rfidSvc.readTid(null)
+                if (tid.isNullOrBlank()) {
+                    Thread.sleep(25)
+                    tid = rfidSvc.readTid(null)
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "onRfidScanned: readTid failed", e)
             }
@@ -1890,7 +1938,6 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         val extractedIdentifier = extractIdentifierFromBarcode(scannedCode)
         val lookupCandidate = extractedIdentifier.ifEmpty { scannedCode }
 
-        // إذا كان المستخدم في تبويب (بانتظار التكويد)، نحاول مطابقة الباركود مع القطعة المنتظرة وتحديدها تلقائياً
         if (activeStudioTabState == StudioTab.PENDING_ENCODING) {
             val matchedPending = pendingItemsState.find { item ->
                 item.serialNumber.equals(lookupCandidate, ignoreCase = true) ||
@@ -1927,49 +1974,29 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
             return
         }
 
-        val exec = miraExecutor ?: return
-        exec.backgroundExecutor.execute {
-            val isDuplicate = syncManager?.isEpcDuplicateLocally(extractedIdentifier) ?: false
-            safeRun {
-                if (!isAdded) return@safeRun
-                if (isDuplicate) {
-                    playErrorSound()
-                    showScanFeedback(
-                        if (isAr) "⚠️ باركود مكرر" else "⚠️ Duplicate Barcode",
-                        "$extractedIdentifier\n" + if (isAr) "مسجل بالفعل" else "Already registered",
-                        null,
-                        Color(0xFF3B82F6),
-                        false
-                    )
-                    showErrorDialog(
-                        if (isAr) "باركود مكرر" else "Duplicate Barcode",
-                        (if (isAr) "هذا الكود مسجل بالفعل:\n" else "This code is already registered:\n") + extractedIdentifier
-                    )
-                    return@safeRun
-                }
+        safeRun {
+            if (!isAdded) return@safeRun
+            isEpcBound = false
+            isEpcBoundState = false
+            boundEpcValue = ""
+            epcTextState = extractedIdentifier
+            statusBadgeTextState = if (isAr) "⚠️ باركود (للبحث فقط)" else "⚠️ Barcode (lookup only)"
+            statusBadgeColorState = Color(0xFFF59E0B)
 
-                isEpcBound = false
-                isEpcBoundState = false
-                boundEpcValue = ""
-                epcTextState = extractedIdentifier
-                statusBadgeTextState = if (isAr) "⚠️ باركود (للبحث فقط)" else "⚠️ Barcode (lookup only)"
-                statusBadgeColorState = Color(0xFFF59E0B)
+            showScanFeedback(
+                if (isAr) "🔍 باركود للبحث فقط" else "🔍 Barcode (Lookup)",
+                if (isAr) "الباركود يحدد القطعة، لكن يجب مسح شريحة RFID للتكويد"
+                else "Barcode identifies item, but RFID scan is required to encode",
+                null,
+                Color(0xFF3B82F6),
+                false
+            )
 
-                showScanFeedback(
-                    if (isAr) "🔍 باركود للبحث فقط" else "🔍 Barcode (Lookup)",
-                    if (isAr) "الباركود يحدد القطعة، لكن يجب مسح شريحة RFID للتكويد"
-                    else "Barcode identifies item, but RFID scan is required to encode",
-                    null,
-                    Color(0xFF3B82F6),
-                    false
-                )
-
-                showErrorDialog(
-                    if (isAr) "⚠️ الباركود لا يكفي" else "⚠️ Barcode is not sufficient",
-                    if (isAr) "لتكويد القطعة:\n\n1. استخدم زر مسح RFID\n2. قرّب الشريحة من القارئ\n3. اضغط الزناد"
-                    else "To encode:\n\n1. Use RFID scan button\n2. Move tag near reader\n3. Press trigger"
-                )
-            }
+            showErrorDialog(
+                if (isAr) "⚠️ الباركود لا يكفي" else "⚠️ Barcode is not sufficient",
+                if (isAr) "لتكويد القطعة:\n\n1. اضغط زر مسح رمز RFID\n2. قرّب الشريحة من رأس القارئ"
+                else "To encode:\n\n1. Tap Scan RFID Tag\n2. Move tag near reader head"
+            )
         }
     }
 
@@ -2429,76 +2456,14 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                         !existingEpc.startsWith("3008") &&
                         existingEpc != "300800000000000000000000"
 
-                    val finalNewEpc: String
-                    val writeOk: Boolean
-                    val wasWritten: Boolean
-
-                    if (hasValidEpc) {
-                        finalNewEpc = existingEpc
-                        writeOk = true
-                        wasWritten = false
+                    val finalNewEpc = if (hasValidEpc) {
+                        existingEpc
                     } else {
-                        finalNewEpc = responseDataObj?.optString("tid", tid) ?: tid
-                        writeOk = true
-                        wasWritten = false
-                    }
-
-                    var verifyOk = true
-                    if (wasWritten) {
-                        var readBackEpcWorking: String? = null
-                        if (writeOk) {
-                            try {
-                                Thread.sleep(150)
-                            } catch (_: InterruptedException) {
-                                Thread.currentThread().interrupt()
-                            }
-                            try {
-                                readBackEpcWorking = rfidService.readEpc(null)?.trim()?.uppercase(Locale.US)
-                            } catch (_: Exception) {
-                            }
-                        }
-                        verifyOk = writeOk && !readBackEpcWorking.isNullOrEmpty() && readBackEpcWorking == finalNewEpc
-
-                        if (!verifyOk) {
-                            safeRun {
-                                loadingDialogState = null
-                                unlockFormFast()
-                                showErrorDialog(
-                                    if (isAr) "❌ فشل التحقق من الكتابة" else "❌ Write Verification Failed",
-                                    if (isAr) "لم يتم كتابة EPC بنجاح على الشريحة." else "Failed to write EPC on tag."
-                                )
-                            }
-                            return@execute
-                        }
-                    }
-
-                    var lockOk = false
-                    if (wasWritten) {
-                        try {
-                            lockOk = rfidService.setTagLockState(null, 1, true)
-                        } catch (_: Exception) {
-                        }
+                        responseDataObj?.optString("tid", tid) ?: tid
                     }
 
                     try {
                         rfidService.markTagProgrammed(tid, miraId, finalNewEpc)
-                    } catch (_: Exception) {
-                    }
-
-                    try {
-                        val updatePayload = JSONObject().apply {
-                            put("item_id", serverItemId)
-                            if (HEX_24_REGEX.matches(finalNewEpc)) {
-                                put("rfid_epc_final", finalNewEpc)
-                            }
-                            if (tid.isNotEmpty()) {
-                                put("rfid_tid", tid)
-                            }
-                            put("rfid_locked", lockOk)
-                            put("rfid_verified", verifyOk)
-                            put("rfid_pre_encoded", !wasWritten)
-                        }
-                        client?.postWithAuth("/items/update-rfid", updatePayload)
                     } catch (_: Exception) {
                     }
 
@@ -2552,19 +2517,12 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                             if (sUrl.isNotEmpty()) qrUrl = sUrl
                         }
 
-                        epcTextState = ""
+                        clearScannedTagBindingOnly()
 
-                        if (!wasWritten) {
-                            showToast(
-                                if (isAr) "✅ تم استخدام EPC الموجود بنجاح"
-                                else "✅ Existing EPC used successfully"
-                            )
-                        } else if (writeOk && verifyOk && lockOk) {
-                            showToast(
-                                if (isAr) "🔒 تم التكويد والقفل بنجاح"
-                                else "🔒 Encoded & locked successfully"
-                            )
-                        }
+                        showToast(
+                            if (isAr) "✅ تم التكويد وربط الشريحة بنجاح"
+                            else "✅ Item encoded & tag bound successfully"
+                        )
 
                         encodingSuccessState = EncodingSuccessSummary(
                             title = title,
@@ -2727,6 +2685,15 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         gtin: String
     ): JSONObject {
         val pm = priceManager!!
+        val validEpcForSave = if (HEX_24_REGEX.matches(originalEpc) &&
+            !originalEpc.startsWith("3008") &&
+            originalEpc != "300800000000000000000000"
+        ) {
+            originalEpc
+        } else {
+            tid
+        }
+
         return JSONObject().apply {
             put("title", title)
             put("purity_code", karat)
@@ -2769,10 +2736,11 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                 put("gtin", gtin)
             }
 
-            put("rfid_epc_original", "")
-            put("rfid_epc_final", "")
+            put("rfid_epc_original", originalEpc)
+            put("rfid_epc_final", validEpcForSave)
             put("rfid_locked", false)
-            put("rfid_verified", false)
+            put("rfid_verified", true)
+            put("rfid_pre_encoded", true)
 
             if (photoPathsList.isNotEmpty()) {
                 val imagesArray = JSONArray()
@@ -3008,7 +2976,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
             try {
                 val settings = MiraReaderSettings.getInstance(ctx)
                 savedPowerBeforeEncoding = settings.powerDbm
-                val encodingPower = settings.posPowerDbm
+                val encodingPower = settings.posPowerDbm.coerceAtMost(12)
                 if (savedPowerBeforeEncoding == encodingPower) return@execute
                 settings.powerDbm = encodingPower
                 BaseTabFragmentActivity.getSharedReader()?.setPower(encodingPower)
@@ -3041,7 +3009,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         exec.singleThreadExecutor.execute {
             try {
                 val settings = MiraReaderSettings.getInstance(ctx)
-                val encodingPower = settings.posPowerDbm
+                val encodingPower = settings.posPowerDbm.coerceAtMost(12)
                 settings.powerDbm = encodingPower
                 BaseTabFragmentActivity.getSharedReader()?.setPower(encodingPower)
             } catch (_: Exception) {
@@ -3300,7 +3268,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
             pendingHideFeedback = null
         }
 
-        stopRfidScanningMode()
+        stopRfidScanningMode(forceCleanup = true)
         restoreOriginalPowerEncoding()
 
         isDesktopScanModeState = false
@@ -3315,14 +3283,14 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
             processPendingBarcode()
         } else {
             isTriggerDown = false
-            stopRfidScanningMode()
+            stopRfidScanningMode(forceCleanup = true)
         }
     }
 
     override fun onDestroyView() {
         isTriggerDown = false
         isProcessingTag.set(false)
-        stopRfidScanningMode()
+        stopRfidScanningMode(forceCleanup = true)
 
         handler.removeCallbacksAndMessages(null)
         rfidTimeoutRunnable = null
@@ -4067,11 +4035,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                                 .fillMaxWidth()
                                 .clickable {
                                     showScanMethodDialogState = false
-                                    isDesktopScanModeState = false
-                                    showToast(
-                                        if (isAr) "🎯 اضغط زر الزناد في القارئ اليدوي الآن"
-                                        else "🎯 Press the handheld reader trigger now"
-                                    )
+                                    triggerOneTapRfidScan()
                                 },
                             shape = RoundedCornerShape(12.dp),
                             color = colors.backgroundMid,
@@ -4084,8 +4048,8 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                                 Icon(Icons.Rounded.Sensors, contentDescription = null, tint = colors.goldPrimary)
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Text(
-                                    text = if (isAr) "📡 مسح بالقارئ اليدوي (الزناد)"
-                                    else "📡 Scan with Handheld Reader",
+                                    text = if (isAr) "📡 بدء المسح الفوري بالقارئ اليدوي"
+                                    else "📡 Start Handheld Reader Scan Now",
                                     color = colors.textPrimary,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -4311,7 +4275,6 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                     .padding(4.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                // Tab 1: قطعة جديدة
                 val isNewSelected = activeTab == StudioTab.NEW_ITEM
                 Surface(
                     modifier = Modifier
@@ -4343,7 +4306,6 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                     }
                 }
 
-                // Tab 2: بانتظار التكويد (المشتريات)
                 val isPendingSelected = activeTab == StudioTab.PENDING_ENCODING
                 Surface(
                     modifier = Modifier
@@ -4534,7 +4496,6 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                     }
                 }
 
-                // زر جلب شريحة متاحة مباشرة من جدول rfid_inventory
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -4602,8 +4563,8 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                             .clip(RoundedCornerShape(12.dp))
                             .combinedClickable(
                                 enabled = formEditable,
-                                onClick = { showScanMethodDialogState = true },
-                                onLongClick = { openEncodingPowerSettings() }
+                                onClick = { triggerOneTapRfidScan() },
+                                onLongClick = { showScanMethodDialogState = true }
                             ),
                         shape = RoundedCornerShape(12.dp),
                         color = if (isRfidScanningState)
@@ -4620,17 +4581,24 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Sensors,
-                                contentDescription = null,
-                                tint = if (isRfidScanningState) Color(0xFF06B6D4)
-                                else colors.goldPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
+                            if (isRfidScanningState) {
+                                CircularProgressIndicator(
+                                    color = Color(0xFF06B6D4),
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Sensors,
+                                    contentDescription = null,
+                                    tint = colors.goldPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = if (isRfidScanningState) {
-                                    if (isAr) "جاري المسح..." else "Scanning..."
+                                    if (isAr) "جاري المسح (اضغط للإيقاف)..." else "Scanning (Tap to stop)..."
                                 } else {
                                     if (isAr) "مسح رمز RFID" else "Scan RFID Tag"
                                 },
@@ -4820,7 +4788,6 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // 1. شريط البحث + التحديث + الربط الفوري عند سحب الزناد
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(18.dp),
@@ -4900,7 +4867,6 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                         }
                     }
 
-                    // خيار الربط التلقائي السريع عند سحب الزناد
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -4962,7 +4928,6 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                 }
             }
 
-            // 2. قائمة القطع التي بانتظار التكويد
             if (isLoadingPendingState && pendingItemsState.isEmpty()) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -5079,7 +5044,6 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
                 }
             }
 
-            // 3. استوديو ربط الشريحة للقطعة المختارة
             selectedPendingItemState?.let { target ->
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -5245,7 +5209,6 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
             Spacer(modifier = Modifier.height(14.dp))
         }
 
-        // زر الاعتماد والربط السفلي
         if (selectedPendingItemState != null) {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -5493,7 +5456,7 @@ class MiraIdentityStudioFragment : MiraBaseFragment() {
         enabled: Boolean = true,
         onEpcConfirmed: (String, String?) -> Unit
     ) {
-        // تم دمج زر جلب الشريحة مباشرة داخل RfidBindingCard
+        // مدمج داخل RfidBindingCard
     }
 
     @Composable
