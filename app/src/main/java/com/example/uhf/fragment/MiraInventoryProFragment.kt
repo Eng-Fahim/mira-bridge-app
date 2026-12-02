@@ -537,16 +537,14 @@ class MiraInventoryProFragment : MiraBaseFragment() {
             }
         }
     }
-
     private fun isDescendantOf(child: View, ancestor: View): Boolean {
-        var parent = child.parent
-        while (parent is View) {
-            if (parent === ancestor) return true
-            parent = parent.parent
+        var current: android.view.ViewParent? = child.parent
+        while (current != null) {
+            if (current === ancestor) return true
+            current = current.parent
         }
         return false
     }
-
     private fun restoreHostBottomNavigation() {
         val act = activity
         if (act != null) {
