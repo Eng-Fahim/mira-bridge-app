@@ -1,6 +1,5 @@
 package com.example.uhf.fragment
 
-import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -28,6 +27,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -35,14 +35,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -52,6 +54,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import androidx.fragment.app.Fragment
+import com.example.uhf.R
 import com.example.uhf.activity.UHFMainActivity
 import com.example.uhf.api.MiraApiClient
 import com.example.uhf.manager.MiraBranchesManager
@@ -73,20 +76,82 @@ import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 // ═══════════════════════════════════════════════════════════════════════════════
-//  نظام الألوان الفاخر لمنظومة الذهب MIRA ID™
+//  نظام الثيم والخط المنسجم مع التطبيق (Cairo + Light/Dark + Gold Identity)
 // ═══════════════════════════════════════════════════════════════════════════════
-private val GoldBgDeep        = Color(0xFF060A12)
-private val GoldCardGlass     = Color(0xFF0E1624)
-private val GoldCardElevated  = Color(0xFF152034)
-private val GoldBorderSubtle  = Color(0xFF23324D)
-private val GoldPrimary       = Color(0xFFF59E0B)
-private val GoldSoft          = Color(0xFFFBBF24)
-private val GoldCyanAccent    = Color(0xFF38BDF8)
-private val GoldEmeraldOk     = Color(0xFF10B981)
-private val GoldCrimsonErr    = Color(0xFFEF4444)
-private val GoldPurpleSession = Color(0xFFA855F7)
-private val GoldTextPrimary   = Color(0xFFF8FAFC)
-private val GoldTextSecondary = Color(0xFF94A3B8)
+private val MiraCairoFont: FontFamily = runCatching {
+    FontFamily(
+        Font(R.font.cairo_regular, FontWeight.Normal),
+        Font(R.font.cairo_semibold, FontWeight.SemiBold),
+        Font(R.font.cairo_bold, FontWeight.Bold)
+    )
+}.getOrElse { FontFamily.SansSerif }
+
+private data class MiraUiPalette(
+    val isDark: Boolean,
+    val bgDeep: Color,
+    val cardGlass: Color,
+    val cardElevated: Color,
+    val borderSubtle: Color,
+    val goldPrimary: Color,
+    val goldSoft: Color,
+    val cyanAccent: Color,
+    val emeraldOk: Color,
+    val crimsonErr: Color,
+    val purpleSession: Color,
+    val textPrimary: Color,
+    val textSecondary: Color
+)
+
+private fun resolveAppPalette(ctx: Context): MiraUiPalette {
+    val prefs = ctx.getSharedPreferences("MIRA_BRIDGE_SETTINGS", Context.MODE_PRIVATE)
+    val themePref = (prefs.getString("app_theme", "") ?: prefs.getString("theme_mode", "") ?: "")
+        .lowercase(Locale.US)
+    val nightMode = AppCompatDelegate.getDefaultNightMode()
+    val sysDark = (ctx.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+
+    val isDark = when {
+        themePref.contains("light") || themePref == "day" -> false
+        themePref.contains("dark") || themePref == "night" -> true
+        nightMode == AppCompatDelegate.MODE_NIGHT_YES -> true
+        nightMode == AppCompatDelegate.MODE_NIGHT_NO -> false
+        else -> sysDark
+    }
+
+    return if (isDark) {
+        MiraUiPalette(
+            isDark = true,
+            bgDeep = Color(0xFF060A12),
+            cardGlass = Color(0xFF0E1624),
+            cardElevated = Color(0xFF152034),
+            borderSubtle = Color(0xFF23324D),
+            goldPrimary = Color(0xFFF59E0B),
+            goldSoft = Color(0xFFFBBF24),
+            cyanAccent = Color(0xFF38BDF8),
+            emeraldOk = Color(0xFF10B981),
+            crimsonErr = Color(0xFFEF4444),
+            purpleSession = Color(0xFFA855F7),
+            textPrimary = Color(0xFFF8FAFC),
+            textSecondary = Color(0xFF94A3B8)
+        )
+    } else {
+        MiraUiPalette(
+            isDark = false,
+            bgDeep = Color(0xFFF4F6FA),
+            cardGlass = Color(0xFFFFFFFF),
+            cardElevated = Color(0xFFF8FAFC),
+            borderSubtle = Color(0xFFDBE3EF),
+            goldPrimary = Color(0xFFD97706),
+            goldSoft = Color(0xFFB45309),
+            cyanAccent = Color(0xFF0284C7),
+            emeraldOk = Color(0xFF059669),
+            crimsonErr = Color(0xFFDC2626),
+            purpleSession = Color(0xFF7E22CE),
+            textPrimary = Color(0xFF0F172A),
+            textSecondary = Color(0xFF475569)
+        )
+    }
+}
 
 class MiraInventoryFragment : Fragment() {
 
@@ -109,7 +174,6 @@ class MiraInventoryFragment : Fragment() {
         const val FILTER_MISSING = 3
     }
 
-    // الأقفال والعدادات الذرية عالية السرعة (Zero-Allocation Path)
     private val stateLock = Any()
     private val scanState = AtomicInteger(STATE_IDLE)
     private val snapshotDirty = AtomicBoolean(false)
@@ -133,7 +197,6 @@ class MiraInventoryFragment : Fragment() {
     @Volatile private var lastServerSyncSource = "Loading..."
     @Volatile private var serverSyncInProgress = false
 
-    // حالات واجهة Compose التفاعلية
     private val uiIsScanning = mutableStateOf(false)
     private val uiRfPower = mutableIntStateOf(30)
     private val uiSingleMode = mutableStateOf(false)
@@ -159,7 +222,6 @@ class MiraInventoryFragment : Fragment() {
     private val uiMissingItems = mutableStateOf<List<ServerCatalogItem>>(emptyList())
     private val uiSavedSessions = mutableStateOf<List<SavedInventorySession>>(emptyList())
 
-    // حالات النوافذ المنبثقة (Dialogs)
     private val showCompletionDialog = mutableStateOf<CompletionData?>(null)
     private val showComparisonDialog = mutableStateOf(false)
     private val showReportDialog = mutableStateOf(false)
@@ -168,13 +230,11 @@ class MiraInventoryFragment : Fragment() {
     private val selectedTagForDetail = mutableStateOf<FastTagRow?>(null)
     private val isSubmittingToServer = mutableStateOf(false)
 
-    // الجسور والأدوات
     private var apiClient: MiraApiClient? = null
     private var localCache: MiraLocalItemCache? = null
     private var mainActivity: UHFMainActivity? = null
     private var rootComposeView: ComposeView? = null
     private var listenerRegistered = false
-    private val hiddenNavViews = ArrayList<View>()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var refreshRunnable: Runnable? = null
@@ -190,10 +250,6 @@ class MiraInventoryFragment : Fragment() {
     private var mTagGetTid: Method? = null
     private var mTagGetRssi: Method? = null
 
-    // ═══════════════════════════════════════════════════════════════════════════
-    //  دورة حياة الـ Fragment
-    // ═══════════════════════════════════════════════════════════════════════════
-
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
@@ -208,7 +264,6 @@ class MiraInventoryFragment : Fragment() {
         loadSavedSessionsFromDisk(appCtx)
         initChainwayHardwareBridge()
         resetAndIsolateReaderAndState(resetPowerToMax = true)
-
         loadServerCatalogFromApiAndCache(forceRemoteRefresh = false)
 
         return ComposeView(ctx).apply {
@@ -220,22 +275,14 @@ class MiraInventoryFragment : Fragment() {
         }
     }
 
-    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
-        super.onViewCreated(view, savedInstanceState)
-        hideActivityBottomNavigation()
-    }
-
     override fun onResume() {
         super.onResume()
-        hideActivityBottomNavigation()
-
         (activity as? UHFMainActivity)?.let { act ->
             mainActivity = act
             runCatching { act.setActiveRfidListener { payload -> onRfidScanned(payload) } }
             runCatching { act.setActiveInventoryBasicFragment(this) }
             listenerRegistered = true
         }
-
         isolateReaderHardwareState()
         applyRfPower(uiRfPower.intValue)
     }
@@ -249,7 +296,6 @@ class MiraInventoryFragment : Fragment() {
         if (isScanning()) {
             stopInventory()
         }
-        restoreActivityBottomNavigation()
     }
 
     override fun onDestroyView() {
@@ -272,58 +318,10 @@ class MiraInventoryFragment : Fragment() {
             }
         }
         mainActivity = null
-        restoreActivityBottomNavigation()
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    //  إخفاء واستعادة شريط الملاحة السفلي
-    // ═══════════════════════════════════════════════════════════════════════════
-
-    private fun hideActivityBottomNavigation() {
-        val decor = activity?.window?.decorView ?: return
-        decor.post {
-            if (!isAdded || activity == null) return@post
-            findAndHideBottomNavRecursive(decor)
-        }
-    }
-
-    private fun findAndHideBottomNavRecursive(v: View?) {
-        if (v == null) return
-        val clsName = v.javaClass.name.lowercase(Locale.US)
-        val idName = runCatching {
-            if (v.id != View.NO_ID) v.resources.getResourceEntryName(v.id).lowercase(Locale.US) else ""
-        }.getOrDefault("")
-
-        val isBottomNav = clsName.contains("bottomnavigationview") ||
-                clsName.contains("navigationbarview") ||
-                idName.contains("bottom_nav") ||
-                idName.contains("bottomnav") ||
-                idName.contains("bottom_bar") ||
-                idName.contains("bottombar") ||
-                idName == "nav_view"
-
-        if (isBottomNav && v.visibility == View.VISIBLE) {
-            v.visibility = View.GONE
-            if (!hiddenNavViews.contains(v)) hiddenNavViews.add(v)
-            return
-        }
-
-        if (v is ViewGroup) {
-            for (i in 0 until v.childCount) {
-                findAndHideBottomNavRecursive(v.getChildAt(i))
-            }
-        }
-    }
-
-    private fun restoreActivityBottomNavigation() {
-        hiddenNavViews.forEach { v ->
-            runCatching { v.visibility = View.VISIBLE }
-        }
-        hiddenNavViews.clear()
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    //  عزل وتصفير قارئ UHF بالكامل
+    //  عزل وتصفير قارئ UHF والتحكم بالمسح
     // ═══════════════════════════════════════════════════════════════════════════
 
     private fun resetAndIsolateReaderAndState(resetPowerToMax: Boolean) {
@@ -345,7 +343,6 @@ class MiraInventoryFragment : Fragment() {
             uiRfPower.intValue = 30
             saveIntPref("inventory_power", 30)
         }
-
         isolateReaderHardwareState()
     }
 
@@ -377,10 +374,6 @@ class MiraInventoryFragment : Fragment() {
             start()
         }
     }
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    //  التحكم بالمسح والزناد الفيزيائي (Public API لـ UHFMainActivity)
-    // ═══════════════════════════════════════════════════════════════════════════
 
     fun isScanning(): Boolean = scanState.get() == STATE_SCANNING
 
@@ -734,7 +727,7 @@ class MiraInventoryFragment : Fragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    //  الميزات المتقدمة: الجلسات + لقطة الشاشة + الاعتماد + التقرير والإرسال
+    //  الميزات المتقدمة: الجلسات + لقطة الشاشة + الاعتماد + الإرسال المرن
     // ═══════════════════════════════════════════════════════════════════════════
 
     private fun buildComparisonSnapshot(): ComparisonSnapshot {
@@ -958,16 +951,12 @@ class MiraInventoryFragment : Fragment() {
         auditNotes: String = "",
         isApproved: Boolean = false
     ) {
-        val client = apiClient ?: return
+        val client = apiClient
         val arabic = isArabic()
         if (isSubmittingToServer.value) return
         isSubmittingToServer.value = true
 
         val snap = buildComparisonSnapshot()
-        showToastSafe(
-            if (arabic) "☁️ جاري رفع واعتماد الجرد على السيرفر..." else "☁️ Submitting audit to server...",
-            Toast.LENGTH_SHORT
-        )
 
         Thread({
             try {
@@ -1009,16 +998,32 @@ class MiraInventoryFragment : Fragment() {
                     put("scanned_tags", scannedArr)
                 }
 
-                val resp = client.submitInventoryAuditReport(payload)
+                // محاولة الإرسال عبر الدالة المخصصة ثم مسار احتياطي عام إذا لم يكن endpoint الجرد مفعلاً بعد
+                var resp = client?.submitInventoryAuditReport(payload)
+                val notMigratedMsg = resp?.error?.contains("لم تُنقل", ignoreCase = true) == true ||
+                        resp?.error?.contains("not", ignoreCase = true) == true
+                if ((resp == null || !resp.isSuccess) && notMigratedMsg && client != null) {
+                    resp = runCatching {
+                        val m = client.javaClass.getMethod("postWithAuth", String::class.java, JSONObject::class.java)
+                        @Suppress("UNCHECKED_CAST")
+                        m.invoke(client, "/inventory/audits", payload) as? com.example.uhf.api.MiraApiClient.ApiResponse
+                    }.getOrNull() ?: resp
+                }
+
                 val ok = resp != null && resp.isSuccess
                 mainHandler.post {
                     isSubmittingToServer.value = false
+                    // حفظ الجلسة محلياً دائماً حتى لا يضيع اعتماد المستخدم حتى لو لم يكن endpoint السيرفر جاهزاً بعد
+                    val stamp = SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date())
+                    val label = if (isApproved) {
+                        (if (arabic) "معتمد" else "Approved") + " • $stamp"
+                    } else {
+                        (if (arabic) "مسودة" else "Draft") + " • $stamp"
+                    }
+                    saveCurrentInventorySession(sessionName = label, approved = isApproved)
+                    showApprovalDialog.value = false
+
                     if (ok) {
-                        saveCurrentInventorySession(
-                            sessionName = if (isApproved) "معتمد • ${SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date())}" else "",
-                            approved = isApproved
-                        )
-                        showApprovalDialog.value = false
                         showToastSafe(
                             if (arabic) "✅ تم اعتماد ورفع الجرد للسيرفر بنجاح"
                             else "✅ Inventory audit approved & synced",
@@ -1026,8 +1031,8 @@ class MiraInventoryFragment : Fragment() {
                         )
                     } else {
                         showToastSafe(
-                            if (arabic) "⚠️ تعذر الحفظ على السيرفر: ${resp?.error ?: ""}"
-                            else "⚠️ Server submit failed",
+                            if (arabic) "💾 تم الاعتماد وحفظ الجلسة محلياً (مسار السيرفر قيد التفعيل)"
+                            else "💾 Saved locally (server route pending)",
                             Toast.LENGTH_LONG
                         )
                     }
@@ -1035,7 +1040,17 @@ class MiraInventoryFragment : Fragment() {
             } catch (e: Throwable) {
                 mainHandler.post {
                     isSubmittingToServer.value = false
-                    showToastSafe(if (arabic) "خطأ أثناء الإرسال للسيرفر" else "Error submitting", Toast.LENGTH_SHORT)
+                    saveCurrentInventorySession(
+                        sessionName = (if (arabic) "اعتماد محلي " else "Local Audit ") +
+                                SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date()),
+                        approved = isApproved
+                    )
+                    showApprovalDialog.value = false
+                    showToastSafe(
+                        if (arabic) "💾 تم حفظ الجلسة محلياً؛ تعذر الاتصال المباشر"
+                        else "💾 Saved locally; network error",
+                        Toast.LENGTH_SHORT
+                    )
                 }
             }
         }, "MiraPro-AuditSubmit").apply {
@@ -1290,19 +1305,23 @@ class MiraInventoryFragment : Fragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    //  الخطوة 2: واجهة Jetpack Compose العالمية الفاخرة + النوافذ التفاعلية
+    //  واجهة Jetpack Compose الملتزمة بثيم وخط التطبيق وبلا فراغ سفلي
     // ═══════════════════════════════════════════════════════════════════════════
+
     @Composable
     private fun MiraGoldInventoryScreen() {
+        val ctx = LocalContext.current
+        val palette = remember(ctx, AppCompatDelegate.getDefaultNightMode()) { resolveAppPalette(ctx) }
+        val focusManager = LocalFocusManager.current
         val arabic = isArabic()
         val layoutDir = if (arabic) LayoutDirection.Rtl else LayoutDirection.Ltr
+
         val scanning by uiIsScanning
         val rfPower by uiRfPower
         val singleMode by uiSingleMode
         val allowDuplicates by uiAllowDuplicates
         val soundEnabled by uiSoundEnabled
         val vibrateEnabled by uiVibrateEnabled
-        val workTimeText by uiWorkTimeText
         val matchMode by uiMatchMode
         val filterStatus by uiFilterStatus
         val searchQuery by uiSearchQuery
@@ -1320,7 +1339,6 @@ class MiraInventoryFragment : Fragment() {
         val scannedRows by uiScannedRows
         val missingItems by uiMissingItems
 
-        // نبض حي لمؤشر المسح النشط
         val infiniteTransition = rememberInfiniteTransition(label = "pulse")
         val pulseScale by infiniteTransition.animateFloat(
             initialValue = 1f,
@@ -1334,578 +1352,645 @@ class MiraInventoryFragment : Fragment() {
 
         val progressRatio = if (serverCount > 0) (matchedCount.toFloat() / serverCount.toFloat()).coerceIn(0f, 1f) else 0f
 
+        val baseTypography = remember { Typography() }
+        val miraTypography = remember {
+            Typography(
+                displayLarge = baseTypography.displayLarge.copy(fontFamily = MiraCairoFont),
+                displayMedium = baseTypography.displayMedium.copy(fontFamily = MiraCairoFont),
+                displaySmall = baseTypography.displaySmall.copy(fontFamily = MiraCairoFont),
+                headlineLarge = baseTypography.headlineLarge.copy(fontFamily = MiraCairoFont),
+                headlineMedium = baseTypography.headlineMedium.copy(fontFamily = MiraCairoFont),
+                headlineSmall = baseTypography.headlineSmall.copy(fontFamily = MiraCairoFont),
+                titleLarge = baseTypography.titleLarge.copy(fontFamily = MiraCairoFont),
+                titleMedium = baseTypography.titleMedium.copy(fontFamily = MiraCairoFont),
+                titleSmall = baseTypography.titleSmall.copy(fontFamily = MiraCairoFont),
+                bodyLarge = baseTypography.bodyLarge.copy(fontFamily = MiraCairoFont),
+                bodyMedium = baseTypography.bodyMedium.copy(fontFamily = MiraCairoFont),
+                bodySmall = baseTypography.bodySmall.copy(fontFamily = MiraCairoFont),
+                labelLarge = baseTypography.labelLarge.copy(fontFamily = MiraCairoFont),
+                labelMedium = baseTypography.labelMedium.copy(fontFamily = MiraCairoFont),
+                labelSmall = baseTypography.labelSmall.copy(fontFamily = MiraCairoFont)
+            )
+        }
+
+        val colorScheme = if (palette.isDark) {
+            darkColorScheme(
+                primary = palette.goldPrimary,
+                onPrimary = palette.bgDeep,
+                secondary = palette.cyanAccent,
+                background = palette.bgDeep,
+                surface = palette.cardGlass,
+                onBackground = palette.textPrimary,
+                onSurface = palette.textPrimary,
+                outline = palette.borderSubtle
+            )
+        } else {
+            lightColorScheme(
+                primary = palette.goldPrimary,
+                onPrimary = Color.White,
+                secondary = palette.cyanAccent,
+                background = palette.bgDeep,
+                surface = palette.cardGlass,
+                onBackground = palette.textPrimary,
+                onSurface = palette.textPrimary,
+                outline = palette.borderSubtle
+            )
+        }
+
         CompositionLocalProvider(LocalLayoutDirection provides layoutDir) {
-            Surface(
-                modifier = Modifier.fillMaxSize(),
-                color = GoldBgDeep
-            ) {
-                Column(
+            MaterialTheme(colorScheme = colorScheme, typography = miraTypography) {
+                Surface(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                        .imePadding(),
+                    color = palette.bgDeep
                 ) {
-                    // 1. الشريط العلوي الفاخر: الهوية + الموقع + أزرار القوة السريعة (10 / 20 / 30 dBm)
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = GoldCardGlass,
-                        border = BorderStroke(1.dp, GoldBorderSubtle)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(10.dp)
-                                    .scale(pulseScale)
-                                    .clip(CircleShape)
-                                    .background(if (scanning) GoldEmeraldOk else GoldSoft)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = if (arabic) "جرد الذهب الذكي • MIRA ID™" else "Gold Audit • MIRA ID™",
-                                    color = GoldTextPrimary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1
-                                )
-                                Text(
-                                    text = if (arabic) "فرع #$activeBranchId • ${getLocationLabel(location, true)}"
-                                    else "Branch #$activeBranchId • ${getLocationLabel(location, false)}",
-                                    color = GoldSoft,
-                                    fontSize = 10.sp,
-                                    maxLines = 1
-                                )
-                            }
-
-                            // أزرار القوة الفورية
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                listOf(10, 20, 30).forEach { pwr ->
-                                    val selected = when (pwr) {
-                                        10 -> rfPower <= 15
-                                        20 -> rfPower in 16..24
-                                        else -> rfPower >= 25
-                                    }
-                                    Surface(
-                                        modifier = Modifier.clickable { applyRfPower(pwr) },
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = if (selected) GoldPrimary else GoldBgDeep,
-                                        border = BorderStroke(1.dp, if (selected) GoldSoft else GoldBorderSubtle)
-                                    ) {
-                                        Text(
-                                            text = "${pwr}dB",
-                                            color = if (selected) GoldBgDeep else GoldTextSecondary,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            fontFamily = FontFamily.Monospace,
-                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 2. بطاقة التحكم والعتاد المدمجة (المدى + الوضع + الخيارات + الموقع)
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = GoldCardGlass,
-                        border = BorderStroke(1.dp, GoldBorderSubtle)
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            // صف شريط تمرير الطاقة
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = if (arabic) "المدى:" else "Power:",
-                                    color = GoldTextSecondary,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Slider(
-                                    value = rfPower.toFloat(),
-                                    onValueChange = { applyRfPower(it.roundToInt()) },
-                                    valueRange = 5f..30f,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(26.dp)
-                                        .padding(horizontal = 6.dp),
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = GoldSoft,
-                                        activeTrackColor = GoldPrimary,
-                                        inactiveTrackColor = GoldBorderSubtle
-                                    )
-                                )
-                                Text(
-                                    text = "$rfPower dBm",
-                                    color = GoldSoft,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                            }
-
-                            // صف الأوضاع والمؤقت
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                CompactToggleChip(
-                                    label = if (singleMode) "Single" else "Auto",
-                                    active = true,
-                                    accent = GoldCyanAccent,
-                                    enabled = !scanning
-                                ) { uiSingleMode.value = !singleMode }
-
-                                CompactToggleChip(
-                                    label = if (arabic) (if (!allowDuplicates) "بدون تكرار" else "بتكرار")
-                                    else (if (!allowDuplicates) "Unique" else "Repeat"),
-                                    active = !allowDuplicates,
-                                    accent = GoldPrimary,
-                                    enabled = !scanning
-                                ) { uiAllowDuplicates.value = !allowDuplicates }
-
-                                CompactToggleChip(
-                                    label = if (arabic) "صوت" else "Sound",
-                                    active = soundEnabled,
-                                    accent = GoldEmeraldOk,
-                                    enabled = true
-                                ) {
-                                    uiSoundEnabled.value = !soundEnabled
-                                    saveBoolPref("inventory_sound", !soundEnabled)
-                                }
-
-                                CompactToggleChip(
-                                    label = if (arabic) "اهتزاز" else "Vib",
-                                    active = vibrateEnabled,
-                                    accent = GoldEmeraldOk,
-                                    enabled = true
-                                ) {
-                                    uiVibrateEnabled.value = !vibrateEnabled
-                                    saveBoolPref("inventory_vibrate", !vibrateEnabled)
-                                }
-
-                                Spacer(Modifier.weight(1f))
-
-                                // تبديل موقع الجرد (صالة العرض / الخزنة)
-                                CompactToggleChip(
-                                    label = getLocationLabel(location, arabic),
-                                    active = true,
-                                    accent = GoldPurpleSession,
-                                    enabled = !scanning
-                                ) {
-                                    val nextLoc = if (location == "showroom") "vault" else "showroom"
-                                    activeLocation = nextLoc
-                                    uiLocation.value = nextLoc
-                                    saveBoolPref("inventory_location_vault", nextLoc == "vault")
-                                    context?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                                        ?.edit()?.putString("inventory_location", nextLoc)?.apply()
-                                    loadServerCatalogFromApiAndCache(forceRemoteRefresh = true)
-                                }
-                            }
-                        }
-                    }
-
-                    // 3. شريط الإجراءات الرئيسي + أدوات الجرد المتقدمة (الاعتماد، الجلسات، لقطة، التقرير)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        val startBtnColor by animateColorAsState(
-                            targetValue = if (scanning) GoldCrimsonErr else GoldEmeraldOk,
-                            label = "scanBtnCol"
-                        )
-                        Button(
-                            onClick = { if (scanning) stopInventory() else startInventory() },
-                            modifier = Modifier
-                                .weight(1.15f)
-                                .height(38.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 6.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = startBtnColor)
-                        ) {
-                            Text(
-                                text = if (scanning) (if (arabic) "⏹ إيقاف" else "⏹ Stop")
-                                else (if (arabic) "▶ بدء الجرد" else "▶ Start"),
-                                color = if (scanning) Color.White else GoldBgDeep,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.ExtraBold
-                            )
-                        }
-
-                        OutlinedButton(
-                            onClick = { clearScannedTags() },
-                            modifier = Modifier
-                                .weight(0.68f)
-                                .height(38.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 4.dp),
-                            border = BorderStroke(1.dp, GoldPrimary),
-                            colors = ButtonDefaults.outlinedButtonColors(containerColor = GoldCardGlass)
-                        ) {
-                            Text(
-                                text = if (arabic) "مسح" else "Clear",
-                                color = GoldSoft,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-
-                        Button(
-                            onClick = {
-                                if (isScanning()) stopInventory()
-                                showComparisonDialog.value = true
-                            },
-                            modifier = Modifier
-                                .weight(0.95f)
-                                .height(38.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 4.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = GoldCyanAccent)
-                        ) {
-                            Text(
-                                text = if (arabic) "المقارنة" else "Compare",
-                                color = GoldBgDeep,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-
-                        Button(
-                            onClick = {
-                                if (isScanning()) stopInventory()
-                                showReportDialog.value = true
-                            },
-                            modifier = Modifier
-                                .weight(0.95f)
-                                .height(38.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 4.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = GoldSoft)
-                        ) {
-                            Text(
-                                text = if (arabic) "📊 التقرير" else "📊 Report",
-                                color = GoldBgDeep,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-
-                    // 4. شريط الإجراءات المتقدمة (حفظ/استرجاع جلسة • لقطة شاشة • اعتماد وإرسال للسيرفر)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        ProActionPill(
-                            modifier = Modifier.weight(1f),
-                            label = if (arabic) "💾 الجلسات (${uiSavedSessions.value.size})" else "💾 Sessions",
-                            borderColor = GoldPurpleSession,
-                            textColor = Color(0xFFD8B4FE)
-                        ) {
-                            if (isScanning()) stopInventory()
-                            showSessionsDialog.value = true
-                        }
-
-                        ProActionPill(
-                            modifier = Modifier.weight(0.9f),
-                            label = if (arabic) "📸 لقطة" else "📸 Snapshot",
-                            borderColor = GoldCyanAccent,
-                            textColor = GoldCyanAccent
-                        ) {
-                            captureAndShareScreenshot()
-                        }
-
-                        ProActionPill(
-                            modifier = Modifier.weight(1.15f),
-                            label = if (arabic) "✅ اعتماد للسيرفر" else "✅ Approve & Sync",
-                            borderColor = GoldEmeraldOk,
-                            textColor = GoldEmeraldOk
-                        ) {
-                            if (isScanning()) stopInventory()
-                            showApprovalDialog.value = true
-                        }
-                    }
-
-                    // 5. لوحة المؤشرات الحية الفاخرة (KPIs + شريط التقدم + الوزن الفعلي)
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = GoldCardElevated,
-                        border = BorderStroke(1.dp, GoldBorderSubtle)
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        // 1. الشريط العلوي: الهوية + الموقع + أزرار القوة السريعة
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = palette.cardGlass,
+                            border = BorderStroke(1.dp, palette.borderSubtle)
                         ) {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                KpiBadge("TAG", "$tagCount", GoldCrimsonErr)
-                                KpiBadge("MATCH", "$matchedCount/$serverCount", GoldEmeraldOk)
-                                KpiBadge(
-                                    if (arabic) "الوزن" else "WT",
-                                    String.format(Locale.US, "%.2fg", matchedWeight),
-                                    GoldSoft
-                                )
-                                KpiBadge("ALL", "$allReads", GoldCyanAccent)
-                                Text(
-                                    text = String.format(Locale.US, "%.1fs • ⚡%d/s", elapsedSec, readsRate),
-                                    color = GoldTextSecondary,
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                            }
-
-                            // شريط التقدم البصري لاكتمال الجرد
-                            LinearProgressIndicator(
-                                progress = { progressRatio },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(5.dp)
-                                    .clip(RoundedCornerShape(4.dp)),
-                                color = if (progressRatio >= 1f) GoldEmeraldOk else GoldPrimary,
-                                trackColor = GoldBgDeep
-                            )
-                        }
-                    }
-
-                    // 6. شريط البحث والفلترة الفورية
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = searchQuery,
-                            onValueChange = { uiSearchQuery.value = it },
-                            modifier = Modifier
-                                .weight(1.2f)
-                                .height(46.dp),
-                            singleLine = true,
-                            placeholder = {
-                                Text(
-                                    text = if (arabic) "بحث EPC / TID / قطعة..." else "Search EPC/TID...",
-                                    fontSize = 10.5.sp,
-                                    color = GoldTextSecondary
-                                )
-                            },
-                            textStyle = LocalTextStyle.current.copy(
-                                color = GoldTextPrimary,
-                                fontSize = 11.sp
-                            ),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = GoldCardGlass,
-                                unfocusedContainerColor = GoldCardGlass,
-                                focusedBorderColor = GoldPrimary,
-                                unfocusedBorderColor = GoldBorderSubtle
-                            )
-                        )
-
-                        // زر تبديل وضع المطابقة (EPC+TID / EPC / TID)
-                        Surface(
-                            modifier = Modifier
-                                .height(46.dp)
-                                .clickable {
-                                    uiMatchMode.intValue = (matchMode + 1) % 3
-                                    refreshSnapshotNow()
-                                },
-                            shape = RoundedCornerShape(12.dp),
-                            color = GoldCardGlass,
-                            border = BorderStroke(1.dp, GoldBorderSubtle)
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 8.dp)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = when (matchMode) {
-                                        MATCH_MODE_EPC -> "EPC"
-                                        MATCH_MODE_TID -> "TID"
-                                        else -> "EPC+TID"
-                                    },
-                                    color = GoldCyanAccent,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = FontFamily.Monospace
+                                Box(
+                                    modifier = Modifier
+                                        .size(9.dp)
+                                        .scale(pulseScale)
+                                        .clip(CircleShape)
+                                        .background(if (scanning) palette.emeraldOk else palette.goldSoft)
                                 )
+                                Spacer(Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (arabic) "جرد الذهب الذكي • MIRA ID™" else "Gold Audit • MIRA ID™",
+                                        color = palette.textPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = if (arabic) "فرع #$activeBranchId • ${getLocationLabel(location, true)}"
+                                        else "Branch #$activeBranchId • ${getLocationLabel(location, false)}",
+                                        color = palette.goldSoft,
+                                        fontSize = 10.sp,
+                                        maxLines = 1
+                                    )
+                                }
+
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    listOf(10, 20, 30).forEach { pwr ->
+                                        val selected = when (pwr) {
+                                            10 -> rfPower <= 15
+                                            20 -> rfPower in 16..24
+                                            else -> rfPower >= 25
+                                        }
+                                        Surface(
+                                            modifier = Modifier.clickable { applyRfPower(pwr) },
+                                            shape = RoundedCornerShape(9.dp),
+                                            color = if (selected) palette.goldPrimary else palette.bgDeep,
+                                            border = BorderStroke(1.dp, if (selected) palette.goldSoft else palette.borderSubtle)
+                                        ) {
+                                            Text(
+                                                text = "${pwr}dB",
+                                                color = if (selected) palette.bgDeep else palette.textSecondary,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = FontFamily.Monospace,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
 
-                        // زر تبديل فلتر الحالة (الكل / مطابق / غير مسجل / ناقص)
+                        // 2. بطاقة التحكم والعتاد المدمجة
                         Surface(
-                            modifier = Modifier
-                                .height(46.dp)
-                                .clickable { uiFilterStatus.intValue = (filterStatus + 1) % 4 },
-                            shape = RoundedCornerShape(12.dp),
-                            color = GoldCardGlass,
-                            border = BorderStroke(1.dp, GoldBorderSubtle)
+                            shape = RoundedCornerShape(14.dp),
+                            color = palette.cardGlass,
+                            border = BorderStroke(1.dp, palette.borderSubtle)
                         ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 8.dp)
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = if (arabic) "المدى:" else "Power:",
+                                        color = palette.textSecondary,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Slider(
+                                        value = rfPower.toFloat(),
+                                        onValueChange = { applyRfPower(it.roundToInt()) },
+                                        valueRange = 5f..30f,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(24.dp)
+                                            .padding(horizontal = 6.dp),
+                                        colors = SliderDefaults.colors(
+                                            thumbColor = palette.goldSoft,
+                                            activeTrackColor = palette.goldPrimary,
+                                            inactiveTrackColor = palette.borderSubtle
+                                        )
+                                    )
+                                    Text(
+                                        text = "$rfPower dBm",
+                                        color = palette.goldSoft,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    CompactToggleChip(
+                                        palette = palette,
+                                        label = if (singleMode) "Single" else "Auto",
+                                        active = true,
+                                        accent = palette.cyanAccent,
+                                        enabled = !scanning
+                                    ) { uiSingleMode.value = !singleMode }
+
+                                    CompactToggleChip(
+                                        palette = palette,
+                                        label = if (arabic) (if (!allowDuplicates) "بدون تكرار" else "بتكرار")
+                                        else (if (!allowDuplicates) "Unique" else "Repeat"),
+                                        active = !allowDuplicates,
+                                        accent = palette.goldPrimary,
+                                        enabled = !scanning
+                                    ) { uiAllowDuplicates.value = !allowDuplicates }
+
+                                    CompactToggleChip(
+                                        palette = palette,
+                                        label = if (arabic) "صوت" else "Sound",
+                                        active = soundEnabled,
+                                        accent = palette.emeraldOk,
+                                        enabled = true
+                                    ) {
+                                        uiSoundEnabled.value = !soundEnabled
+                                        saveBoolPref("inventory_sound", !soundEnabled)
+                                    }
+
+                                    CompactToggleChip(
+                                        palette = palette,
+                                        label = if (arabic) "اهتزاز" else "Vib",
+                                        active = vibrateEnabled,
+                                        accent = palette.emeraldOk,
+                                        enabled = true
+                                    ) {
+                                        uiVibrateEnabled.value = !vibrateEnabled
+                                        saveBoolPref("inventory_vibrate", !vibrateEnabled)
+                                    }
+
+                                    Spacer(Modifier.weight(1f))
+
+                                    CompactToggleChip(
+                                        palette = palette,
+                                        label = getLocationLabel(location, arabic),
+                                        active = true,
+                                        accent = palette.purpleSession,
+                                        enabled = !scanning
+                                    ) {
+                                        val nextLoc = if (location == "showroom") "vault" else "showroom"
+                                        activeLocation = nextLoc
+                                        uiLocation.value = nextLoc
+                                        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                            .edit().putString("inventory_location", nextLoc).apply()
+                                        loadServerCatalogFromApiAndCache(forceRemoteRefresh = true)
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3. شريط الإجراءات الرئيسي
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            val startBtnColor by animateColorAsState(
+                                targetValue = if (scanning) palette.crimsonErr else palette.emeraldOk,
+                                label = "scanBtnCol"
+                            )
+                            Button(
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    if (scanning) stopInventory() else startInventory()
+                                },
+                                modifier = Modifier
+                                    .weight(1.15f)
+                                    .height(36.dp),
+                                shape = RoundedCornerShape(11.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = startBtnColor)
                             ) {
                                 Text(
-                                    text = when (filterStatus) {
-                                        FILTER_MATCHED -> if (arabic) "مطابق ($matchedCount)" else "Matched"
-                                        FILTER_UNREG -> if (arabic) "زائد" else "Extra"
-                                        FILTER_MISSING -> if (arabic) "ناقص ($missingCount)" else "Missing"
-                                        else -> if (arabic) "الكل" else "All"
-                                    },
-                                    color = when (filterStatus) {
-                                        FILTER_MATCHED -> GoldEmeraldOk
-                                        FILTER_UNREG -> GoldSoft
-                                        FILTER_MISSING -> GoldCrimsonErr
-                                        else -> GoldTextPrimary
-                                    },
-                                    fontSize = 10.sp,
+                                    text = if (scanning) (if (arabic) "⏹ إيقاف" else "⏹ Stop")
+                                    else (if (arabic) "▶ بدء الجرد" else "▶ Start"),
+                                    color = if (scanning) Color.White else palette.bgDeep,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                            }
+
+                            OutlinedButton(
+                                onClick = { focusManager.clearFocus(); clearScannedTags() },
+                                modifier = Modifier
+                                    .weight(0.68f)
+                                    .height(36.dp),
+                                shape = RoundedCornerShape(11.dp),
+                                contentPadding = PaddingValues(horizontal = 4.dp),
+                                border = BorderStroke(1.dp, palette.goldPrimary),
+                                colors = ButtonDefaults.outlinedButtonColors(containerColor = palette.cardGlass)
+                            ) {
+                                Text(
+                                    text = if (arabic) "مسح" else "Clear",
+                                    color = palette.goldSoft,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+
+                            Button(
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    if (isScanning()) stopInventory()
+                                    showComparisonDialog.value = true
+                                },
+                                modifier = Modifier
+                                    .weight(0.95f)
+                                    .height(36.dp),
+                                shape = RoundedCornerShape(11.dp),
+                                contentPadding = PaddingValues(horizontal = 4.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.cyanAccent)
+                            ) {
+                                Text(
+                                    text = if (arabic) "المقارنة" else "Compare",
+                                    color = palette.bgDeep,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+
+                            Button(
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    if (isScanning()) stopInventory()
+                                    showReportDialog.value = true
+                                },
+                                modifier = Modifier
+                                    .weight(0.95f)
+                                    .height(36.dp),
+                                shape = RoundedCornerShape(11.dp),
+                                contentPadding = PaddingValues(horizontal = 4.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.goldSoft)
+                            ) {
+                                Text(
+                                    text = if (arabic) "📊 التقرير" else "📊 Report",
+                                    color = palette.bgDeep,
+                                    fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
                         }
-                    }
 
-                    // 7. قائمة الشرائح الفاخرة (LazyColumn عالية الأداء)
-                    val queryLower = searchQuery.trim().lowercase(Locale.US)
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
-                        contentPadding = PaddingValues(bottom = 20.dp)
-                    ) {
-                        if (filterStatus == FILTER_MISSING) {
-                            val filteredMissing = missingItems.filter { m ->
-                                matchesQuery(m.epc, m.tid, m.title, m.serialNumber, queryLower)
+                        // 4. شريط الإجراءات المتقدمة (الجلسات • لقطة • اعتماد)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            ProActionPill(
+                                palette = palette,
+                                modifier = Modifier.weight(1f),
+                                label = if (arabic) "💾 الجلسات (${uiSavedSessions.value.size})" else "💾 Sessions",
+                                borderColor = palette.purpleSession,
+                                textColor = palette.purpleSession
+                            ) {
+                                focusManager.clearFocus()
+                                if (isScanning()) stopInventory()
+                                showSessionsDialog.value = true
                             }
-                            items(filteredMissing, key = { "miss_${it.internalIndex}_${it.epc}" }) { item ->
-                                MissingItemCard(item, arabic)
+
+                            ProActionPill(
+                                palette = palette,
+                                modifier = Modifier.weight(0.9f),
+                                label = if (arabic) "📸 لقطة" else "📸 Snapshot",
+                                borderColor = palette.cyanAccent,
+                                textColor = palette.cyanAccent
+                            ) {
+                                focusManager.clearFocus()
+                                captureAndShareScreenshot()
                             }
-                        } else {
-                            val filteredRows = scannedRows.filter { row ->
-                                val isMatched = row.serverItem != null
-                                if (filterStatus == FILTER_MATCHED && !isMatched) return@filter false
-                                if (filterStatus == FILTER_UNREG && isMatched) return@filter false
-                                matchesQuery(
-                                    row.epc,
-                                    row.tid,
-                                    row.serverItem?.title ?: "",
-                                    row.serverItem?.serialNumber ?: "",
-                                    queryLower
+
+                            ProActionPill(
+                                palette = palette,
+                                modifier = Modifier.weight(1.15f),
+                                label = if (arabic) "✅ اعتماد للسيرفر" else "✅ Approve & Sync",
+                                borderColor = palette.emeraldOk,
+                                textColor = palette.emeraldOk
+                            ) {
+                                focusManager.clearFocus()
+                                if (isScanning()) stopInventory()
+                                showApprovalDialog.value = true
+                            }
+                        }
+
+                        // 5. لوحة المؤشرات الحية وشريط التقدم
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = palette.cardElevated,
+                            border = BorderStroke(1.dp, palette.borderSubtle)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    KpiBadge(palette, "TAG", "$tagCount", palette.crimsonErr)
+                                    KpiBadge(palette, "MATCH", "$matchedCount/$serverCount", palette.emeraldOk)
+                                    KpiBadge(
+                                        palette,
+                                        if (arabic) "الوزن" else "WT",
+                                        String.format(Locale.US, "%.2fg", matchedWeight),
+                                        palette.goldSoft
+                                    )
+                                    KpiBadge(palette, "ALL", "$allReads", palette.cyanAccent)
+                                    Text(
+                                        text = String.format(Locale.US, "%.1fs • ⚡%d/s", elapsedSec, readsRate),
+                                        color = palette.textSecondary,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+
+                                LinearProgressIndicator(
+                                    progress = { progressRatio },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .clip(RoundedCornerShape(4.dp)),
+                                    color = if (progressRatio >= 1f) palette.emeraldOk else palette.goldPrimary,
+                                    trackColor = palette.bgDeep
                                 )
                             }
-                            items(filteredRows, key = { it.key }) { row ->
-                                ScannedTagCard(row, arabic) {
-                                    selectedTagForDetail.value = row
+                        }
+
+                        // 6. شريط البحث والفلترة
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { uiSearchQuery.value = it },
+                                modifier = Modifier
+                                    .weight(1.2f)
+                                    .height(46.dp),
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+                                placeholder = {
+                                    Text(
+                                        text = if (arabic) "بحث EPC / TID / قطعة..." else "Search EPC/TID...",
+                                        fontSize = 10.5.sp,
+                                        color = palette.textSecondary
+                                    )
+                                },
+                                textStyle = LocalTextStyle.current.copy(
+                                    color = palette.textPrimary,
+                                    fontSize = 11.sp,
+                                    fontFamily = MiraCairoFont
+                                ),
+                                shape = RoundedCornerShape(11.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedContainerColor = palette.cardGlass,
+                                    unfocusedContainerColor = palette.cardGlass,
+                                    focusedBorderColor = palette.goldPrimary,
+                                    unfocusedBorderColor = palette.borderSubtle
+                                )
+                            )
+
+                            Surface(
+                                modifier = Modifier
+                                    .height(46.dp)
+                                    .clickable {
+                                        focusManager.clearFocus()
+                                        uiMatchMode.intValue = (matchMode + 1) % 3
+                                        refreshSnapshotNow()
+                                    },
+                                shape = RoundedCornerShape(11.dp),
+                                color = palette.cardGlass,
+                                border = BorderStroke(1.dp, palette.borderSubtle)
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 8.dp)
+                                ) {
+                                    Text(
+                                        text = when (matchMode) {
+                                            MATCH_MODE_EPC -> "EPC"
+                                            MATCH_MODE_TID -> "TID"
+                                            else -> "EPC+TID"
+                                        },
+                                        color = palette.cyanAccent,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                modifier = Modifier
+                                    .height(46.dp)
+                                    .clickable {
+                                        focusManager.clearFocus()
+                                        uiFilterStatus.intValue = (filterStatus + 1) % 4
+                                    },
+                                shape = RoundedCornerShape(11.dp),
+                                color = palette.cardGlass,
+                                border = BorderStroke(1.dp, palette.borderSubtle)
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 8.dp)
+                                ) {
+                                    Text(
+                                        text = when (filterStatus) {
+                                            FILTER_MATCHED -> if (arabic) "مطابق ($matchedCount)" else "Matched"
+                                            FILTER_UNREG -> if (arabic) "زائد" else "Extra"
+                                            FILTER_MISSING -> if (arabic) "ناقص ($missingCount)" else "Missing"
+                                            else -> if (arabic) "الكل" else "All"
+                                        },
+                                        color = when (filterStatus) {
+                                            FILTER_MATCHED -> palette.emeraldOk
+                                            FILTER_UNREG -> palette.goldSoft
+                                            FILTER_MISSING -> palette.crimsonErr
+                                            else -> palette.textPrimary
+                                        },
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+
+                        // 7. قائمة الشرائح تملأ كامل المساحة المتبقية دون فراغ سفلي
+                        val queryLower = searchQuery.trim().lowercase(Locale.US)
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                            contentPadding = PaddingValues(bottom = 4.dp)
+                        ) {
+                            if (filterStatus == FILTER_MISSING) {
+                                val filteredMissing = missingItems.filter { m ->
+                                    matchesQuery(m.epc, m.tid, m.title, m.serialNumber, queryLower)
+                                }
+                                items(filteredMissing, key = { "miss_${it.internalIndex}_${it.epc}" }) { item ->
+                                    MissingItemCard(palette, item)
+                                }
+                            } else {
+                                val filteredRows = scannedRows.filter { row ->
+                                    val isMatched = row.serverItem != null
+                                    if (filterStatus == FILTER_MATCHED && !isMatched) return@filter false
+                                    if (filterStatus == FILTER_UNREG && isMatched) return@filter false
+                                    matchesQuery(
+                                        row.epc,
+                                        row.tid,
+                                        row.serverItem?.title ?: "",
+                                        row.serverItem?.serialNumber ?: "",
+                                        queryLower
+                                    )
+                                }
+                                items(filteredRows, key = { it.key }) { row ->
+                                    ScannedTagCard(palette, row, arabic) {
+                                        focusManager.clearFocus()
+                                        selectedTagForDetail.value = row
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            // ═══════════════════════════════════════════════════════════════════
-            //  النوافذ المنبثقة المتقدمة (Dialogs)
-            // ═══════════════════════════════════════════════════════════════════
+                // ═══════════════════════════════════════════════════════════════════
+                //  النوافذ المنبثقة المتقدمة (مع دعم الكيبورد بشكل سليم)
+                // ═══════════════════════════════════════════════════════════════════
 
-            showCompletionDialog.value?.let { comp ->
-                AlertDialog(
-                    onDismissRequest = { showCompletionDialog.value = null },
-                    containerColor = GoldCardElevated,
-                    title = {
-                        Text(
-                            text = if (arabic) "✅ اكتمل الجرد المتوقع بنجاح" else "✅ Expected Inventory Complete",
-                            color = GoldEmeraldOk,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 16.sp
-                        )
-                    },
-                    text = {
-                        Text(
-                            text = if (arabic)
-                                "تمت قراءة ومطابقة جميع القطع المسجلة في السيرفر بنجاح!\n\n" +
-                                "• القطع المتوقعة: ${comp.expected}\n" +
-                                "• المطابقة فعلياً: ${comp.matched} / ${comp.expected}\n" +
-                                "• زمن الجرد: ${String.format(Locale.US, "%.1f", comp.elapsedSec)} ثانية"
-                            else
-                                "All expected server items have been scanned and matched!\n\n" +
-                                "• Expected: ${comp.expected}\n" +
-                                "• Matched: ${comp.matched} / ${comp.expected}\n" +
-                                "• Time: ${String.format(Locale.US, "%.1f", comp.elapsedSec)}s",
-                            color = GoldTextPrimary,
-                            fontSize = 13.sp
-                        )
-                    },
-                    confirmButton = {
-                        Button(
-                            onClick = {
-                                showCompletionDialog.value = null
-                                showApprovalDialog.value = true
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = GoldEmeraldOk)
-                        ) {
+                showCompletionDialog.value?.let { comp ->
+                    AlertDialog(
+                        onDismissRequest = { showCompletionDialog.value = null },
+                        containerColor = palette.cardElevated,
+                        title = {
                             Text(
-                                text = if (arabic) "✅ اعتماد للسيرفر" else "✅ Approve",
-                                color = GoldBgDeep,
-                                fontWeight = FontWeight.Bold
+                                text = if (arabic) "✅ اكتمل الجرد المتوقع بنجاح" else "✅ Expected Inventory Complete",
+                                color = palette.emeraldOk,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 16.sp
                             )
+                        },
+                        text = {
+                            Text(
+                                text = if (arabic)
+                                    "تمت قراءة ومطابقة جميع القطع المسجلة في السيرفر بنجاح!\n\n" +
+                                    "• القطع المتوقعة: ${comp.expected}\n" +
+                                    "• المطابقة فعلياً: ${comp.matched} / ${comp.expected}\n" +
+                                    "• زمن الجرد: ${String.format(Locale.US, "%.1f", comp.elapsedSec)} ثانية"
+                                else
+                                    "All expected server items have been scanned and matched!\n\n" +
+                                    "• Expected: ${comp.expected}\n" +
+                                    "• Matched: ${comp.matched} / ${comp.expected}\n" +
+                                    "• Time: ${String.format(Locale.US, "%.1f", comp.elapsedSec)}s",
+                                color = palette.textPrimary,
+                                fontSize = 13.sp
+                            )
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    showCompletionDialog.value = null
+                                    showApprovalDialog.value = true
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.emeraldOk)
+                            ) {
+                                Text(
+                                    text = if (arabic) "✅ اعتماد للسيرفر" else "✅ Approve",
+                                    color = palette.bgDeep,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = {
+                                showCompletionDialog.value = null
+                                showReportDialog.value = true
+                            }) {
+                                Text(if (arabic) "📊 التقرير" else "📊 Report", color = palette.goldSoft)
+                            }
                         }
-                    },
-                    dismissButton = {
-                        TextButton(onClick = {
-                            showCompletionDialog.value = null
-                            showReportDialog.value = true
-                        }) {
-                            Text(if (arabic) "📊 التقرير" else "📊 Report", color = GoldSoft)
-                        }
-                    }
-                )
-            }
+                    )
+                }
 
-            if (showComparisonDialog.value) {
-                ServerComparisonDialog(arabic = arabic, onDismiss = { showComparisonDialog.value = false })
-            }
+                if (showComparisonDialog.value) {
+                    ServerComparisonDialog(palette = palette, arabic = arabic, onDismiss = { showComparisonDialog.value = false })
+                }
 
-            if (showReportDialog.value) {
-                ProfessionalReportDialog(arabic = arabic, onDismiss = { showReportDialog.value = false })
-            }
+                if (showReportDialog.value) {
+                    ProfessionalReportDialog(palette = palette, arabic = arabic, onDismiss = { showReportDialog.value = false })
+                }
 
-            if (showSessionsDialog.value) {
-                SessionsManagerDialog(arabic = arabic, onDismiss = { showSessionsDialog.value = false })
-            }
+                if (showSessionsDialog.value) {
+                    SessionsManagerDialog(palette = palette, arabic = arabic, onDismiss = { showSessionsDialog.value = false })
+                }
 
-            if (showApprovalDialog.value) {
-                ApprovalAndSubmitDialog(arabic = arabic, onDismiss = { showApprovalDialog.value = false })
-            }
+                if (showApprovalDialog.value) {
+                    ApprovalAndSubmitDialog(palette = palette, arabic = arabic, onDismiss = { showApprovalDialog.value = false })
+                }
 
-            selectedTagForDetail.value?.let { detailRow ->
-                TagDetailDialog(row = detailRow, arabic = arabic, onDismiss = { selectedTagForDetail.value = null })
+                selectedTagForDetail.value?.let { detailRow ->
+                    TagDetailDialog(palette = palette, row = detailRow, arabic = arabic, onDismiss = { selectedTagForDetail.value = null })
+                }
             }
         }
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    //  مكونات واجهة Compose الفرعية
+    //  مكونات الواجهة الفرعية
     // ═══════════════════════════════════════════════════════════════════════════
 
     @Composable
     private fun CompactToggleChip(
+        palette: MiraUiPalette,
         label: String,
         active: Boolean,
         accent: Color,
@@ -1915,12 +2000,12 @@ class MiraInventoryFragment : Fragment() {
         Surface(
             modifier = Modifier.clickable(enabled = enabled, onClick = onClick),
             shape = RoundedCornerShape(8.dp),
-            color = if (active) accent.copy(alpha = 0.16f) else GoldBgDeep,
-            border = BorderStroke(1.dp, if (active) accent else GoldBorderSubtle)
+            color = if (active) accent.copy(alpha = 0.16f) else palette.bgDeep,
+            border = BorderStroke(1.dp, if (active) accent else palette.borderSubtle)
         ) {
             Text(
                 text = label,
-                color = if (active) accent else GoldTextSecondary,
+                color = if (active) accent else palette.textSecondary,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
@@ -1930,6 +2015,7 @@ class MiraInventoryFragment : Fragment() {
 
     @Composable
     private fun ProActionPill(
+        palette: MiraUiPalette,
         modifier: Modifier = Modifier,
         label: String,
         borderColor: Color,
@@ -1941,7 +2027,7 @@ class MiraInventoryFragment : Fragment() {
                 .height(32.dp)
                 .clickable(onClick = onClick),
             shape = RoundedCornerShape(10.dp),
-            color = GoldCardGlass,
+            color = palette.cardGlass,
             border = BorderStroke(1.dp, borderColor.copy(alpha = 0.65f))
         ) {
             Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 6.dp)) {
@@ -1958,11 +2044,11 @@ class MiraInventoryFragment : Fragment() {
     }
 
     @Composable
-    private fun KpiBadge(title: String, value: String, color: Color) {
+    private fun KpiBadge(palette: MiraUiPalette, title: String, value: String, color: Color) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = "$title:",
-                color = GoldTextSecondary,
+                color = palette.textSecondary,
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace
             )
@@ -1978,17 +2064,17 @@ class MiraInventoryFragment : Fragment() {
     }
 
     @Composable
-    private fun ScannedTagCard(row: FastTagRow, arabic: Boolean, onClick: () -> Unit) {
+    private fun ScannedTagCard(palette: MiraUiPalette, row: FastTagRow, arabic: Boolean, onClick: () -> Unit) {
         val srv = row.serverItem
         val isMatched = srv != null
-        val borderColor = if (isMatched) GoldEmeraldOk else GoldPrimary
+        val borderColor = if (isMatched) palette.emeraldOk else palette.goldPrimary
 
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable(onClick = onClick),
-            shape = RoundedCornerShape(14.dp),
-            color = GoldCardGlass,
+            shape = RoundedCornerShape(13.dp),
+            color = palette.cardGlass,
             border = BorderStroke(1.dp, borderColor.copy(alpha = 0.75f))
         ) {
             Row(
@@ -2000,7 +2086,7 @@ class MiraInventoryFragment : Fragment() {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = if (isMatched) srv!!.title else "EPC: ${row.epc}",
-                        color = GoldTextPrimary,
+                        color = palette.textPrimary,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -2014,7 +2100,7 @@ class MiraInventoryFragment : Fragment() {
                                 if (srv.grossWeight > 0) append(String.format(Locale.US, "%.2fg • ", srv.grossWeight))
                                 append("EPC: ${row.epc}")
                             },
-                            color = GoldEmeraldOk,
+                            color = palette.emeraldOk,
                             fontSize = 10.sp,
                             fontFamily = FontFamily.Monospace,
                             maxLines = 1,
@@ -2023,7 +2109,7 @@ class MiraInventoryFragment : Fragment() {
                     } else {
                         Text(
                             text = if (arabic) "⚠ غير مسجل في السيرفر" else "⚠ Unregistered Tag",
-                            color = GoldSoft,
+                            color = palette.goldSoft,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -2031,7 +2117,7 @@ class MiraInventoryFragment : Fragment() {
                     if (row.tid.isNotEmpty()) {
                         Text(
                             text = "TID: ${row.tid}",
-                            color = GoldTextSecondary,
+                            color = palette.textSecondary,
                             fontSize = 9.5.sp,
                             fontFamily = FontFamily.Monospace,
                             maxLines = 1,
@@ -2044,14 +2130,14 @@ class MiraInventoryFragment : Fragment() {
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
                         text = "x${row.count}",
-                        color = GoldSoft,
+                        color = palette.goldSoft,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace
                     )
                     Text(
                         text = if (row.rssi != 0) "${row.rssi} dBm" else "—",
-                        color = GoldCyanAccent,
+                        color = palette.cyanAccent,
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace
                     )
@@ -2061,12 +2147,12 @@ class MiraInventoryFragment : Fragment() {
     }
 
     @Composable
-    private fun MissingItemCard(item: ServerCatalogItem, arabic: Boolean) {
+    private fun MissingItemCard(palette: MiraUiPalette, item: ServerCatalogItem) {
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp),
-            color = GoldCardGlass,
-            border = BorderStroke(1.dp, GoldCrimsonErr.copy(alpha = 0.8f))
+            shape = RoundedCornerShape(13.dp),
+            color = palette.cardGlass,
+            border = BorderStroke(1.dp, palette.crimsonErr.copy(alpha = 0.8f))
         ) {
             Column(
                 modifier = Modifier
@@ -2079,7 +2165,7 @@ class MiraInventoryFragment : Fragment() {
                         if (item.karat.isNotEmpty()) append(" • ${item.karat}")
                         if (item.grossWeight > 0) append(String.format(Locale.US, " (%.2fg)", item.grossWeight))
                     },
-                    color = GoldCrimsonErr,
+                    color = palette.crimsonErr,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -2087,7 +2173,7 @@ class MiraInventoryFragment : Fragment() {
                 )
                 Text(
                     text = "EPC: ${item.epc}" + if (item.tid.isNotEmpty()) " | TID: ${item.tid}" else "",
-                    color = GoldTextSecondary,
+                    color = palette.textSecondary,
                     fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
@@ -2098,30 +2184,34 @@ class MiraInventoryFragment : Fragment() {
     }
 
     @Composable
-    private fun ServerComparisonDialog(arabic: Boolean, onDismiss: () -> Unit) {
+    private fun ServerComparisonDialog(palette: MiraUiPalette, arabic: Boolean, onDismiss: () -> Unit) {
         val snap = remember { buildComparisonSnapshot() }
         val accuracy = if (snap.serverTotal > 0) (snap.matchedRows.size * 100.0 / snap.serverTotal) else 0.0
 
-        Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+        ) {
             Surface(
                 modifier = Modifier
                     .fillMaxWidth(0.94f)
-                    .fillMaxHeight(0.84f),
+                    .fillMaxHeight(0.84f)
+                    .imePadding(),
                 shape = RoundedCornerShape(20.dp),
-                color = GoldCardElevated,
-                border = BorderStroke(1.dp, GoldPrimary)
+                color = palette.cardElevated,
+                border = BorderStroke(1.dp, palette.goldPrimary)
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Text(
                         text = if (arabic) "⚖️ مقارنة الجرد الفورية مع السيرفر" else "⚖️ Server Comparison",
-                        color = GoldSoft,
+                        color = palette.goldSoft,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
                         text = "${if (arabic) "المصدر:" else "Source:"} $lastServerSyncSource • " +
                                 String.format(Locale.US, "%.1f%%", accuracy),
-                        color = GoldCyanAccent,
+                        color = palette.cyanAccent,
                         fontSize = 11.sp
                     )
                     Spacer(Modifier.height(10.dp))
@@ -2130,9 +2220,9 @@ class MiraInventoryFragment : Fragment() {
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        SummaryStatBox(Modifier.weight(1f), if (arabic) "مطابق" else "Matched", "${snap.matchedRows.size}", GoldEmeraldOk)
-                        SummaryStatBox(Modifier.weight(1f), if (arabic) "ناقص" else "Missing", "${snap.missingServerItems.size}", GoldCrimsonErr)
-                        SummaryStatBox(Modifier.weight(1f), if (arabic) "زائد" else "Extra", "${snap.extraRows.size}", GoldSoft)
+                        SummaryStatBox(palette, Modifier.weight(1f), if (arabic) "مطابق" else "Matched", "${snap.matchedRows.size}", palette.emeraldOk)
+                        SummaryStatBox(palette, Modifier.weight(1f), if (arabic) "ناقص" else "Missing", "${snap.missingServerItems.size}", palette.crimsonErr)
+                        SummaryStatBox(palette, Modifier.weight(1f), if (arabic) "زائد" else "Extra", "${snap.extraRows.size}", palette.goldSoft)
                     }
 
                     Spacer(Modifier.height(10.dp))
@@ -2141,7 +2231,7 @@ class MiraInventoryFragment : Fragment() {
                             item {
                                 Text(
                                     text = if (arabic) "❌ القطع الناقصة (${snap.missingServerItems.size}):" else "❌ Missing Items:",
-                                    color = GoldCrimsonErr,
+                                    color = palette.crimsonErr,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 12.sp
                                 )
@@ -2149,7 +2239,7 @@ class MiraInventoryFragment : Fragment() {
                             items(snap.missingServerItems) { m ->
                                 Text(
                                     text = "• ${m.title} (${String.format(Locale.US, "%.2fg", m.grossWeight)})\n  EPC: ${m.epc}",
-                                    color = GoldTextPrimary,
+                                    color = palette.textPrimary,
                                     fontSize = 11.sp,
                                     fontFamily = FontFamily.Monospace
                                 )
@@ -2160,7 +2250,7 @@ class MiraInventoryFragment : Fragment() {
                                 Spacer(Modifier.height(6.dp))
                                 Text(
                                     text = if (arabic) "⚠️ شرائح غير مسجلة (${snap.extraRows.size}):" else "⚠️ Unregistered Tags:",
-                                    color = GoldSoft,
+                                    color = palette.goldSoft,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 12.sp
                                 )
@@ -2168,7 +2258,7 @@ class MiraInventoryFragment : Fragment() {
                             items(snap.extraRows) { ex ->
                                 Text(
                                     text = "• EPC: ${ex.epc} (x${ex.count})",
-                                    color = GoldTextSecondary,
+                                    color = palette.textSecondary,
                                     fontSize = 11.sp,
                                     fontFamily = FontFamily.Monospace
                                 )
@@ -2181,19 +2271,19 @@ class MiraInventoryFragment : Fragment() {
                         OutlinedButton(
                             onClick = { loadServerCatalogFromApiAndCache(forceRemoteRefresh = true); onDismiss() },
                             modifier = Modifier.weight(1f),
-                            border = BorderStroke(1.dp, GoldCyanAccent)
+                            border = BorderStroke(1.dp, palette.cyanAccent)
                         ) {
-                            Text(if (arabic) "🔄 تحديث" else "🔄 Sync", color = GoldCyanAccent, fontSize = 11.sp)
+                            Text(if (arabic) "🔄 تحديث" else "🔄 Sync", color = palette.cyanAccent, fontSize = 11.sp)
                         }
                         Button(
                             onClick = { onDismiss(); showReportDialog.value = true },
                             modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(containerColor = GoldSoft)
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.goldSoft)
                         ) {
-                            Text(if (arabic) "📊 التقرير" else "📊 Report", color = GoldBgDeep, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Text(if (arabic) "📊 التقرير" else "📊 Report", color = palette.bgDeep, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
                         TextButton(onClick = onDismiss) {
-                            Text(if (arabic) "إغلاق" else "Close", color = GoldTextSecondary)
+                            Text(if (arabic) "إغلاق" else "Close", color = palette.textSecondary)
                         }
                     }
                 }
@@ -2202,24 +2292,28 @@ class MiraInventoryFragment : Fragment() {
     }
 
     @Composable
-    private fun ProfessionalReportDialog(arabic: Boolean, onDismiss: () -> Unit) {
+    private fun ProfessionalReportDialog(palette: MiraUiPalette, arabic: Boolean, onDismiss: () -> Unit) {
         val ctx = LocalContext.current
         val snap = remember { buildComparisonSnapshot() }
         val reportText = remember { generateFormattedProfessionalReport(snap, arabic) }
 
-        Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+        ) {
             Surface(
                 modifier = Modifier
                     .fillMaxWidth(0.95f)
-                    .fillMaxHeight(0.88f),
+                    .fillMaxHeight(0.88f)
+                    .imePadding(),
                 shape = RoundedCornerShape(20.dp),
-                color = GoldBgDeep,
-                border = BorderStroke(1.dp, GoldSoft)
+                color = palette.bgDeep,
+                border = BorderStroke(1.dp, palette.goldSoft)
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Text(
                         text = if (arabic) "📊 التقرير الاحترافي المعتمد للجرد" else "📊 Professional Audit Report",
-                        color = GoldSoft,
+                        color = palette.goldSoft,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold
                     )
@@ -2230,8 +2324,8 @@ class MiraInventoryFragment : Fragment() {
                             .weight(1f)
                             .fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
-                        color = GoldCardGlass,
-                        border = BorderStroke(1.dp, GoldBorderSubtle)
+                        color = palette.cardGlass,
+                        border = BorderStroke(1.dp, palette.borderSubtle)
                     ) {
                         Column(
                             modifier = Modifier
@@ -2240,7 +2334,7 @@ class MiraInventoryFragment : Fragment() {
                         ) {
                             Text(
                                 text = reportText,
-                                color = GoldTextPrimary,
+                                color = palette.textPrimary,
                                 fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace
                             )
@@ -2255,11 +2349,11 @@ class MiraInventoryFragment : Fragment() {
                                 showApprovalDialog.value = true
                             },
                             modifier = Modifier.weight(1.2f),
-                            colors = ButtonDefaults.buttonColors(containerColor = GoldEmeraldOk)
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.emeraldOk)
                         ) {
                             Text(
                                 text = if (arabic) "✅ اعتماد للسيرفر" else "✅ Approve",
-                                color = GoldBgDeep,
+                                color = palette.bgDeep,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -2268,9 +2362,9 @@ class MiraInventoryFragment : Fragment() {
                         OutlinedButton(
                             onClick = { shareReportText(ctx, reportText, arabic) },
                             modifier = Modifier.weight(1f),
-                            border = BorderStroke(1.dp, GoldCyanAccent)
+                            border = BorderStroke(1.dp, palette.cyanAccent)
                         ) {
-                            Text(if (arabic) "📤 مشاركة" else "📤 Share", color = GoldCyanAccent, fontSize = 11.sp)
+                            Text(if (arabic) "📤 مشاركة" else "📤 Share", color = palette.cyanAccent, fontSize = 11.sp)
                         }
 
                         OutlinedButton(
@@ -2280,13 +2374,13 @@ class MiraInventoryFragment : Fragment() {
                                 showToastSafe(if (arabic) "📋 تم نسخ التقرير" else "📋 Copied", Toast.LENGTH_SHORT)
                             },
                             modifier = Modifier.weight(0.8f),
-                            border = BorderStroke(1.dp, GoldPrimary)
+                            border = BorderStroke(1.dp, palette.goldPrimary)
                         ) {
-                            Text(if (arabic) "نسخ" else "Copy", color = GoldSoft, fontSize = 11.sp)
+                            Text(if (arabic) "نسخ" else "Copy", color = palette.goldSoft, fontSize = 11.sp)
                         }
                     }
                     TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) {
-                        Text(if (arabic) "إغلاق" else "Close", color = GoldTextSecondary)
+                        Text(if (arabic) "إغلاق" else "Close", color = palette.textSecondary)
                     }
                 }
             }
@@ -2294,23 +2388,28 @@ class MiraInventoryFragment : Fragment() {
     }
 
     @Composable
-    private fun SessionsManagerDialog(arabic: Boolean, onDismiss: () -> Unit) {
+    private fun SessionsManagerDialog(palette: MiraUiPalette, arabic: Boolean, onDismiss: () -> Unit) {
         val sessions by uiSavedSessions
+        val focusManager = LocalFocusManager.current
         var newSessionName by remember { mutableStateOf("") }
 
-        Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Dialog(
+            onDismissRequest = onDismiss,
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+        ) {
             Surface(
                 modifier = Modifier
                     .fillMaxWidth(0.94f)
-                    .fillMaxHeight(0.82f),
+                    .fillMaxHeight(0.84f)
+                    .imePadding(),
                 shape = RoundedCornerShape(20.dp),
-                color = GoldCardElevated,
-                border = BorderStroke(1.dp, GoldPurpleSession)
+                color = palette.cardElevated,
+                border = BorderStroke(1.dp, palette.purpleSession)
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         text = if (arabic) "💾 إدارة جلسات الجرد والنتائج المحفوظة" else "💾 Inventory Sessions",
-                        color = Color(0xFFD8B4FE),
+                        color = palette.purpleSession,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold
                     )
@@ -2321,21 +2420,24 @@ class MiraInventoryFragment : Fragment() {
                             onValueChange = { newSessionName = it },
                             modifier = Modifier.weight(1f),
                             singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
                             placeholder = {
                                 Text(
                                     if (arabic) "اسم الجلسة الجديدة (اختياري)..." else "Session name...",
                                     fontSize = 11.sp,
-                                    color = GoldTextSecondary
+                                    color = palette.textSecondary
                                 )
                             },
-                            textStyle = LocalTextStyle.current.copy(color = GoldTextPrimary, fontSize = 12.sp)
+                            textStyle = LocalTextStyle.current.copy(color = palette.textPrimary, fontSize = 12.sp)
                         )
                         Button(
                             onClick = {
+                                focusManager.clearFocus()
                                 saveCurrentInventorySession(newSessionName, approved = false)
                                 newSessionName = ""
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = GoldPurpleSession)
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.purpleSession)
                         ) {
                             Text(if (arabic) "حفظ الآن" else "Save", color = Color.White, fontWeight = FontWeight.Bold)
                         }
@@ -2346,7 +2448,7 @@ class MiraInventoryFragment : Fragment() {
                             item {
                                 Text(
                                     text = if (arabic) "لا توجد جلسات محفوظة بعد." else "No saved sessions yet.",
-                                    color = GoldTextSecondary,
+                                    color = palette.textSecondary,
                                     fontSize = 12.sp,
                                     modifier = Modifier.padding(16.dp)
                                 )
@@ -2355,8 +2457,8 @@ class MiraInventoryFragment : Fragment() {
                             items(sessions, key = { it.id }) { sess ->
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
-                                    color = GoldCardGlass,
-                                    border = BorderStroke(1.dp, if (sess.approved) GoldEmeraldOk else GoldBorderSubtle)
+                                    color = palette.cardGlass,
+                                    border = BorderStroke(1.dp, if (sess.approved) palette.emeraldOk else palette.borderSubtle)
                                 ) {
                                     Row(
                                         modifier = Modifier
@@ -2367,21 +2469,21 @@ class MiraInventoryFragment : Fragment() {
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
                                                 text = (if (sess.approved) "✅ " else "📁 ") + sess.title,
-                                                color = GoldTextPrimary,
+                                                color = palette.textPrimary,
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 12.sp
                                             )
                                             Text(
                                                 text = "${sess.timestamp} • مطابق: ${sess.matchedCount} | ناقص: ${sess.missingCount} | ${String.format(Locale.US, "%.2fg", sess.matchedWeight)}",
-                                                color = GoldTextSecondary,
+                                                color = palette.textSecondary,
                                                 fontSize = 10.sp
                                             )
                                         }
                                         TextButton(onClick = { restoreInventorySession(sess) }) {
-                                            Text(if (arabic) "استرجاع" else "Load", color = GoldCyanAccent, fontSize = 11.sp)
+                                            Text(if (arabic) "استرجاع" else "Load", color = palette.cyanAccent, fontSize = 11.sp)
                                         }
                                         TextButton(onClick = { deleteSavedSession(sess.id) }) {
-                                            Text("🗑", color = GoldCrimsonErr, fontSize = 12.sp)
+                                            Text("🗑", color = palette.crimsonErr, fontSize = 12.sp)
                                         }
                                     }
                                 }
@@ -2390,7 +2492,7 @@ class MiraInventoryFragment : Fragment() {
                     }
 
                     TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) {
-                        Text(if (arabic) "إغلاق" else "Close", color = GoldTextSecondary)
+                        Text(if (arabic) "إغلاق" else "Close", color = palette.textSecondary)
                     }
                 }
             }
@@ -2398,127 +2500,153 @@ class MiraInventoryFragment : Fragment() {
     }
 
     @Composable
-    private fun ApprovalAndSubmitDialog(arabic: Boolean, onDismiss: () -> Unit) {
+    private fun ApprovalAndSubmitDialog(palette: MiraUiPalette, arabic: Boolean, onDismiss: () -> Unit) {
         val snap = remember { buildComparisonSnapshot() }
+        val focusManager = LocalFocusManager.current
         var auditorName by remember { mutableStateOf("") }
         var notes by remember { mutableStateOf("") }
         var approveOfficially by remember { mutableStateOf(true) }
         val submitting by isSubmittingToServer
 
-        AlertDialog(
+        Dialog(
             onDismissRequest = { if (!submitting) onDismiss() },
-            containerColor = GoldCardElevated,
-            title = {
-                Text(
-                    text = if (arabic) "✅ اعتماد الجرد ورفعه للسيرفر" else "✅ Approve & Submit Audit",
-                    color = GoldEmeraldOk,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+        ) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth(0.92f)
+                    .imePadding(),
+                shape = RoundedCornerShape(20.dp),
+                color = palette.cardElevated,
+                border = BorderStroke(1.dp, palette.emeraldOk)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = if (arabic) "✅ اعتماد الجرد ورفعه للسيرفر" else "✅ Approve & Submit Audit",
+                        color = palette.emeraldOk,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+
                     Text(
                         text = if (arabic)
                             "ملخص الجرد: مطابق (${snap.matchedRows.size}) • ناقص (${snap.missingServerItems.size}) • زائد (${snap.extraRows.size})\nالوزن المطابق: ${String.format(Locale.US, "%.2f g", snap.matchedTotalWeight)}"
                         else
                             "Summary: Matched (${snap.matchedRows.size}) • Missing (${snap.missingServerItems.size}) • Extra (${snap.extraRows.size})",
-                        color = GoldTextPrimary,
+                        color = palette.textPrimary,
                         fontSize = 12.sp
                     )
 
                     OutlinedTextField(
                         value = auditorName,
                         onValueChange = { auditorName = it },
+                        modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                         label = { Text(if (arabic) "اسم المراجع / أمين الصندوق" else "Auditor Name", fontSize = 11.sp) },
-                        textStyle = LocalTextStyle.current.copy(color = GoldTextPrimary, fontSize = 12.sp)
+                        textStyle = LocalTextStyle.current.copy(color = palette.textPrimary, fontSize = 12.sp)
                     )
 
                     OutlinedTextField(
                         value = notes,
                         onValueChange = { notes = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
                         label = { Text(if (arabic) "ملاحظات الاعتماد" else "Audit Notes", fontSize = 11.sp) },
-                        textStyle = LocalTextStyle.current.copy(color = GoldTextPrimary, fontSize = 12.sp)
+                        textStyle = LocalTextStyle.current.copy(color = palette.textPrimary, fontSize = 12.sp)
                     )
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(
                             checked = approveOfficially,
                             onCheckedChange = { approveOfficially = it },
-                            colors = CheckboxDefaults.colors(checkedColor = GoldEmeraldOk)
+                            colors = CheckboxDefaults.colors(checkedColor = palette.emeraldOk)
                         )
                         Text(
-                            text = if (arabic) "اعتماد النتيجة رسمياً وإغلاق دورة الجرد" else "Approve officially",
-                            color = GoldSoft,
+                            text = if (arabic) "اعتماد النتيجة رسمياً وحفظ الجلسة" else "Approve officially",
+                            color = palette.goldSoft,
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                     }
-                }
-            },
-            confirmButton = {
-                Button(
-                    enabled = !submitting,
-                    onClick = { submitInventoryAuditToServer(auditorName, notes, approveOfficially) },
-                    colors = ButtonDefaults.buttonColors(containerColor = GoldEmeraldOk)
-                ) {
-                    Text(
-                        text = if (submitting) (if (arabic) "جاري الرفع..." else "Sending...")
-                        else (if (arabic) "☁️ رفع واعتماد الآن" else "☁️ Submit Now"),
-                        color = GoldBgDeep,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(enabled = !submitting, onClick = onDismiss) {
-                    Text(if (arabic) "إلغاء" else "Cancel", color = GoldTextSecondary)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(enabled = !submitting, onClick = onDismiss) {
+                            Text(if (arabic) "إلغاء" else "Cancel", color = palette.textSecondary)
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Button(
+                            enabled = !submitting,
+                            onClick = {
+                                focusManager.clearFocus()
+                                submitInventoryAuditToServer(auditorName, notes, approveOfficially)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.emeraldOk)
+                        ) {
+                            Text(
+                                text = if (submitting) (if (arabic) "جاري الرفع..." else "Sending...")
+                                else (if (arabic) "☁️ رفع واعتماد الآن" else "☁️ Submit Now"),
+                                color = palette.bgDeep,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
             }
-        )
+        }
     }
 
     @Composable
-    private fun TagDetailDialog(row: FastTagRow, arabic: Boolean, onDismiss: () -> Unit) {
+    private fun TagDetailDialog(palette: MiraUiPalette, row: FastTagRow, arabic: Boolean, onDismiss: () -> Unit) {
         val srv = row.serverItem
         AlertDialog(
             onDismissRequest = onDismiss,
-            containerColor = GoldCardElevated,
+            containerColor = palette.cardElevated,
             title = {
                 Text(
                     text = srv?.title ?: (if (arabic) "تفاصيل شريحة RFID" else "RFID Tag Details"),
-                    color = GoldSoft,
+                    color = palette.goldSoft,
                     fontWeight = FontWeight.Bold,
                     fontSize = 15.sp
                 )
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("EPC: ${row.epc}", color = GoldTextPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    Text("EPC: ${row.epc}", color = palette.textPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                     if (row.tid.isNotEmpty()) {
-                        Text("TID: ${row.tid}", color = GoldTextSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                        Text("TID: ${row.tid}", color = palette.textSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                     }
                     Text(
                         text = "${if (arabic) "عدد القراءات:" else "Reads:"} x${row.count} | RSSI: ${row.rssi} dBm",
-                        color = GoldCyanAccent,
+                        color = palette.cyanAccent,
                         fontSize = 11.sp
                     )
-                    HorizontalDivider(color = GoldBorderSubtle, modifier = Modifier.padding(vertical = 4.dp))
+                    HorizontalDivider(color = palette.borderSubtle, modifier = Modifier.padding(vertical = 4.dp))
                     if (srv != null) {
                         Text(
                             text = if (arabic) "✅ مسجلة ومطابقة في السيرفر" else "✅ Matched on Server",
-                            color = GoldEmeraldOk,
+                            color = palette.emeraldOk,
                             fontWeight = FontWeight.Bold,
                             fontSize = 12.sp
                         )
-                        if (srv.karat.isNotEmpty()) Text("${if (arabic) "العيار:" else "Karat:"} ${srv.karat}", color = GoldTextPrimary, fontSize = 12.sp)
-                        if (srv.grossWeight > 0) Text("${if (arabic) "الوزن القائم:" else "Weight:"} ${String.format(Locale.US, "%.2f g", srv.grossWeight)}", color = GoldSoft, fontSize = 12.sp)
-                        if (srv.serialNumber.isNotEmpty()) Text("${if (arabic) "الرقم التسلسلي:" else "Serial:"} ${srv.serialNumber}", color = GoldTextSecondary, fontSize = 11.sp)
+                        if (srv.karat.isNotEmpty()) Text("${if (arabic) "العيار:" else "Karat:"} ${srv.karat}", color = palette.textPrimary, fontSize = 12.sp)
+                        if (srv.grossWeight > 0) Text("${if (arabic) "الوزن القائم:" else "Weight:"} ${String.format(Locale.US, "%.2f g", srv.grossWeight)}", color = palette.goldSoft, fontSize = 12.sp)
+                        if (srv.serialNumber.isNotEmpty()) Text("${if (arabic) "الرقم التسلسلي:" else "Serial:"} ${srv.serialNumber}", color = palette.textSecondary, fontSize = 11.sp)
                     } else {
                         Text(
                             text = if (arabic) "⚠️ هذه الشريحة غير مسجلة في كتالوج الفرع" else "⚠️ Not registered in branch catalog",
-                            color = GoldCrimsonErr,
+                            color = palette.crimsonErr,
                             fontWeight = FontWeight.Bold,
                             fontSize = 12.sp
                         )
@@ -2527,18 +2655,18 @@ class MiraInventoryFragment : Fragment() {
             },
             confirmButton = {
                 TextButton(onClick = onDismiss) {
-                    Text(if (arabic) "إغلاق" else "Close", color = GoldSoft)
+                    Text(if (arabic) "إغلاق" else "Close", color = palette.goldSoft)
                 }
             }
         )
     }
 
     @Composable
-    private fun SummaryStatBox(modifier: Modifier, label: String, value: String, color: Color) {
+    private fun SummaryStatBox(palette: MiraUiPalette, modifier: Modifier, label: String, value: String, color: Color) {
         Surface(
             modifier = modifier,
             shape = RoundedCornerShape(10.dp),
-            color = GoldBgDeep,
+            color = palette.bgDeep,
             border = BorderStroke(1.dp, color.copy(alpha = 0.5f))
         ) {
             Column(
@@ -2546,7 +2674,7 @@ class MiraInventoryFragment : Fragment() {
                 modifier = Modifier.padding(vertical = 6.dp)
             ) {
                 Text(text = value, color = color, fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, fontFamily = FontFamily.Monospace)
-                Text(text = label, color = GoldTextSecondary, fontSize = 10.sp)
+                Text(text = label, color = palette.textSecondary, fontSize = 10.sp)
             }
         }
     }
@@ -2649,10 +2777,6 @@ class MiraInventoryFragment : Fragment() {
             showToastSafe(if (arabic) "تعذر فتح نافذة المشاركة" else "Unable to share", Toast.LENGTH_SHORT)
         }
     }
-
-    // ═══════════════════════════════════════════════════════════════════════════
-    //  نماذج البيانات (Data Models)
-    // ═══════════════════════════════════════════════════════════════════════════
 
     private data class ServerCatalogItem(
         val internalIndex: Int,
