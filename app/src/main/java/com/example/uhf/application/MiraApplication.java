@@ -779,4 +779,30 @@ public PermissionSyncManager getPermissionsSync() {
 }
 
     
-                    }
+                    
+    private void applyDemoShield(android.app.Activity a) {
+        if (a == null) return;
+        try {
+            a.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+        } catch (Throwable ignored) {}
+        try {
+            android.view.ViewGroup decor = (android.view.ViewGroup) a.getWindow().getDecorView();
+            if (decor != null && decor.findViewWithTag("MIRA_DEMO_WATERMARK") == null) {
+                android.widget.TextView wm = new android.widget.TextView(a);
+                wm.setTag("MIRA_DEMO_WATERMARK");
+                wm.setText("MIRA ID™ DEMO • ميرا تكنولوجي");
+                wm.setTextColor(0x33F59E0B);
+                wm.setTextSize(13f);
+                wm.setTypeface(null, android.graphics.Typeface.BOLD);
+                wm.setGravity(android.view.Gravity.BOTTOM | android.view.Gravity.START);
+                wm.setPadding(32, 0, 32, 120);
+                wm.setClickable(false);
+                wm.setFocusable(false);
+                decor.addView(wm, new android.view.ViewGroup.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+        } catch (Throwable ignored) {}
+    }
+}
+
