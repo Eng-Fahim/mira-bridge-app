@@ -89,10 +89,12 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * UHFMainActivity — نسخة نظيفة مستقرة
+ * UHFMainActivity — النسخة النهائية المعتمدة
  *
- * ✅ MiraInventoryFragment هو المتحكم الوحيد والأوحد في الجرد وإعدادات القارئ الخاصة بالجرد
- * ✅ إيقاف استدعاء MiraInventoryProFragment نهائياً ومنع أي تضارب مع HardwareManager
+ * ✅ MiraInventoryFragment هو المتحكم الوحيد والأوحد في عملية الجرد وإعدادات القارئ الخاصة بالجرد
+ * ✅ حظر جذري لشاشة الجرد القديمة (MiraInventoryProFragment) ولوحات التحكم الخارجية بالقارئ
+ *    (MiraReaderControlFragment / MiraReaderSetupFragment / MiraRfidSettingsFragment)
+ * ✅ عزل تام لهاردوير RFID (HardwareManager) أثناء نشاط شاشة الجرد لمنع أي تضارب أو إيقاف مفاجئ
  * ✅ الإعداد المحاسبي والعمليات الإدارية مُدارة عبر الويب (Web-First)
  */
 public class UHFMainActivity extends BaseTabFragmentActivity {
@@ -216,6 +218,24 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         this.activeInventoryFragment = fragment;
     }
 
+
+    public void setActiveInventoryFragment(MiraInventoryFragment fragment) {
+        this.activeInventoryFragment = fragment;
+    }
+
+    /**
+     * دالة توافقية (No-Op) لإرضاء مترجم Kotlin في حال بقاء ملف MiraInventoryProFragment.kt
+     * في المشروع، دون تسجيله أو السماح له بالتحكم في الجرد.
+     */
+    public void setActiveInventoryFragment(Fragment fragment) {
+        if (fragment instanceof MiraInventoryFragment) {
+            this.activeInventoryFragment = (MiraInventoryFragment) fragment;
+        } else {
+            Log.w(TAG, "⛔ Ignored setActiveInventoryFragment from deprecated fragment: "
+                    + (fragment != null ? fragment.getClass().getSimpleName() : "null"));
+        }
+    }
+
     public void setActiveInventoryBasicFragment(MiraInventoryFragment fragment) {
         this.activeInventoryFragment = fragment;
     }
@@ -282,6 +302,31 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         return null;
     }
 
+    /**
+     * حاجز الحظر المركزي: يمنع فتح شاشة الجرد القديمة أو لوحات التحكم الخارجية بالقارئ
+     * لمنع أي تعديل خارجي على طاقة الإرسال أو Session أو Trigger أو RFLink
+     */
+    private boolean isBlockedExternalFragment(Fragment fragment, String tag) {
+        if (fragment != null) {
+            String className = fragment.getClass().getSimpleName();
+            if ("MiraInventoryProFragment".equals(className)
+                    || "MiraReaderControlFragment".equals(className)
+                    || "MiraReaderSetupFragment".equals(className)
+                    || "MiraRfidSettingsFragment".equals(className)
+                    || "MiraUHFReadTagFragment".equals(className)) {
+                return true;
+            }
+        }
+        if (tag != null) {
+            return "ReaderControl".equals(tag)
+                    || "ReaderSetup".equals(tag)
+                    || "RfidSettings".equals(tag)
+                    || "Scan".equals(tag)
+                    || "ReadTag".equals(tag);
+        }
+        return false;
+    }
+
     // ==================== دورة الحياة ====================
 
     @Override
@@ -326,7 +371,7 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                 writer.write(android.util.Log.getStackTraceString(throwable));
                 writer.write("\n\n");
                 writer.close();
-            } catch (Exception e) {}
+            } catch (Exception ignored) {}
 
             android.os.Looper.prepare();
             android.widget.Toast.makeText(getApplicationContext(),
@@ -435,7 +480,7 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
 
                 @Override
                 public void onTagRead(String epc) {
-                    // عزل تام: لا تمرر أي قراءة من HardwareManager أثناء تواجد المستخدم في شاشة الجرد
+                    // عزل تام: عدم تمرير أي قراءة من HardwareManager أثناء نشاط شاشة الجرد
                     if (isInventoryScreenActive()) return;
                     UHFMainActivity.this.onTagRead(epc);
                 }
@@ -506,11 +551,11 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                 String savedTag = savedInstanceState.getString(
                         "current_fragment", NavigationManager.TAG_DASHBOARD);
                 if (NavigationManager.TAG_INVENTORY.equals(savedTag)
-                        || "Scan".equals(savedTag)
-                        || "MiraInventory".equals(savedTag)) {
+                        || "MiraInventory".equals(savedTag)
+                        || isBlockedExternalFragment(null, savedTag)) {
                     loadFragmentDirectly(new MiraInventoryFragment(), NavigationManager.TAG_INVENTORY);
                 } else {
-                    Fragment savedFragment = navigationManager.createFragmentByTag(savedTag);
+                    Fragment savedFragment = createFragmentByTag(savedTag);
                     if (savedFragment != null) {
                         loadFragmentDirectly(savedFragment, savedTag);
                     } else {
@@ -643,7 +688,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                     targetFragment = new MiraPosFragment();
                     targetTag = NavigationManager.TAG_POS;
                 } else if (permissionManager.isInventoryManager()) {
-                    // استخدام MiraInventoryFragment المعتمد بدلاً من MiraInventoryProFragment
                     targetFragment = new MiraInventoryFragment();
                     targetTag = NavigationManager.TAG_INVENTORY;
                 } else if (permissionManager.isGateUser()) {
@@ -671,7 +715,7 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     }
 
     // ═══════════════════════════════════════════════════════
-    //  التولبار الثانوي (معزول عن MiraInventoryProFragment)
+    //  التولبار الثانوي (تفويض حصري لـ MiraInventoryFragment)
     // ═══════════════════════════════════════════════════════
 
     private void notifyInventoryFragmentAction(String action) {
@@ -792,7 +836,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                 }
             }
 
-            // منع ربط زر طاقة الجرد بحوار الإعدادات الخارجية المتضارب
             MenuItem powerItem = menu.findItem(R.id.action_inventory_power);
             if (powerItem != null && powerItem.getActionView() != null) {
                 View actionView = powerItem.getActionView();
@@ -878,8 +921,8 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         List<String> optionsList = new ArrayList<>();
         List<Runnable> actionsList = new ArrayList<>();
 
-        // إيقاف شاشات إعدادات القارئ الخارجية (ReaderControl / ReaderSetup / RfidSettings)
-        // لحصر التحكم بالقارئ داخل ملف الجرد MiraInventoryFragment فقط
+        // تم إيقاف شاشات لوحة التحكم بالقارئ الخارجية (MiraReaderControlFragment / MiraReaderSetupFragment)
+        // وحصر التحكم بالقارئ داخل ملف الجرد MiraInventoryFragment فقط
         if (pm.isAdmin() || pm.isInventoryManager() || pm.isSystemAdmin()) {
             optionsList.add(isArabic ? "📦 فتح شاشة الجرد وإعدادات القارئ" : "📦 Open Inventory & Reader Settings");
             actionsList.add(() -> loadFragment(new MiraInventoryFragment(), NavigationManager.TAG_INVENTORY));
@@ -1314,7 +1357,7 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     }
 
     // ═══════════════════════════════════════════════════════
-    //  التنقل (مع منع تشغيل MiraInventoryProFragment نهائياً)
+    //  التنقل (مع الحظر الجذري لشاشات الجرد والتحكم بالقارئ الخارجية)
     // ═══════════════════════════════════════════════════════
 
     public void loadFragment(Fragment fragment, String tag) {
@@ -1325,8 +1368,15 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         if (isFinishing() || isDestroyed()) return;
         if (navigationManager == null || fragment == null) return;
 
-        // حظر أي محاولة لفتح MiraInventoryProFragment وتحويلها إلى MiraInventoryFragment
-        if (fragment.getClass().getSimpleName().equals("MiraInventoryProFragment")) {
+        // حظر شاشة الجرد القديمة ولوحات التحكم بالقارئ الخارجية وتحويلها لشاشة الجرد المعتمدة
+        if (isBlockedExternalFragment(fragment, tag)) {
+            Log.w(TAG, "⛔ Blocked external reader/inventory fragment: "
+                    + fragment.getClass().getSimpleName() + " (tag=" + tag + ")");
+            if (isInventoryScreenActive()) {
+                updateBottomNavSelectionByTag(navigationManager.getCurrentFragmentTag());
+                updateSecondaryToolbar(navigationManager.getCurrentFragmentTag());
+                return;
+            }
             fragment = new MiraInventoryFragment();
             tag = NavigationManager.TAG_INVENTORY;
         }
@@ -1353,8 +1403,10 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         if (fragment == null || tag == null) return;
         if (navigationManager == null) return;
 
-        // حظر أي محاولة لفتح MiraInventoryProFragment وتحويلها إلى MiraInventoryFragment
-        if (fragment.getClass().getSimpleName().equals("MiraInventoryProFragment")) {
+        // حظر شاشة الجرد القديمة ولوحات التحكم بالقارئ الخارجية وتحويلها لشاشة الجرد المعتمدة
+        if (isBlockedExternalFragment(fragment, tag)) {
+            Log.w(TAG, "⛔ Blocked external reader/inventory fragment (direct): "
+                    + fragment.getClass().getSimpleName() + " (tag=" + tag + ")");
             fragment = new MiraInventoryFragment();
             tag = NavigationManager.TAG_INVENTORY;
         }
@@ -1378,12 +1430,12 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
 
     public Fragment createFragmentByTag(String tag) {
         if (NavigationManager.TAG_INVENTORY.equals(tag)
-                || "Scan".equals(tag)
-                || "MiraInventory".equals(tag)) {
+                || "MiraInventory".equals(tag)
+                || isBlockedExternalFragment(null, tag)) {
             return new MiraInventoryFragment();
         }
         Fragment created = FragmentFactory.createFragmentByTag(tag);
-        if (created != null && created.getClass().getSimpleName().equals("MiraInventoryProFragment")) {
+        if (isBlockedExternalFragment(created, tag)) {
             return new MiraInventoryFragment();
         }
         return created;
