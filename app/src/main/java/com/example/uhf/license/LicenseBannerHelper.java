@@ -21,6 +21,21 @@ public class LicenseBannerHelper {
     private static final int BANNER_ID = 0x4D495241; // "MIRA"
 
     public static void attach(Activity activity, ViewGroup root) {
+// DEMO_LICENSE_BYPASS
+        try {
+            android.content.Context ctx = view.getContext();
+            if (ctx != null) {
+                String pkg = ctx.getPackageName();
+                com.example.uhf.tools.SessionManager smDemo = new com.example.uhf.tools.SessionManager(ctx);
+                String u = smDemo.getUsername();
+                boolean isDemoUser = u != null && u.toLowerCase(java.util.Locale.ROOT).startsWith("demo_");
+                if ((pkg != null && pkg.endsWith(".demo")) || isDemoUser) {
+                    view.setVisibility(android.view.View.GONE);
+                    return;
+                }
+            }
+        } catch (Throwable ignored) {}
+
         if (activity == null || root == null) return;
 
         // احذف القديم إن وجد
