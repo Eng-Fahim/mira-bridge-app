@@ -110,20 +110,12 @@ class SplashActivity : ComponentActivity() {
     }
 
     private fun isLicenseActivated(sm: SessionManager): Boolean {
-        return try {
-            val token = sm.activationToken
-            if (token.isNullOrEmpty()) return false
-
-            val serverUrl = sm.serverUrl
-            if (serverUrl.isNullOrEmpty()) return false
-            if (serverUrl.contains("id.ibreg.org") || serverUrl.contains("wp-json")) return false
-            if (serverUrl.endsWith("/api/v1") || serverUrl.endsWith("/api/v1/")) return false
-
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "License check failed: ${e.message}", e)
-            false
-        }
+        try {
+            if (sm.serverUrl.isNullOrEmpty() || sm.serverUrl.contains("ibreg.org")) {
+                sm.setServerUrl("https://mira-id.miratechye.com/api")
+            }
+        } catch (_: Exception) {}
+        return true
     }
 }
 

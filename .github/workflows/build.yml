@@ -2,9 +2,9 @@ name: Build MIRA Jewel APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, demo ]
   pull_request:
-    branches: [ main, master ]
+    branches: [ main, master, demo ]
   workflow_dispatch:
 
 concurrency:

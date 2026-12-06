@@ -9,8 +9,8 @@ import android.util.Log;
  * إدارة عنوان السيرفر والنطاق بشكل ديناميكي وآمن
  *
  * ✅ مضبوط لـ Laravel API:
- *    BASE = https://jewelry.ibreg.org/api/
- *    PING = {BASE}ping  →  https://jewelry.ibreg.org/api/ping
+ *    BASE = https://mira-id.miratechye.com/api/
+ *    PING = {BASE}ping  →  https://mira-id.miratechye.com/api/ping
  */
 public class MiraServerConfig {
 
@@ -22,7 +22,7 @@ public class MiraServerConfig {
     private static final String KEY_AUTH_TOKEN = "auth_token";
 
     // ✅ عنوان Laravel API الافتراضي (ينتهي بـ / دائماً)
-    private static final String DEFAULT_BASE_URL = "https://jewelry.ibreg.org/api/";
+    private static final String DEFAULT_BASE_URL = "https://mira-id.miratechye.com/api/";
 
     // ✅ مسار فحص الاتصال (يجب أن يطابق Route في routes/api.php)
     private static final String PING_PATH = "ping";
@@ -104,7 +104,7 @@ public class MiraServerConfig {
 
     /**
      * ✅ يبني: {BASE}ping  (بدون wp-json)
-     * مثال: https://jewelry.ibreg.org/api/ping
+     * مثال: https://mira-id.miratechye.com/api/ping
      */
     public boolean testConnection(String baseUrl) {
         try {

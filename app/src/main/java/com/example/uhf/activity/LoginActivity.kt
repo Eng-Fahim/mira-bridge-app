@@ -110,7 +110,7 @@ class LoginActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "LoginActivity"
-        private const val DEFAULT_SERVER_URL = "https://jewelry.ibreg.org/api"
+        private const val DEFAULT_SERVER_URL = "https://mira-id.miratechye.com/api"
 
         private const val MAX_LOGIN_ATTEMPTS = 5
         private const val LOCKOUT_DURATION_MS = 5 * 60 * 1000L
@@ -142,7 +142,7 @@ class LoginActivity : AppCompatActivity() {
 
     // ═══ حالات الواجهة التفاعلية (Compose Reactive States) ═══
     private var isArabicState by mutableStateOf(true)
-    private var orgNameState by mutableStateOf("MIRA Jewelry")
+    private var orgNameState by mutableStateOf("MIRA ID™ Demo • ميرا تكنولوجي")
     private var orgLogoBitmapState by mutableStateOf<ImageBitmap?>(null)
     private var serverUrlState by mutableStateOf(DEFAULT_SERVER_URL)
     private var usernameState by mutableStateOf("")
@@ -261,7 +261,12 @@ class LoginActivity : AppCompatActivity() {
                         },
                         onToggleLanguage = { toggleLanguage() },
                         onSignInClick = { attemptApiLogin() },
-                        onBiometricClick = { triggerBiometricPrompt() }
+                        onBiometricClick = { triggerBiometricPrompt() },
+                        onDemoQuickLogin = { demoUser, demoPass ->
+                            usernameState = demoUser
+                            passwordState = demoPass
+                            attemptApiLogin()
+                        }
                     )
                 }
             }
@@ -274,7 +279,8 @@ class LoginActivity : AppCompatActivity() {
     private fun initInitialData() {
         val savedUrl = sessionManager.serverUrl
         if (!savedUrl.isNullOrEmpty()) {
-            serverUrlState = savedUrl
+            serverUrlState = if (savedUrl.contains("ibreg.org")) DEFAULT_SERVER_URL else savedUrl
+            if (savedUrl.contains("ibreg.org")) { sessionManager.setServerUrl(DEFAULT_SERVER_URL); MiraServerConfig.getInstance(this).setBaseUrl(DEFAULT_SERVER_URL) }
         } else {
             serverUrlState = DEFAULT_SERVER_URL
             sessionManager.setServerUrl(DEFAULT_SERVER_URL)
@@ -303,7 +309,7 @@ class LoginActivity : AppCompatActivity() {
     }
 
     private fun checkLicenseIntegrityAsync() {
-        if (!sessionManager.hasActivationToken()) {
+        if (false && !sessionManager.hasActivationToken()) {
             continueOnCreateAfterLicenseCheck()
             return
         }
@@ -317,7 +323,7 @@ class LoginActivity : AppCompatActivity() {
 
     private fun continueOnCreateAfterLicenseCheck() {
         // [1] فحص activation token
-        if (!sessionManager.hasActivationToken()) {
+        if (false && !sessionManager.hasActivationToken()) {
             Log.w(TAG, "⚠️ No activation token — redirecting to ActivationActivity")
             val intent = Intent(this, ActivationActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
@@ -486,7 +492,7 @@ class LoginActivity : AppCompatActivity() {
         }
 
         val name = if (isArabicState) orgProfileManager?.orgNameAr else orgProfileManager?.orgNameEn
-        orgNameState = if (!name.isNullOrEmpty()) name else "MIRA Jewelry"
+        orgNameState = if (!name.isNullOrEmpty()) name else "MIRA ID™ Demo • ميرا تكنولوجي"
 
         val logoBase64 = orgProfileManager?.orgLogo
         if (!logoBase64.isNullOrEmpty()) {
@@ -1077,7 +1083,8 @@ private fun LoginVaultScreen(
     onCancelOfflineLogin: () -> Unit,
     onToggleLanguage: () -> Unit,
     onSignInClick: () -> Unit,
-    onBiometricClick: () -> Unit
+    onBiometricClick: () -> Unit,
+    onDemoQuickLogin: (String, String) -> Unit = { _, _ -> }
 ) {
     val colors = MiraTheme.colors
     val focusManager = LocalFocusManager.current
@@ -1323,7 +1330,99 @@ private fun LoginVaultScreen(
 
                 Spacer(modifier = Modifier.height(20.dp))
 
-                // 3. بطاقة تسجيل الدخول الرئيسية (مع حركة الاهتزاز)
+                                // لوحة الدخول التجريبي السريع بضغطة زر (LIVE DEMO)
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = colors.cardSurface.copy(alpha = 0.92f)),
+                    border = BorderStroke(1.dp, colors.goldPrimary.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (isArabic) "✨ نسخة تجريبية تفاعلية — دخول سريع بضغطة زر:" else "✨ Interactive Live Demo — One-Tap Role Login:",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = colors.goldPrimary
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { onDemoQuickLogin("demo_pos", "Demo@2026") },
+                                enabled = !isLoggingIn,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, colors.goldPrimary.copy(alpha = 0.6f)),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = if (isArabic) "بائع POS + RFID" else "POS + RFID",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = colors.textPrimary,
+                                    maxLines = 1
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { onDemoQuickLogin("demo_inventory", "Demo@2026") },
+                                enabled = !isLoggingIn,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.6f)),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = if (isArabic) "مسؤول المخزون" else "Inventory Mgr",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = colors.textPrimary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { onDemoQuickLogin("demo_manager", "Demo@2026") },
+                                enabled = !isLoggingIn,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, EmeraldStatus.copy(alpha = 0.6f)),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = if (isArabic) "مدير فرع" else "Branch Mgr",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = colors.textPrimary,
+                                    maxLines = 1
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { onDemoQuickLogin("demo_admin", "Demo@2026") },
+                                enabled = !isLoggingIn,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, colors.goldHighlight.copy(alpha = 0.6f)),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = if (isArabic) "المدير العام" else "Org Admin",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = colors.textPrimary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // 3. بطاقة تسجيل الدخول الرئيسية
                 Card(
                     shape = RoundedCornerShape(24.dp),
                     colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
@@ -1777,7 +1876,7 @@ private fun HiddenServerConfigDialog(
                     ),
                     placeholder = {
                         Text(
-                            text = "https://jewelry.ibreg.org/api",
+                            text = "https://mira-id.miratechye.com/api",
                             fontSize = 12.sp,
                             color = colors.textSecondary.copy(alpha = 0.5f)
                         )

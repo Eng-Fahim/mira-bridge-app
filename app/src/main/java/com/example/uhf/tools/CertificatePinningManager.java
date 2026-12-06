@@ -46,7 +46,7 @@ public class CertificatePinningManager {
     // ═══════════════════════════════════════════════════════
     //  التفعيل
     // ═══════════════════════════════════════════════════════
-    public static final boolean PINNING_ENABLED = true;
+    public static final boolean PINNING_ENABLED = false;
 
     // ═══════════════════════════════════════════════════════
     //  البصمات المتوقعة (SHA-256 لمفتاح الشهادة العام)

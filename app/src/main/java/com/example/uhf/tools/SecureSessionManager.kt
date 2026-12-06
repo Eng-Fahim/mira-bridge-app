@@ -139,7 +139,7 @@ class SecureSessionManager private constructor(context: Context) {
         private const val KEY_ACTIVATION_AT = "license_activated_at"
 
         // القيم الافتراضية
-        private const val DEFAULT_SERVER_URL = "https://jewelry.ibreg.org/api"
+        private const val DEFAULT_SERVER_URL = "https://mira-id.miratechye.com/api"
         private const val TOKEN_EXPIRY_BUFFER = 60_000L
         private const val REFRESH_THRESHOLD = 300_000L
         private const val CACHE_VALIDITY_MS = 5_000L
