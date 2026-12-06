@@ -51,19 +51,14 @@ import com.example.uhf.fragment.MiraGateSettingsFragment;
 import com.example.uhf.fragment.MiraGoldCurrencyFragment;
 import com.example.uhf.fragment.MiraIdentityStudioFragment;
 import com.example.uhf.fragment.MiraInventoryFragment;
-import com.example.uhf.fragment.MiraInventoryProFragment;
 import com.example.uhf.fragment.MiraPosFragment;
 import com.example.uhf.fragment.MiraProfileFragment;
 import com.example.uhf.fragment.MiraQuickAccessSettingsFragment;
-import com.example.uhf.fragment.MiraReaderControlFragment;
-import com.example.uhf.fragment.MiraReaderSetupFragment;
 import com.example.uhf.fragment.MiraReceiptFragment;
-import com.example.uhf.fragment.MiraRfidSettingsFragment;
 import com.example.uhf.fragment.MiraSecureGateFragment;
 import com.example.uhf.fragment.MiraServerConfigFragment;
 import com.example.uhf.fragment.MiraTransferFragment;
 import com.example.uhf.fragment.MiraUHFLocatorFragment;
-import com.example.uhf.fragment.MiraUHFReadTagFragment;
 import com.example.uhf.fragment.QuickActionsBottomSheetFragment;
 import com.example.uhf.manager.HardwareManager;
 import com.example.uhf.manager.MiraBranchesManager;
@@ -96,11 +91,9 @@ import java.util.List;
 /**
  * UHFMainActivity — نسخة نظيفة مستقرة
  *
+ * ✅ MiraInventoryFragment هو المتحكم الوحيد والأوحد في الجرد وإعدادات القارئ الخاصة بالجرد
+ * ✅ إيقاف استدعاء MiraInventoryProFragment نهائياً ومنع أي تضارب مع HardwareManager
  * ✅ الإعداد المحاسبي والعمليات الإدارية مُدارة عبر الويب (Web-First)
- * ✅ BottomNavManager مفصول لإدارة الشريط السفلي والزر العائم
- * ✅ Transfers counter + Badge
- * ✅ MIRA License Heartbeat + Blob refresh
- * ✅ Long-press toolbar → LicenseStatusActivity
  */
 public class UHFMainActivity extends BaseTabFragmentActivity {
 
@@ -142,10 +135,8 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         mainHandler.post(() -> {
             if (!isActivityAlive()) return;
 
-            // 1. إعادة رسم الشريط السفلي، القائمة العلوية، والتولبار الثانوي فوراً
             refreshAllPermissionsUI();
 
-            // 2. إذا كان الموظف يقف حالياً داخل شاشة تم سحب صلاحيتها -> أخرجه منها فوراً
             String currentTag = getCurrentFragmentTag();
             if (permissionManager != null
                     && currentTag != null
@@ -167,8 +158,7 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
 
     private MiraPosFragment activePOSFragment = null;
     private MiraIdentityStudioFragment activeEncodingFragment = null;
-    private MiraInventoryProFragment activeInventoryFragment = null;
-    private MiraInventoryFragment activeInventoryBasicFragment = null;
+    private MiraInventoryFragment activeInventoryFragment = null;
     private OnRfidScannedListener activeRfidListener = null;
 
     public int selectIndex = -1;
@@ -177,8 +167,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
 
     private boolean lastKeyboardState = false;
 
-    private long lastBackPressTime = 0;
-    private static final long DOUBLE_BACK_TIMEOUT = 2000;
     private static final long INACTIVITY_TIMEOUT_MS = 10 * 60 * 1000;
 
     private AppLifecycleObserver appLifecycleObserver;
@@ -224,12 +212,12 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         this.activePOSFragment = fragment;
     }
 
-    public void setActiveInventoryFragment(MiraInventoryProFragment fragment) {
+    public void setActiveInventoryFragment(MiraInventoryFragment fragment) {
         this.activeInventoryFragment = fragment;
     }
 
     public void setActiveInventoryBasicFragment(MiraInventoryFragment fragment) {
-        this.activeInventoryBasicFragment = fragment;
+        this.activeInventoryFragment = fragment;
     }
 
     public void clearActiveListeners() {
@@ -237,7 +225,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         this.activeEncodingFragment = null;
         this.activeRfidListener = null;
         this.activeInventoryFragment = null;
-        this.activeInventoryBasicFragment = null;
     }
 
     // ==================== Getters ====================
@@ -252,6 +239,48 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     }
 
     public int getIncomingTransfersCount() { return incomingTransfersCount; }
+
+    /**
+     * التحقق من أن شاشة الجرد المعتمدة (MiraInventoryFragment) هي الشاشة النشطة حالياً
+     */
+    private boolean isInventoryScreenActive() {
+        if (activeInventoryFragment != null
+                && activeInventoryFragment.isAdded()
+                && !activeInventoryFragment.isRemoving()
+                && activeInventoryFragment.isVisible()) {
+            return true;
+        }
+        Fragment current = navigationManager != null
+                ? navigationManager.getCurrentFragment()
+                : null;
+        return current instanceof MiraInventoryFragment && current.isVisible();
+    }
+
+    private MiraInventoryFragment getActiveInventoryFragmentInstance() {
+        if (activeInventoryFragment != null
+                && activeInventoryFragment.isAdded()
+                && !activeInventoryFragment.isRemoving()) {
+            return activeInventoryFragment;
+        }
+        Fragment current = navigationManager != null
+                ? navigationManager.getCurrentFragment()
+                : null;
+        if (current instanceof MiraInventoryFragment && current.isAdded()) {
+            activeInventoryFragment = (MiraInventoryFragment) current;
+            return activeInventoryFragment;
+        }
+        Fragment byInvTag = getSupportFragmentManager().findFragmentByTag(NavigationManager.TAG_INVENTORY);
+        if (byInvTag instanceof MiraInventoryFragment && byInvTag.isAdded()) {
+            activeInventoryFragment = (MiraInventoryFragment) byInvTag;
+            return activeInventoryFragment;
+        }
+        Fragment byLegacyTag = getSupportFragmentManager().findFragmentByTag("MiraInventory");
+        if (byLegacyTag instanceof MiraInventoryFragment && byLegacyTag.isAdded()) {
+            activeInventoryFragment = (MiraInventoryFragment) byLegacyTag;
+            return activeInventoryFragment;
+        }
+        return null;
+    }
 
     // ==================== دورة الحياة ====================
 
@@ -289,7 +318,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
-        // ✅ صياد الأخطاء
         Thread.setDefaultUncaughtExceptionHandler((thread, throwable) -> {
             try {
                 java.io.File file = new java.io.File(getExternalFilesDir(null), "crash_log.txt");
@@ -321,7 +349,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
 
             setContentView(R.layout.activity_main);
 
-            // ═══ MIRA License Banner ═══
             try {
                 ViewGroup rootView = findViewById(android.R.id.content);
                 if (rootView != null) {
@@ -342,9 +369,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             setupKeyboardBehavior();
             setupSecondaryToolbar();
 
-            // ═══════════════════════════════════════════════════════════════
-            //  Setup Toolbar + License Status Shortcut
-            // ═══════════════════════════════════════════════════════════════
             MaterialToolbar toolbar = findViewById(R.id.toolbar);
             if (toolbar != null) {
                 setSupportActionBar(toolbar);
@@ -354,7 +378,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                 updateToolbarTitle();
                 com.example.uhf.manager.TopToolbarStyler.apply(this);
 
-                // ⚡ الضغط المطول يفتح شاشة الترخيص
                 toolbar.setOnLongClickListener(v -> {
                     try {
                         Intent intent = new Intent(this,
@@ -369,7 +392,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                     }
                     return true;
                 });
-                Log.d(TAG, "✅ Long-press on toolbar → License Status");
             }
 
             AppWatchdog.getInstance().startMonitoring(() -> {
@@ -413,11 +435,14 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
 
                 @Override
                 public void onTagRead(String epc) {
+                    // عزل تام: لا تمرر أي قراءة من HardwareManager أثناء تواجد المستخدم في شاشة الجرد
+                    if (isInventoryScreenActive()) return;
                     UHFMainActivity.this.onTagRead(epc);
                 }
 
                 @Override
                 public void onError(String error) {
+                    if (isInventoryScreenActive()) return;
                     showToast("RFID Error: " + error);
                 }
             });
@@ -427,7 +452,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             statusIndicatorManager = new StatusIndicatorManager(
                     findViewById(android.R.id.content), hardwareManager);
 
-            // ═══ تهيئة مدير الشريط السفلي والزر العائم ═══
             bottomNavManager = new BottomNavManager(
                     this,
                     findViewById(android.R.id.content),
@@ -442,7 +466,7 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
 
                         @Override
                         public boolean isSetupCompleted() {
-                            return true; // الإعداد يُدار عبر الويب دائماً
+                            return true;
                         }
 
                         @Override
@@ -481,15 +505,20 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             } else {
                 String savedTag = savedInstanceState.getString(
                         "current_fragment", NavigationManager.TAG_DASHBOARD);
-                Fragment savedFragment = navigationManager.createFragmentByTag(savedTag);
-                if (savedFragment != null) {
-                    loadFragmentDirectly(savedFragment, savedTag);
+                if (NavigationManager.TAG_INVENTORY.equals(savedTag)
+                        || "Scan".equals(savedTag)
+                        || "MiraInventory".equals(savedTag)) {
+                    loadFragmentDirectly(new MiraInventoryFragment(), NavigationManager.TAG_INVENTORY);
                 } else {
-                    navigateByRole();
+                    Fragment savedFragment = navigationManager.createFragmentByTag(savedTag);
+                    if (savedFragment != null) {
+                        loadFragmentDirectly(savedFragment, savedTag);
+                    } else {
+                        navigateByRole();
+                    }
                 }
             }
 
-            // ✅ فحص صامت لحالة التهيئة على الويب دون حجب الواجهة
             verifyWebSetupStatusSilently();
 
             try {
@@ -509,7 +538,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                 filter.addAction("com.example.uhf.REFRESH_TRANSFERS");
                 filter.addAction("com.example.uhf.REFRESH_DASHBOARD");
                 lbm.registerReceiver(transfersUpdateReceiver, filter);
-                Log.d(TAG, "✅ Transfers counter receiver registered");
             } catch (Exception e) {
                 Log.e(TAG, "Register transfers receiver error: " + e.getMessage());
             }
@@ -543,7 +571,7 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     }
 
     // ═══════════════════════════════════════════════════════
-    //  ✅ فحص صامت لحالة الإعداد على الويب (Web-First)
+    //  فحص صامت لحالة الإعداد على الويب (Web-First)
     // ═══════════════════════════════════════════════════════
 
     private void verifyWebSetupStatusSilently() {
@@ -585,9 +613,7 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         }
     }
 
-    // ── دوال توافقية (Compatibility Stubs) لمنع أي انكسار مع الملفات الأخرى ──
     public void onSetupCompleted() {
-        Log.d(TAG, "onSetupCompleted called (managed via Web)");
         enableNavigationAfterSetup();
         navigateByRole();
     }
@@ -617,7 +643,8 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                     targetFragment = new MiraPosFragment();
                     targetTag = NavigationManager.TAG_POS;
                 } else if (permissionManager.isInventoryManager()) {
-                    targetFragment = new MiraInventoryProFragment();
+                    // استخدام MiraInventoryFragment المعتمد بدلاً من MiraInventoryProFragment
+                    targetFragment = new MiraInventoryFragment();
                     targetTag = NavigationManager.TAG_INVENTORY;
                 } else if (permissionManager.isGateUser()) {
                     targetFragment = new MiraSecureGateFragment();
@@ -635,7 +662,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             }
 
             loadFragmentDirectly(targetFragment, targetTag);
-            Log.d(TAG, "✅ Navigated by PermissionManager to: " + targetTag);
 
         } catch (Exception e) {
             Log.e(TAG, "navigateByRole error: " + e.getMessage());
@@ -645,8 +671,14 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     }
 
     // ═══════════════════════════════════════════════════════
-    //  التولبار الثانوي
+    //  التولبار الثانوي (معزول عن MiraInventoryProFragment)
     // ═══════════════════════════════════════════════════════
+
+    private void notifyInventoryFragmentAction(String action) {
+        Intent intent = new Intent("com.example.uhf.INVENTORY_TOOLBAR_ACTION");
+        intent.putExtra("action", action);
+        LocalBroadcastManager.getInstance(this).sendBroadcast(intent);
+    }
 
     private void setupSecondaryToolbar() {
         MaterialToolbar secondaryToolbar = findViewById(R.id.secondaryToolbar);
@@ -662,7 +694,11 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             int id = item.getItemId();
 
             if (id == R.id.action_device_status) {
-                showHardwareOptionsDialog();
+                if (isInventoryScreenActive()) {
+                    notifyInventoryFragmentAction("power");
+                } else {
+                    showHardwareOptionsDialog();
+                }
                 return true;
             } else if (id == R.id.action_search) {
                 showGlobalSearchDialog();
@@ -674,38 +710,28 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                 loadFragment(new MiraQuickAccessSettingsFragment(), "QuickAccessSettings");
                 return true;
             } else if (id == R.id.action_inventory_power) {
-                if (activeInventoryFragment != null
-                        && activeInventoryFragment.isAdded()
-                        && !activeInventoryFragment.isRemoving()) {
-                    activeInventoryFragment.showInventoryScannerSettings();
+                if (!isInventoryScreenActive()) {
+                    loadFragment(new MiraInventoryFragment(), NavigationManager.TAG_INVENTORY);
                 } else {
-                    loadFragment(new MiraInventoryProFragment(), "Scan");
-                    mainHandler.postDelayed(() -> {
-                        if (activeInventoryFragment != null) {
-                            activeInventoryFragment.showInventoryScannerSettings();
-                        }
-                    }, 500);
+                    notifyInventoryFragmentAction("power");
                 }
                 return true;
             } else if (id == R.id.action_inventory_stats) {
                 showInventoryStatsDialog();
                 return true;
             } else if (id == R.id.action_inventory_settings) {
-                if (activeInventoryFragment != null
-                        && activeInventoryFragment.isAdded()
-                        && !activeInventoryFragment.isRemoving()) {
-                    activeInventoryFragment.showInventorySessionSettings();
+                if (!isInventoryScreenActive()) {
+                    loadFragment(new MiraInventoryFragment(), NavigationManager.TAG_INVENTORY);
                 } else {
-                    loadFragment(new MiraInventoryProFragment(), "Scan");
-                    mainHandler.postDelayed(() -> {
-                        if (activeInventoryFragment != null) {
-                            activeInventoryFragment.showInventorySessionSettings();
-                        }
-                    }, 500);
+                    notifyInventoryFragmentAction("settings");
                 }
                 return true;
             } else if (id == R.id.action_inventory_archive) {
-                showInventoryArchiveDialog();
+                if (!isInventoryScreenActive()) {
+                    loadFragment(new MiraInventoryFragment(), NavigationManager.TAG_INVENTORY);
+                } else {
+                    notifyInventoryFragmentAction("archive");
+                }
                 return true;
             } else if (id == R.id.action_pos_cart) {
                 showPOSCartDialog();
@@ -755,11 +781,18 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                 ImageView icon = actionView.findViewById(R.id.deviceStatusIcon);
 
                 if (dot != null && text != null) {
-                    actionView.setOnClickListener(v -> showHardwareOptionsDialog());
+                    actionView.setOnClickListener(v -> {
+                        if (isInventoryScreenActive()) {
+                            notifyInventoryFragmentAction("power");
+                        } else {
+                            showHardwareOptionsDialog();
+                        }
+                    });
                     updateDeviceStatusUI(dot, text, icon);
                 }
             }
 
+            // منع ربط زر طاقة الجرد بحوار الإعدادات الخارجية المتضارب
             MenuItem powerItem = menu.findItem(R.id.action_inventory_power);
             if (powerItem != null && powerItem.getActionView() != null) {
                 View actionView = powerItem.getActionView();
@@ -768,7 +801,13 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                 ImageView icon = actionView.findViewById(R.id.deviceStatusIcon);
 
                 if (dot != null && text != null) {
-                    actionView.setOnClickListener(v -> showHardwareOptionsDialog());
+                    actionView.setOnClickListener(v -> {
+                        if (!isInventoryScreenActive()) {
+                            loadFragment(new MiraInventoryFragment(), NavigationManager.TAG_INVENTORY);
+                        } else {
+                            notifyInventoryFragmentAction("power");
+                        }
+                    });
                     updateDeviceStatusUI(dot, text, icon);
                 }
             }
@@ -790,7 +829,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             }
 
             mainHandler.post(this::setupCustomViewsForCurrentMenu);
-            Log.d(TAG, "✅ Secondary toolbar updated for: " + tag);
         } catch (Exception e) {
             Log.e(TAG, "updateSecondaryToolbar error: " + e.getMessage(), e);
         }
@@ -830,17 +868,21 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     }
 
     private void showHardwareOptionsDialog() {
+        // إذا كان المستخدم داخل شاشة الجرد، يُمنع فتح أي إعدادات خارجية للقارئ
+        if (isInventoryScreenActive()) {
+            notifyInventoryFragmentAction("power");
+            return;
+        }
+
         PermissionManager pm = PermissionManager.getInstance(getApplicationContext());
         List<String> optionsList = new ArrayList<>();
         List<Runnable> actionsList = new ArrayList<>();
 
+        // إيقاف شاشات إعدادات القارئ الخارجية (ReaderControl / ReaderSetup / RfidSettings)
+        // لحصر التحكم بالقارئ داخل ملف الجرد MiraInventoryFragment فقط
         if (pm.isAdmin() || pm.isInventoryManager() || pm.isSystemAdmin()) {
-            optionsList.add(isArabic ? "⚙️ لوحة التحكم بالقارئ" : "⚙️ Reader Control Panel");
-            actionsList.add(() -> loadFragment(new MiraReaderControlFragment(), "ReaderControl"));
-        }
-        if (pm.isAdmin() || pm.isInventoryManager() || pm.isSystemAdmin()) {
-            optionsList.add(isArabic ? "📡 إعدادات قارئ RFID" : "📡 RFID Reader Setup");
-            actionsList.add(() -> loadFragment(new MiraReaderSetupFragment(), "ReaderSetup"));
+            optionsList.add(isArabic ? "📦 فتح شاشة الجرد وإعدادات القارئ" : "📦 Open Inventory & Reader Settings");
+            actionsList.add(() -> loadFragment(new MiraInventoryFragment(), NavigationManager.TAG_INVENTORY));
         }
         if (pm.isAdmin() || pm.isSecurity() || pm.isGateSecurity()) {
             optionsList.add(isArabic ? "🚧 تهيئة البوابات الأمنية" : "🚧 Gate Security Setup");
@@ -849,14 +891,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         if (pm.canViewServerConfig()) {
             optionsList.add(isArabic ? "🌐 إعدادات السيرفر" : "🌐 Server Config");
             actionsList.add(() -> loadFragment(new MiraServerConfigFragment(), "ServerConfig"));
-        }
-        if (pm.isAdmin() || pm.isManager() || pm.isInventoryManager()) {
-            optionsList.add(isArabic ? "🏷️ إدارة الشرائح المبرمجة" : "🏷️ RFID Bindings");
-            // [REMOVED-TO-WEB] actionsList.add(() -> loadFragment(new MiraRfidBindingsFragment(), "RfidBindings"));
-        }
-        if (pm.isAdmin() || pm.isSystemAdmin()) {
-            optionsList.add(isArabic ? "🔐 إعدادات أمان الشرائح" : "🔐 RFID Security Settings");
-            actionsList.add(() -> loadFragment(new MiraRfidSettingsFragment(), "RfidSettings"));
         }
         if (pm.canManageQuickAccess() || pm.isManager() || pm.isAdmin()) {
             optionsList.add(isArabic ? "⚙️ إعدادات الوصول السريع" : "⚙️ Quick Access Settings");
@@ -955,8 +989,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                 return insets;
             });
 
-            Log.d(TAG, "✅ setupKeyboardBehavior: Dual listeners attached");
-
         } catch (Exception e) {
             Log.e(TAG, "setupKeyboardBehavior error: " + e.getMessage(), e);
         }
@@ -969,10 +1001,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             bottomNavManager.onKeyboardVisibilityChanged(isKeyboardVisible);
         }
     }
-
-    // ═══════════════════════════════════════════════════════
-    //  BottomNav Visibility (مفوضة إلى BottomNavManager)
-    // ═══════════════════════════════════════════════════════
 
     public void setBottomNavVisible(boolean visible) {
         if (bottomNavManager != null) {
@@ -988,27 +1016,21 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     public void onResume() {
         super.onResume();
 
-        // ✅ حماية دائمة: أغلق أي غطاء تحميل عالق
         View overlay = findViewById(R.id.successOverlayMain);
         if (overlay != null && overlay.getVisibility() == View.VISIBLE) {
             overlay.setVisibility(View.GONE);
-            Log.w(TAG, "⚠️ Force-hid stuck loading overlay in onResume");
         }
 
-        // ⚡ MIRA License Heartbeat
         try {
             com.example.uhf.license.HeartbeatScheduler.triggerNow(this);
         } catch (Exception e) {
             Log.w(TAG, "onResume heartbeat failed: " + e.getMessage());
         }
 
-        // ⚡ MIRA License: تحديث blob من الخادم في الخلفية
         final android.content.Context appCtx = getApplicationContext();
         new Thread(() -> {
             try {
-                boolean updated = com.example.uhf.license.MiraBlobFetcher
-                        .fetchVerifyAndStore(appCtx);
-                Log.d(TAG, "Background blob refresh: " + (updated ? "✅" : "⚠️"));
+                com.example.uhf.license.MiraBlobFetcher.fetchVerifyAndStore(appCtx);
             } catch (Exception e) {
                 Log.w(TAG, "Background blob refresh failed: " + e.getMessage());
             }
@@ -1018,14 +1040,10 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         forceHideLoadingImmediate();
 
         if (justUnlockedWithBiometric) {
-            Log.d(TAG, "✅ Skipping Auto-Lock check (just unlocked with biometric)");
             justUnlockedWithBiometric = false;
             updateToolbarTitle();
             if (statusIndicatorManager != null) statusIndicatorManager.scheduleUpdates();
-
-            if (navigationManager != null) {
-                navigationManager.notifyExternalChange();
-            }
+            if (navigationManager != null) navigationManager.notifyExternalChange();
             syncCurrentFragment();
             return;
         }
@@ -1065,7 +1083,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             if (sessionManager == null) return true;
             if (!sessionManager.isLoggedIn()) return true;
 
-            // استثناء أجهزة البوابات الأمنية لتعمل 24/7 دون انقطاع
             if (isGateSecurityExempt()) {
                 if (sessionManager.isSessionLocked()) {
                     sessionManager.setSessionLocked(false);
@@ -1077,7 +1094,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             if (sessionManager.isSessionLocked()
                     || sessionManager.isInactivityTimeout(INACTIVITY_TIMEOUT_MS)) {
 
-                Log.d(TAG, "🔒 Auto-Lock triggered (10m inactivity)");
                 sessionManager.setSessionLocked(true);
                 mainHandler.postDelayed(this::showAutoLockDialog, 300);
                 return false;
@@ -1095,7 +1111,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         if (!isActivityAlive() || sessionManager == null) return;
 
         if (justUnlockedWithBiometric) {
-            Log.d(TAG, "⏭️ Skipping lock screen (just unlocked)");
             justUnlockedWithBiometric = false;
             return;
         }
@@ -1142,7 +1157,7 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             forceHideLoadingImmediate();
             stopActiveInventory();
 
-            if (hardwareManager != null) {
+            if (!isInventoryScreenActive() && hardwareManager != null) {
                 try {
                     hardwareManager.stopScan();
                 } catch (Exception e) {
@@ -1185,12 +1200,15 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         AppWatchdog.getInstance().stopMonitoring();
         if (statusIndicatorManager != null) statusIndicatorManager.cleanup();
 
-        try {
-            if (hardwareManager != null) {
-                hardwareManager.stopScan();
+        // عدم إيقاف المسح من HardwareManager إذا كانت شاشة MiraInventoryFragment نشطة
+        if (!isInventoryScreenActive()) {
+            try {
+                if (hardwareManager != null) {
+                    hardwareManager.stopScan();
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Error stopping scan in onPause: " + e.getMessage());
             }
-        } catch (Exception e) {
-            Log.w(TAG, "Error stopping scan in onPause: " + e.getMessage());
         }
     }
 
@@ -1296,7 +1314,7 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     }
 
     // ═══════════════════════════════════════════════════════
-    //  التنقل
+    //  التنقل (مع منع تشغيل MiraInventoryProFragment نهائياً)
     // ═══════════════════════════════════════════════════════
 
     public void loadFragment(Fragment fragment, String tag) {
@@ -1306,6 +1324,19 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     public void loadFragment(Fragment fragment, String tag, boolean addToBackStack) {
         if (isFinishing() || isDestroyed()) return;
         if (navigationManager == null || fragment == null) return;
+
+        // حظر أي محاولة لفتح MiraInventoryProFragment وتحويلها إلى MiraInventoryFragment
+        if (fragment.getClass().getSimpleName().equals("MiraInventoryProFragment")) {
+            fragment = new MiraInventoryFragment();
+            tag = NavigationManager.TAG_INVENTORY;
+        }
+
+        // منع فتح نسخة مكررة إذا كانت شاشة MiraInventoryFragment مفتوحة ونشطة بالفعل
+        if (fragment instanceof MiraInventoryFragment && isInventoryScreenActive()) {
+            updateBottomNavSelectionByTag(navigationManager.getCurrentFragmentTag());
+            updateSecondaryToolbar(navigationManager.getCurrentFragmentTag());
+            return;
+        }
 
         navigationManager.loadFragment(fragment, tag, addToBackStack);
 
@@ -1322,6 +1353,12 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         if (fragment == null || tag == null) return;
         if (navigationManager == null) return;
 
+        // حظر أي محاولة لفتح MiraInventoryProFragment وتحويلها إلى MiraInventoryFragment
+        if (fragment.getClass().getSimpleName().equals("MiraInventoryProFragment")) {
+            fragment = new MiraInventoryFragment();
+            tag = NavigationManager.TAG_INVENTORY;
+        }
+
         navigationManager.loadFragmentDirectly(fragment, tag);
 
         syncCurrentFragment();
@@ -1334,12 +1371,22 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                 ? navigationManager.getCurrentFragment()
                 : null;
         this.currentFragment = real;
-        Log.d(TAG, "🔄 currentFragment synced: "
-                + (real != null ? real.getTag() : "null"));
+        if (real instanceof MiraInventoryFragment) {
+            this.activeInventoryFragment = (MiraInventoryFragment) real;
+        }
     }
 
     public Fragment createFragmentByTag(String tag) {
-        return FragmentFactory.createFragmentByTag(tag);
+        if (NavigationManager.TAG_INVENTORY.equals(tag)
+                || "Scan".equals(tag)
+                || "MiraInventory".equals(tag)) {
+            return new MiraInventoryFragment();
+        }
+        Fragment created = FragmentFactory.createFragmentByTag(tag);
+        if (created != null && created.getClass().getSimpleName().equals("MiraInventoryProFragment")) {
+            return new MiraInventoryFragment();
+        }
+        return created;
     }
 
     public void openReceiptFragment(String rawJson) {
@@ -1375,10 +1422,11 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     }
 
     // ═══════════════════════════════════════════════════════
-    //  RFID
+    //  RFID (معزول تماماً عن شاشة الجرد MiraInventoryFragment)
     // ═══════════════════════════════════════════════════════
 
     public boolean startInventoryUHFScan() {
+        if (isInventoryScreenActive()) return false;
         if (hardwareManager != null) {
             return hardwareManager.startInventoryScan();
         }
@@ -1386,21 +1434,26 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     }
 
     public void startUHFScan() {
+        if (isInventoryScreenActive()) return;
         if (hardwareManager != null) {
             hardwareManager.startScan();
         }
     }
 
     public void stopUHFScan() {
+        if (isInventoryScreenActive()) return;
         if (hardwareManager != null) {
             hardwareManager.stopScan();
         }
     }
 
     public void onTagRead(String epc) {
+        // ملف الجرد MiraInventoryFragment هو المتحكم الوحيد بقراءة التاجات أثناء الجرد
+        if (isInventoryScreenActive()) return;
+
         mainHandler.post(() -> {
             try {
-                if (isFinishing() || isDestroyed()) return;
+                if (isFinishing() || isDestroyed() || isInventoryScreenActive()) return;
 
                 if (activeEncodingFragment != null
                         && activeEncodingFragment.isAdded()
@@ -1420,18 +1473,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                         && !activePOSFragment.isRemoving()
                         && activePOSFragment.isVisible()) {
                     activePOSFragment.onRingScanned(epc);
-                    return;
-                }
-
-                Fragment currentFragment = navigationManager != null
-                        ? navigationManager.getCurrentFragment()
-                        : null;
-
-                if (currentFragment instanceof MiraUHFReadTagFragment
-                        && currentFragment.isAdded()
-                        && !currentFragment.isRemoving()
-                        && currentFragment.isVisible()) {
-                    ((MiraUHFReadTagFragment) currentFragment).onTagScanned(epc, -50.0);
                 }
             } catch (Exception e) {
                 Log.e(TAG, "Tag Read Dispatch Error: " + e.getMessage(), e);
@@ -1440,7 +1481,7 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     }
 
     // ═══════════════════════════════════════════════════════
-    //  الشريط السفلي والصلاحيات (مفوضة إلى BottomNavManager)
+    //  الشريط السفلي والصلاحيات
     // ═══════════════════════════════════════════════════════
 
     public void refreshAllPermissionsUI() {
@@ -1538,15 +1579,10 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
 
         setMenuVisible(menu, R.id.action_locator, pm.canViewRadar());
 
-        setMenuVisible(menu, R.id.action_accounting,       pm.canViewAccounting());
-
         setMenuVisible(menu, R.id.action_license_status,
                 pm.isAdmin() || pm.isManager());
 
-        // [REMOVED-TO-WEB] الإعداد المحاسبي والعمليات الإدارية نُقلت إلى لوحة الويب
-        // setMenuVisible(menu, R.id.action_accounting_setup, false);
         setMenuVisible(menu, R.id.action_accounting, false);
-
         setMenuVisible(menu, R.id.action_export_data, pm.canExportReports());
     }
 
@@ -1564,7 +1600,9 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             loadFragment(new MiraGoldCurrencyFragment(), "GoldRates");
             return true;
         } else if (id == R.id.action_mira_inventory) {
-            loadFragment(new MiraInventoryFragment(), "MiraInventory");
+            if (!isInventoryScreenActive()) {
+                loadFragment(new MiraInventoryFragment(), NavigationManager.TAG_INVENTORY);
+            }
             return true;
         } else if (id == R.id.action_profile) {
             loadFragment(new MiraProfileFragment(), "Profile");
@@ -1592,7 +1630,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                 Intent intent = new Intent(this,
                         com.example.uhf.license.LicenseStatusActivity.class);
                 startActivity(intent);
-                Log.d(TAG, "✅ License status opened from menu");
             } catch (Exception e) {
                 Log.e(TAG, "Failed to open LicenseStatusActivity", e);
                 Toast.makeText(this,
@@ -1604,7 +1641,11 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             loadFragment(new MiraDashboardFragment(), NavigationManager.TAG_DASHBOARD);
             return true;
         } else if (id == R.id.action_device_status) {
-            showHardwareOptionsDialog();
+            if (isInventoryScreenActive()) {
+                notifyInventoryFragmentAction("power");
+            } else {
+                showHardwareOptionsDialog();
+            }
             return true;
         } else if (id == R.id.action_device_version) {
             showSystemVersionDialog();
@@ -1767,16 +1808,11 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             int scannedCount = 0;
             boolean isScanningNow = false;
 
-            if (activeInventoryFragment != null
-                    && activeInventoryFragment.isAdded()
-                    && !activeInventoryFragment.isRemoving()) {
-                scannedCount = activeInventoryFragment.getScannedCount();
-                isScanningNow = activeInventoryFragment.isCurrentlyScanning();
-            } else if (activeInventoryBasicFragment != null
-                    && activeInventoryBasicFragment.isAdded()
-                    && !activeInventoryBasicFragment.isRemoving()) {
-                isScanningNow = activeInventoryBasicFragment.isScanning();
-            } else if (tagList != null) {
+            MiraInventoryFragment inv = getActiveInventoryFragmentInstance();
+            if (inv != null) {
+                isScanningNow = inv.isScanning();
+            }
+            if (tagList != null) {
                 scannedCount = tagList.size();
             }
 
@@ -1799,42 +1835,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                     .show();
         } catch (Exception e) {
             Log.e(TAG, "showInventoryStatsDialog error: " + e.getMessage());
-        }
-    }
-
-    private void showInventoryArchiveDialog() {
-        try {
-            if (activeInventoryFragment != null
-                    && activeInventoryFragment.isAdded()
-                    && !activeInventoryFragment.isRemoving()) {
-                activeInventoryFragment.showArchiveReportsPublic();
-                return;
-            }
-
-            Fragment fragment = getSupportFragmentManager().findFragmentByTag("Scan");
-
-            if (fragment instanceof MiraInventoryProFragment) {
-                ((MiraInventoryProFragment) fragment).showArchiveReportsPublic();
-                return;
-            }
-
-            loadFragment(new MiraInventoryProFragment(), "Scan");
-            mainHandler.postDelayed(() -> {
-                if (activeInventoryFragment != null
-                        && activeInventoryFragment.isAdded()) {
-                    activeInventoryFragment.showArchiveReportsPublic();
-                } else {
-                    Toast.makeText(this,
-                            isArabic ? "افتح شاشة الجرد أولاً" : "Open inventory screen first",
-                            Toast.LENGTH_SHORT).show();
-                }
-            }, 700);
-
-        } catch (Exception e) {
-            Log.e(TAG, "showInventoryArchiveDialog error: " + e.getMessage(), e);
-            Toast.makeText(this,
-                    isArabic ? "خطأ في فتح الأرشيف" : "Error opening archive",
-                    Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -2304,7 +2304,9 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                 Toast.makeText(this,
                         (isArabic ? "جاري البحث عن: " : "Searching for: ") + query,
                         Toast.LENGTH_SHORT).show();
-                loadFragment(new MiraInventoryProFragment(), "Scan");
+                if (!isInventoryScreenActive()) {
+                    loadFragment(new MiraInventoryFragment(), NavigationManager.TAG_INVENTORY);
+                }
             } else {
                 etSearchQuery.setError(isArabic ? "الرجاء إدخال نص للبحث"
                         : "Please enter search text");
@@ -2339,13 +2341,11 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         try {
             QuickActionsBottomSheetFragment sheet = new QuickActionsBottomSheetFragment();
             sheet.show(getSupportFragmentManager(), "QuickActions");
-            Log.d(TAG, "✅ QuickActions bottom sheet shown");
         } catch (Exception e) {
             Log.e(TAG, "showQuickActionMenu error: " + e.getMessage(), e);
         }
     }
 
-    // ⚡ فتح شاشة الترخيص من أي مكان
     public void openLicenseStatus() {
         try {
             Intent intent = new Intent(this,
@@ -2358,22 +2358,13 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     }
 
     // ═══════════════════════════════════════════════════════
-    //  حالة الجرد
+    //  حالة الجرد (مفوضة حصراً إلى MiraInventoryFragment)
     // ═══════════════════════════════════════════════════════
 
     public boolean isInventoryActive() {
-        Fragment currentFragment = navigationManager != null
-                ? navigationManager.getCurrentFragment()
-                : null;
-
-        if (currentFragment instanceof MiraInventoryProFragment && currentFragment.isVisible()) {
-            return ((MiraInventoryProFragment) currentFragment).isScanning();
-        }
-        if (currentFragment instanceof MiraInventoryFragment && currentFragment.isVisible()) {
-            return ((MiraInventoryFragment) currentFragment).isScanning();
-        }
-        if (currentFragment instanceof MiraUHFReadTagFragment && currentFragment.isVisible()) {
-            return ((MiraUHFReadTagFragment) currentFragment).isScanning();
+        MiraInventoryFragment inv = getActiveInventoryFragmentInstance();
+        if (inv != null && inv.isVisible()) {
+            return inv.isScanning();
         }
         return false;
     }
@@ -2397,22 +2388,12 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
 
     private void stopActiveInventory() {
         try {
-            Fragment currentFragment = navigationManager != null
-                    ? navigationManager.getCurrentFragment()
-                    : null;
-
-            if (currentFragment instanceof MiraInventoryProFragment && currentFragment.isVisible()) {
-                ((MiraInventoryProFragment) currentFragment).stopScanning();
+            MiraInventoryFragment inv = getActiveInventoryFragmentInstance();
+            if (inv != null) {
+                inv.stopInventory();
             }
-            if (currentFragment instanceof MiraInventoryFragment && currentFragment.isVisible()) {
-                ((MiraInventoryFragment) currentFragment).stopInventory();
-            }
-            if (currentFragment instanceof MiraUHFReadTagFragment && currentFragment.isVisible()) {
-                ((MiraUHFReadTagFragment) currentFragment).stopScanning();
-            }
-            stopUHFScan();
         } catch (Exception e) {
-            Log.e(TAG, "Error stopping inventory: " + e.getMessage());
+            Log.e(TAG, "Error stopping inventory via MiraInventoryFragment: " + e.getMessage());
         }
     }
 
@@ -2527,8 +2508,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
                     }
                 }
             }
-
-            Log.d(TAG, "🔒 Navigation " + (locked ? "LOCKED" : "UNLOCKED"));
         } catch (Exception e) {
             Log.e(TAG, "setNavigationLocked error", e);
         }
