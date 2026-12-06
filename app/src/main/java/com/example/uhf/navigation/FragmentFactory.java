@@ -13,7 +13,7 @@ public class FragmentFactory {
 
         switch (tag) {
             case "Dashboard": return new MiraDashboardFragment();
-            case "Scan": return new MiraInventoryProFragment();
+            case "Scan": return new MiraInventoryFragment();
             case "POS": return new MiraPosFragment();
             case "Transfers": return new MiraTransferFragment();
             case "IdentityStudio": return new MiraIdentityStudioFragment();
