@@ -177,7 +177,7 @@ public class BaseTabFragmentActivity extends BaseActivity {
                 public void onReady(MiraIRFIDReader reader) {
                     Log.i(TAG, "✅ RFIDManager.ensureReady → READY");
 
-                    if (!(currentFragment instanceof MiraInventoryProFragment)) {
+                    if (!(currentFragment instanceof MiraInventoryFragment)) {
                         applyReaderSettingsToSharedReader(true);
                     }
 
@@ -289,8 +289,8 @@ public class BaseTabFragmentActivity extends BaseActivity {
         }
     }
 
-    private boolean isActiveInventoryProFragment() {
-        return currentFragment instanceof MiraInventoryProFragment
+    private boolean isActiveInventoryFragment() {
+        return currentFragment instanceof MiraInventoryFragment
                 && currentFragment.isAdded()
                 && !currentFragment.isRemoving();
     }
@@ -336,7 +336,7 @@ public class BaseTabFragmentActivity extends BaseActivity {
             }
         }
 
-        if (!isActiveInventoryProFragment()) {
+        if (!isActiveInventoryFragment()) {
             stopRfidScanSafely();
         }
         return true;
