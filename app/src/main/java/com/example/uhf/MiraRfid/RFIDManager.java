@@ -26,11 +26,10 @@ import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * RFIDManager v4.3.0 — State Machine + Dense Jewelry Session S1 + Inventory Power & Settings Isolation
+ * RFIDManager v4.2.0 — State Machine + Dense Jewelry Session S1 + Inventory Power Protection
  */
 public class RFIDManager {
 
@@ -85,9 +84,6 @@ public class RFIDManager {
 
     private final AtomicReference<State> state =
             new AtomicReference<>(State.UNINITIALIZED);
-
-    // عداد لإبطال محاولات تطبيق الإعدادات المتأخرة فور تفعيل وضع الجرد أو تعديل الطاقة
-    private final AtomicInteger settingsRetryGeneration = new AtomicInteger(0);
 
     private final List<ReadyCallback> pendingReadyCallbacks =
             new CopyOnWriteArrayList<>();
@@ -263,12 +259,6 @@ public class RFIDManager {
 
     public boolean configureDenseJewelrySession() {
         denseJewelrySessionActive = true;
-        // إلغاء أي مؤقتات متأخرة لإعادة كتابة الإعدادات العامة
-        settingsRetryGeneration.incrementAndGet();
-        if (isScanning()) {
-            Log.d(TAG, "ℹ️ Dense session flagged; Gen2 will apply before next scan cycle");
-            return true;
-        }
         return applyGen2SessionS1TargetA();
     }
 
@@ -280,21 +270,7 @@ public class RFIDManager {
         return denseJewelrySessionActive;
     }
 
-    /**
-     * يُستدعى عند إيقاف القارئ مباشرة عبر SDK من شاشة الجرد لضمان تطابق حالة RFIDManager
-     */
-    public void notifyExternalScanStopped() {
-        if (state.compareAndSet(State.SCANNING, State.READY)) {
-            notifyStateChanged(State.SCANNING, State.READY);
-            Log.d(TAG, "🔄 Synced state SCANNING -> READY after external SDK stop");
-        }
-    }
-
     private boolean applyGen2SessionS1TargetA() {
-        // عدم تعديل Gen2 أثناء دوران المسح المستمر على شريحة Chainway C72
-        if (state.get() == State.SCANNING) {
-            return false;
-        }
         try {
             RFIDWithUHFUART reader = getRawSdkReader();
             if (reader == null) return false;
@@ -379,8 +355,7 @@ public class RFIDManager {
             Log.w(TAG, "⚠️ [B1] Power apply failed: " + e.getMessage());
         }
 
-        int gen = settingsRetryGeneration.incrementAndGet();
-        applyMiraReaderSettingsWithRetry(0, gen);
+        applyMiraReaderSettingsWithRetry(0);
 
         Log.i(TAG, "✅ Initialization SUCCESS");
         return true;
@@ -457,7 +432,9 @@ public class RFIDManager {
         ensureReady(new ReadyCallback() {
             @Override public void onReady(MiraIRFIDReader reader) {
                 if (state.get() == State.SCANNING) {
-                    // عدم إرسال أوامر Gen2 أثناء دوران المسح لتجنب تقطيع القراءة على C72
+                    if (denseJewelrySessionActive) {
+                        applyGen2SessionS1TargetA();
+                    }
                     safeOnReady(callback, reader);
                     return;
                 }
@@ -466,17 +443,7 @@ public class RFIDManager {
                     return;
                 }
                 if (denseJewelrySessionActive) {
-                    // تطبيق Gen2 قبل إطلاق موجة المسح مباشرة
-                    try {
-                        RFIDWithUHFUART sdk = getRawSdkReader();
-                        if (sdk != null) {
-                            Gen2Entity gen2 = sdk.getGen2();
-                            if (gen2 == null) gen2 = new Gen2Entity();
-                            gen2.setQuerySession(1);
-                            gen2.setQueryTarget(0);
-                            sdk.setGen2(gen2);
-                        }
-                    } catch (Throwable ignored) {}
+                    applyGen2SessionS1TargetA();
                 }
                 boolean ok;
                 try {
@@ -490,7 +457,6 @@ public class RFIDManager {
                     safeOnError(callback, "startScan() أعاد false");
                     return;
                 }
-                notifyStateChanged(State.READY, State.SCANNING);
                 safeOnReady(callback, reader);
             }
             @Override public void onError(String reason) {
@@ -519,12 +485,7 @@ public class RFIDManager {
     }
 
     public void stopScan() {
-        State prev = state.get();
-        if (prev == State.SCANNING) {
-            state.set(State.READY);
-            notifyStateChanged(State.SCANNING, State.READY);
-        }
-        // إيقاف العتاد دائماً حتى لو كان المسح قد بدأ عبر مسار SDK مباشر
+        if (!state.compareAndSet(State.SCANNING, State.READY)) return;
         if (activeReader != null) {
             try { activeReader.stopScan(); }
             catch (Exception e) { Log.e(TAG, "stopScan error", e); }
@@ -532,7 +493,6 @@ public class RFIDManager {
     }
 
     public void reset() {
-        settingsRetryGeneration.incrementAndGet();
         stopScan();
         denseJewelrySessionActive = false;
         if (activeReader != null) {
@@ -710,7 +670,6 @@ public class RFIDManager {
     public boolean setActiveDevice(RFIDDevice device) {
         if (device == null) return false;
 
-        settingsRetryGeneration.incrementAndGet();
         if (activeReader != null) {
             try { activeReader.release(); }
             catch (Exception ignored) {}
@@ -731,7 +690,6 @@ public class RFIDManager {
         try {
             if (dbm < 5 || dbm > 33) return false;
 
-            settingsRetryGeneration.incrementAndGet();
             MiraReaderSettings settings = MiraReaderSettings.getInstance(context);
             if (denseJewelrySessionActive) {
                 settings.setInventoryPowerDbm(dbm);
@@ -758,21 +716,15 @@ public class RFIDManager {
     }
 
     public void applyMiraReaderSettings() {
-        if (isScanning()) {
-            Log.d(TAG, "⏸️ applyMiraReaderSettings skipped while scanning");
-            return;
-        }
         try {
             RFIDWithUHFUART sdkReader = getRawSdkReader();
             if (sdkReader != null) {
                 MiraReaderSettings settings = MiraReaderSettings.getInstance(context);
+                settings.applyToReader(sdkReader);
                 if (denseJewelrySessionActive) {
-                    // حماية إعدادات الجرد من الكتابة فوقها بالإعدادات العامة
                     int invPower = settings.getInventoryPowerDbm();
                     sdkReader.setPower(invPower);
                     applyGen2SessionS1TargetA();
-                } else {
-                    settings.applyToReader(sdkReader);
                 }
             }
         } catch (Exception e) {
@@ -780,16 +732,7 @@ public class RFIDManager {
         }
     }
 
-    private void applyMiraReaderSettingsWithRetry(int attempt, final int generation) {
-        if (generation != settingsRetryGeneration.get()) {
-            Log.d(TAG, "⏹️ [B1] Stale settings retry aborted (gen=" + generation + ")");
-            return;
-        }
-        if (isScanning()) {
-            Log.d(TAG, "⏸️ [B1] Settings retry skipped while scanning");
-            return;
-        }
-
+    private void applyMiraReaderSettingsWithRetry(int attempt) {
         final int MAX_ATTEMPTS = 3;
         final MiraReaderSettings settings = MiraReaderSettings.getInstance(context);
 
@@ -797,15 +740,12 @@ public class RFIDManager {
             RFIDWithUHFUART sdkReader = getRawSdkReader();
 
             if (sdkReader != null) {
+                MiraReaderSettings.ApplyResult result = settings.applyToReader(sdkReader);
                 if (denseJewelrySessionActive) {
                     int invPower = settings.getInventoryPowerDbm();
                     sdkReader.setPower(invPower);
                     applyGen2SessionS1TargetA();
-                    Log.i(TAG, "✅ [B1] Dense inventory settings protected (" + invPower + " dBm)");
-                    return;
                 }
-
-                MiraReaderSettings.ApplyResult result = settings.applyToReader(sdkReader);
                 if (result.isSuccess()) {
                     Log.i(TAG, "✅ [B1] Full settings applied ("
                             + result.applied + " items)");
@@ -821,7 +761,7 @@ public class RFIDManager {
                 final int next = attempt + 1;
                 mainHandler.postDelayed(() -> {
                     Log.d(TAG, "🔄 [B1] Retry " + next + "/" + MAX_ATTEMPTS);
-                    applyMiraReaderSettingsWithRetry(next, generation);
+                    applyMiraReaderSettingsWithRetry(next);
                 }, 800L * next);
             } else {
                 Log.w(TAG, "⚠️ [B1] Max attempts reached — Power only");
