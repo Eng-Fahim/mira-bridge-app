@@ -7,7 +7,10 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.Typeface
+import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -16,6 +19,7 @@ import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.util.Log
+import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.PixelCopy
 import android.view.View
@@ -165,7 +169,7 @@ class MiraInventoryFragment : Fragment() {
         private const val STATE_IDLE = 0
         private const val STATE_SCANNING = 1
         private const val UI_REFRESH_MS = 140L
-        private const val TRIGGER_DEBOUNCE_MS = 350L
+        private const val TRIGGER_DEBOUNCE_MS = 320L
         private const val PREFS_NAME = "MIRA_BRIDGE_SETTINGS"
         private const val PREFS_SESSIONS = "MIRA_INVENTORY_SESSIONS_V2"
 
@@ -197,6 +201,7 @@ class MiraInventoryFragment : Fragment() {
 
     @Volatile private var startTimeMs = 0L
     @Volatile private var lastElapsedMs = 0L
+    @Volatile private var lastManualStopMs = 0L
     @Volatile private var workTimeLimitSec = 0L
     @Volatile private var activeLocation = "showroom"
     @Volatile private var activeBranchId = 1
@@ -275,6 +280,18 @@ class MiraInventoryFragment : Fragment() {
 
         return ComposeView(ctx).apply {
             rootComposeView = this
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setOnKeyListener { _, keyCode, event ->
+                if (isChainwayTriggerKey(keyCode, event)) {
+                    if (event?.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                        onHardwareTrigger()
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
                 MiraGoldInventoryScreen()
@@ -295,6 +312,10 @@ class MiraInventoryFragment : Fragment() {
         }
         isolateReaderHardwareState()
         applyRfPower(uiRfPower.intValue)
+        rootComposeView?.post {
+            rootComposeView?.isFocusableInTouchMode = true
+            rootComposeView?.requestFocus()
+        }
     }
 
     override fun onPause() {
@@ -331,7 +352,69 @@ class MiraInventoryFragment : Fragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    //  عزل وتصفير قارئ UHF والتحكم بالمسح (بدون تعارض خيوط)
+    //  دعم زناد Chainway C72 بكافة الصيغ وأكواد المفاتيح
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    private fun isChainwayTriggerKey(keyCode: Int, event: KeyEvent?): Boolean {
+        val scanCode = event?.scanCode ?: 0
+        return keyCode == 293 ||
+                keyCode == 294 ||
+                keyCode == 139 ||
+                keyCode == 280 ||
+                keyCode == KeyEvent.KEYCODE_F4 ||
+                keyCode == KeyEvent.KEYCODE_F1 ||
+                keyCode == KeyEvent.KEYCODE_F3 ||
+                keyCode == KeyEvent.KEYCODE_BUTTON_R1 ||
+                scanCode == 293 ||
+                scanCode == 294 ||
+                scanCode == 139 ||
+                scanCode == 280
+    }
+
+    fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (isChainwayTriggerKey(keyCode, event)) {
+            if (event == null || event.repeatCount == 0) {
+                onHardwareTrigger()
+            }
+            return true
+        }
+        return false
+    }
+
+    // توافق مع كلاسات Chainway SDK التقليدية (BaseTabFragmentActivity)
+    fun myOnKeyDwon() {
+        onHardwareTrigger()
+    }
+
+    fun onHardwareTrigger() {
+        val now = System.currentTimeMillis()
+        val prev = lastTriggerToggleMs.get()
+        if (now - prev < TRIGGER_DEBOUNCE_MS || !lastTriggerToggleMs.compareAndSet(prev, now)) return
+
+        mainHandler.post {
+            if (!isAdded) return@post
+            if (isScanning()) stopInventory() else startInventory()
+        }
+    }
+
+    private fun adoptExternalTriggerScanIfEligible(): Boolean {
+        if (isScanning()) return true
+        // منع إعادة التشغيل التلقائي خلال 900ms من الإيقاف اليدوي لتفريغ المخزن المؤقت
+        if (System.currentTimeMillis() - lastManualStopMs < 900L) return false
+        if (!scanState.compareAndSet(STATE_IDLE, STATE_SCANNING)) return isScanning()
+
+        workTimeLimitSec = uiWorkTimeText.value.trim().toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        startTimeMs = System.currentTimeMillis()
+        mainHandler.post {
+            if (!isAdded) return@post
+            uiIsScanning.value = true
+            startRefreshLoop()
+        }
+        return true
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    //  عزل وتصفير قارئ UHF والتحكم بالمسح
     // ═══════════════════════════════════════════════════════════════════════════
 
     private fun resetAndIsolateReaderAndState(resetPowerToMax: Boolean) {
@@ -397,17 +480,6 @@ class MiraInventoryFragment : Fragment() {
 
     fun isScanning(): Boolean = scanState.get() == STATE_SCANNING
 
-    fun onHardwareTrigger() {
-        val now = System.currentTimeMillis()
-        val prev = lastTriggerToggleMs.get()
-        if (now - prev < TRIGGER_DEBOUNCE_MS || !lastTriggerToggleMs.compareAndSet(prev, now)) return
-
-        mainHandler.post {
-            if (!isAdded) return@post
-            if (isScanning()) stopInventory() else startInventory()
-        }
-    }
-
     fun startInventory() {
         val arabic = isArabic()
         if (mainActivity == null && uhfReaderInstance == null) {
@@ -450,6 +522,7 @@ class MiraInventoryFragment : Fragment() {
 
     fun stopInventory() {
         if (!scanState.compareAndSet(STATE_SCANNING, STATE_IDLE)) return
+        lastManualStopMs = System.currentTimeMillis()
 
         if (startTimeMs > 0L) {
             lastElapsedMs = max(0L, System.currentTimeMillis() - startTimeMs)
@@ -481,11 +554,12 @@ class MiraInventoryFragment : Fragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    //  معالجة قراءات الشرائح فائقة السرعة
+    //  معالجة قراءات الشرائح فائقة السرعة (مع التفعيل التلقائي للزناد)
     // ═══════════════════════════════════════════════════════════════════════════
 
     private fun onRfidScanned(rawPayload: String?) {
-        if (!isScanning() || rawPayload.isNullOrBlank()) return
+        if (rawPayload.isNullOrBlank()) return
+        if (!isScanning() && !adoptExternalTriggerScanIfEligible()) return
 
         var epcPart = rawPayload.trim()
         var tidPart = ""
@@ -569,7 +643,6 @@ class MiraInventoryFragment : Fragment() {
         }
 
         snapshotDirty.set(true)
-        // إصدار الصوت والاهتزاز عند اكتشاف شريحة جديدة فقط لوضوح العرض أمام العميل
         if (isNewUnique) {
             playThrottledScanBeep()
         }
@@ -609,7 +682,70 @@ class MiraInventoryFragment : Fragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    //  مزامنة كتالوج السيرفر الكامل (مع مسار احتياطي شامل للديمو)
+    //  الانتقال المباشر إلى الرادار لتتبع أي قطعة ناقصة
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    private fun openRadarForTag(epc: String) {
+        val ctx = context ?: return
+        val arabic = isArabic()
+        val cleanEpc = epc.trim().uppercase(Locale.US)
+        if (cleanEpc.isEmpty()) return
+
+        if (isScanning()) stopInventory()
+
+        runCatching {
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("MIRA Radar EPC", cleanEpc))
+        }
+
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString("radar_target_epc", cleanEpc)
+            .putString("target_epc", cleanEpc)
+            .apply()
+
+        var navigated = false
+        mainActivity?.let { act ->
+            val methods = arrayOf("openRadarWithEpc", "navigateToRadar", "openTagLocator", "locateTag")
+            for (mName in methods) {
+                val ok = runCatching {
+                    val m = act.javaClass.getMethod(mName, String::class.java)
+                    m.invoke(act, cleanEpc)
+                    true
+                }.getOrDefault(false)
+                if (ok) {
+                    navigated = true
+                    break
+                }
+            }
+            if (!navigated) {
+                navigated = runCatching {
+                    val navCls = Class.forName("com.example.uhf.manager.NavigationManager")
+                    val radarTag = runCatching { navCls.getField("TAG_RADAR").get(null)?.toString() }.getOrDefault("radar")
+                    val navMethod = act.javaClass.methods.firstOrNull {
+                        (it.name.contains("navigate", ignoreCase = true) || it.name.contains("switch", ignoreCase = true)) &&
+                                it.parameterTypes.size == 1 && it.parameterTypes[0] == String::class.java
+                    }
+                    if (navMethod != null) {
+                        navMethod.invoke(act, radarTag)
+                        true
+                    } else false
+                }.getOrDefault(false)
+            }
+        }
+
+        showToastSafe(
+            if (navigated) {
+                if (arabic) "📡 جاري تتبع الشريحة بالرادار: $cleanEpc" else "📡 Locating via Radar: $cleanEpc"
+            } else {
+                if (arabic) "📡 تم نسخ الشريحة ($cleanEpc) — افتح الرادار للتتبع" else "📡 EPC copied ($cleanEpc) — open Radar"
+            },
+            Toast.LENGTH_SHORT
+        )
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    //  مزامنة كتالوج السيرفر الكامل
     // ═══════════════════════════════════════════════════════════════════════════
 
     private fun loadServerCatalogFromApiAndCache(forceRemoteRefresh: Boolean) {
@@ -635,7 +771,6 @@ class MiraInventoryFragment : Fragment() {
                         arr = if (resp != null && resp.isSuccess && resp.data != null) extractCatalogArray(resp.data) else null
                     }
 
-                    // مسار احتياطي عام بدون تقييد الفرع لضمان تحميل كتالوج الديمو دائماً
                     if (arr == null || arr.length() == 0) {
                         resp = client.getWithAuthLongTimeout("/items?per_page=500")
                         arr = if (resp != null && resp.isSuccess && resp.data != null) extractCatalogArray(resp.data) else null
@@ -754,8 +889,172 @@ class MiraInventoryFragment : Fragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    //  الميزات المتقدمة: الجلسات + لقطة الشاشة (PixelCopy) + الاعتماد
+    //  تصدير تقرير PDF الرسمي (A4) + الجلسات + لقطة الشاشة + الاعتماد
     // ═══════════════════════════════════════════════════════════════════════════
+
+    private fun exportAndSharePdfReport(ctx: Context, snap: ComparisonSnapshot, arabic: Boolean) {
+        val elapsedSec = (if (isScanning()) max(0L, System.currentTimeMillis() - startTimeMs) else lastElapsedMs) / 1000.0
+        val accuracy = if (snap.serverTotal > 0) (snap.matchedRows.size * 100.0 / snap.serverTotal) else 0.0
+        val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+
+        runCatching {
+            val pdf = PdfDocument()
+            val pageW = 595
+            val pageH = 842
+            var pageNum = 1
+            var pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, pageNum).create()
+            var page = pdf.startPage(pageInfo)
+            var canvas = page.canvas
+
+            val headerBgPaint = Paint().apply { color = android.graphics.Color.parseColor("#0A192F") }
+            val goldPaint = Paint().apply {
+                color = android.graphics.Color.parseColor("#D4AF37")
+                textSize = 16f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                isAntiAlias = true
+            }
+            val subHeaderPaint = Paint().apply {
+                color = android.graphics.Color.WHITE
+                textSize = 11f
+                isAntiAlias = true
+            }
+            val sectionPaint = Paint().apply {
+                color = android.graphics.Color.parseColor("#0F172A")
+                textSize = 12.5f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                isAntiAlias = true
+            }
+            val bodyPaint = Paint().apply {
+                color = android.graphics.Color.parseColor("#1E293B")
+                textSize = 10f
+                isAntiAlias = true
+            }
+            val mutedPaint = Paint().apply {
+                color = android.graphics.Color.parseColor("#475569")
+                textSize = 9.5f
+                isAntiAlias = true
+            }
+            val linePaint = Paint().apply {
+                color = android.graphics.Color.parseColor("#CBD5E1")
+                strokeWidth = 1f
+            }
+
+            fun newPageIfNeeded(currentY: Float, needed: Float = 36f): Float {
+                if (currentY + needed <= pageH - 42f) return currentY
+                pdf.finishPage(page)
+                pageNum++
+                pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, pageNum).create()
+                page = pdf.startPage(pageInfo)
+                canvas = page.canvas
+                canvas.drawText("MIRA ID™ Gold Inventory Audit Report — Page $pageNum", 36f, 34f, mutedPaint)
+                canvas.drawLine(36f, 40f, pageW - 36f, 40f, linePaint)
+                return 58f
+            }
+
+            // ترويسة الصفحة الأولى
+            canvas.drawRect(0f, 0f, pageW.toFloat(), 82f, headerBgPaint)
+            canvas.drawText("MIRA ID™ • JEWELRY ENTERPRISE", 36f, 34f, goldPaint)
+            canvas.drawText(
+                if (arabic) "Official Gold RFID Inventory Audit Report | تقرير جرد الذهب الرسمي"
+                else "Official Gold RFID Inventory Audit Report",
+                36f, 56f, subHeaderPaint
+            )
+
+            var y = 104f
+            canvas.drawText("Date & Time : $timestamp   |   Branch: #$activeBranchId ($activeLocation)", 36f, y, bodyPaint)
+            y += 16f
+            canvas.drawText("Data Source : $lastServerSyncSource   |   RF Power: ${uiRfPower.intValue} dBm   |   Duration: ${String.format(Locale.US, "%.1fs", elapsedSec)}", 36f, y, mutedPaint)
+            y += 14f
+            canvas.drawLine(36f, y, pageW - 36f, y, linePaint)
+            y += 20f
+
+            // ملخص المؤشرات
+            canvas.drawText(if (arabic) "Executive Summary / الملخص التنفيذي:" else "Executive Summary:", 36f, y, sectionPaint)
+            y += 18f
+            canvas.drawText(
+                String.format(Locale.US, "• Server Expected : %d items (%.2f g)     • Matched : %d items (%.2f g)", snap.serverTotal, snap.serverTotalWeight, snap.matchedRows.size, snap.matchedTotalWeight),
+                42f, y, bodyPaint
+            )
+            y += 16f
+            canvas.drawText(
+                String.format(Locale.US, "• Missing Items   : %d items (%.2f g)     • Unregistered : %d tags     • Accuracy: %.1f%%", snap.missingServerItems.size, snap.missingTotalWeight, snap.extraRows.size, accuracy),
+                42f, y, bodyPaint
+            )
+            y += 16f
+            canvas.drawLine(36f, y, pageW - 36f, y, linePaint)
+            y += 22f
+
+            // 1. القطع المطابقة
+            canvas.drawText("1. Matched Items (${snap.matchedRows.size})", 36f, y, sectionPaint)
+            y += 16f
+            snap.matchedRows.forEachIndexed { idx, row ->
+                y = newPageIfNeeded(y, 28f)
+                val s = row.serverItem
+                val title = s?.title ?: row.epc
+                val karat = s?.karat?.takeIf { it.isNotEmpty() } ?: "-"
+                val wt = if ((s?.grossWeight ?: 0.0) > 0.0) String.format(Locale.US, "%.2fg", s!!.grossWeight) else "-"
+                canvas.drawText("${idx + 1}. $title  |  Karat: $karat  |  Wt: $wt  |  Reads: x${row.count}", 42f, y, bodyPaint)
+                y += 13f
+                canvas.drawText("    EPC: ${row.epc}" + if (row.tid.isNotEmpty()) "   TID: ${row.tid}" else "", 42f, y, mutedPaint)
+                y += 15f
+            }
+
+            // 2. القطع الناقصة
+            y = newPageIfNeeded(y, 40f)
+            y += 6f
+            canvas.drawText("2. Missing Items (${snap.missingServerItems.size})", 36f, y, sectionPaint)
+            y += 16f
+            snap.missingServerItems.forEachIndexed { idx, m ->
+                y = newPageIfNeeded(y, 28f)
+                val wt = if (m.grossWeight > 0.0) String.format(Locale.US, "%.2fg", m.grossWeight) else "-"
+                canvas.drawText("${idx + 1}. ${m.title}  |  Karat: ${m.karat.ifEmpty { "-" }}  |  Wt: $wt", 42f, y, bodyPaint)
+                y += 13f
+                canvas.drawText("    EPC: ${m.epc}", 42f, y, mutedPaint)
+                y += 15f
+            }
+
+            // 3. الشرائح الزائدة
+            if (snap.extraRows.isNotEmpty()) {
+                y = newPageIfNeeded(y, 40f)
+                y += 6f
+                canvas.drawText("3. Unregistered Tags (${snap.extraRows.size})", 36f, y, sectionPaint)
+                y += 16f
+                snap.extraRows.forEachIndexed { idx, ex ->
+                    y = newPageIfNeeded(y, 20f)
+                    canvas.drawText("${idx + 1}. EPC: ${ex.epc}  (Reads: x${ex.count})", 42f, y, bodyPaint)
+                    y += 15f
+                }
+            }
+
+            pdf.finishPage(page)
+
+            val outDir = File(ctx.cacheDir, "mira_reports").apply { mkdirs() }
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val pdfFile = File(outDir, "MIRA_Gold_Audit_$stamp.pdf")
+            FileOutputStream(pdfFile).use { fos -> pdf.writeTo(fos) }
+            pdf.close()
+
+            val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", pdfFile)
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/pdf"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, if (arabic) "تقرير جرد الذهب PDF - MIRA ID™" else "MIRA ID™ Gold Audit PDF")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            ctx.startActivity(
+                Intent.createChooser(
+                    shareIntent,
+                    if (arabic) "مشاركة أو طباعة تقرير PDF" else "Share / Print PDF Report"
+                )
+            )
+        }.onFailure {
+            Log.e(TAG, "PDF export error: ${it.message}")
+            showToastSafe(
+                if (arabic) "⚠️ تعذر إنشاء ملف PDF" else "⚠️ PDF export failed",
+                Toast.LENGTH_SHORT
+            )
+        }
+    }
 
     private fun buildComparisonSnapshot(): ComparisonSnapshot {
         val snap = ComparisonSnapshot()
@@ -1109,7 +1408,7 @@ class MiraInventoryFragment : Fragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    //  حلقة التحديث الفوري وإعدادات العتاد (آمنة ضد اختلاف إصدارات SDK)
+    //  حلقة التحديث الفوري وإعدادات العتاد
     // ═══════════════════════════════════════════════════════════════════════════
 
     private fun startRefreshLoop() {
@@ -1251,7 +1550,6 @@ class MiraInventoryFragment : Fragment() {
         directHardwareThread = Thread({
             try {
                 var started = mStart.invoke(reader)
-                // إعادة تهيئة وحدة UHF تلقائياً إذا أغلقتها شاشة سابقة
                 if (started is Boolean && !started) {
                     runCatching { reader.javaClass.getMethod("init").invoke(reader) }
                     started = mStart.invoke(reader)
@@ -1950,7 +2248,7 @@ class MiraInventoryFragment : Fragment() {
                                     matchesQuery(m.epc, m.tid, m.title, m.serialNumber, queryLower)
                                 }
                                 items(filteredMissing, key = { "miss_${it.internalIndex}_${it.epc}" }) { item ->
-                                    MissingItemCard(palette, item)
+                                    MissingItemCard(palette, item, arabic)
                                 }
                             } else {
                                 val filteredRows = scannedRows.filter { row ->
@@ -2216,38 +2514,59 @@ class MiraInventoryFragment : Fragment() {
     }
 
     @Composable
-    private fun MissingItemCard(palette: MiraUiPalette, item: ServerCatalogItem) {
+    private fun MissingItemCard(palette: MiraUiPalette, item: ServerCatalogItem, arabic: Boolean) {
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(13.dp),
             color = palette.cardGlass,
             border = BorderStroke(1.dp, palette.crimsonErr.copy(alpha = 0.8f))
         ) {
-            Column(
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 7.dp)
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = buildString {
-                        append("❌ ${item.title}")
-                        if (item.karat.isNotEmpty()) append(" • ${item.karat}")
-                        if (item.grossWeight > 0) append(String.format(Locale.US, " (%.2fg)", item.grossWeight))
-                    },
-                    color = palette.crimsonErr,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "EPC: ${item.epc}" + if (item.tid.isNotEmpty()) " | TID: ${item.tid}" else "",
-                    color = palette.textSecondary,
-                    fontSize = 9.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = buildString {
+                            append("❌ ${item.title}")
+                            if (item.karat.isNotEmpty()) append(" • ${item.karat}")
+                            if (item.grossWeight > 0) append(String.format(Locale.US, " (%.2fg)", item.grossWeight))
+                        },
+                        color = palette.crimsonErr,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "EPC: ${item.epc}" + if (item.tid.isNotEmpty()) " | TID: ${item.tid}" else "",
+                        color = palette.textSecondary,
+                        fontSize = 9.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                if (item.epc.isNotEmpty()) {
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        modifier = Modifier.clickable { openRadarForTag(item.epc) },
+                        shape = RoundedCornerShape(9.dp),
+                        color = palette.cyanAccent.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, palette.cyanAccent)
+                    ) {
+                        Text(
+                            text = if (arabic) "📡 رادار" else "📡 Radar",
+                            color = palette.cyanAccent,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                        )
+                    }
+                }
             }
         }
     }
@@ -2306,12 +2625,23 @@ class MiraInventoryFragment : Fragment() {
                                 )
                             }
                             items(snap.missingServerItems) { m ->
-                                Text(
-                                    text = "• ${m.title} (${String.format(Locale.US, "%.2fg", m.grossWeight)})\n  EPC: ${m.epc}",
-                                    color = palette.textPrimary,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "• ${m.title} (${String.format(Locale.US, "%.2fg", m.grossWeight)})\n  EPC: ${m.epc}",
+                                        color = palette.textPrimary,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (m.epc.isNotEmpty()) {
+                                        TextButton(onClick = { onDismiss(); openRadarForTag(m.epc) }) {
+                                            Text(if (arabic) "📡 رادار" else "📡 Radar", color = palette.cyanAccent, fontSize = 11.sp)
+                                        }
+                                    }
+                                }
                             }
                         }
                         if (snap.extraRows.isNotEmpty()) {
@@ -2411,17 +2741,32 @@ class MiraInventoryFragment : Fragment() {
                     }
 
                     Spacer(Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = { exportAndSharePdfReport(ctx, snap, arabic) },
+                            modifier = Modifier.weight(1.1f),
+                            contentPadding = PaddingValues(horizontal = 4.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = palette.goldPrimary)
+                        ) {
+                            Text(
+                                text = if (arabic) "📄 PDF" else "📄 PDF",
+                                color = palette.bgDeep,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+
                         Button(
                             onClick = {
                                 onDismiss()
                                 showApprovalDialog.value = true
                             },
-                            modifier = Modifier.weight(1.2f),
+                            modifier = Modifier.weight(1.15f),
+                            contentPadding = PaddingValues(horizontal = 4.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = palette.emeraldOk)
                         ) {
                             Text(
-                                text = if (arabic) "✅ اعتماد للسيرفر" else "✅ Approve",
+                                text = if (arabic) "✅ اعتماد" else "✅ Approve",
                                 color = palette.bgDeep,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
@@ -2430,7 +2775,8 @@ class MiraInventoryFragment : Fragment() {
 
                         OutlinedButton(
                             onClick = { shareReportText(ctx, reportText, arabic) },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(0.95f),
+                            contentPadding = PaddingValues(horizontal = 4.dp),
                             border = BorderStroke(1.dp, palette.cyanAccent)
                         ) {
                             Text(if (arabic) "📤 مشاركة" else "📤 Share", color = palette.cyanAccent, fontSize = 11.sp)
@@ -2442,7 +2788,8 @@ class MiraInventoryFragment : Fragment() {
                                 cm?.setPrimaryClip(ClipData.newPlainText("MIRA Report", reportText))
                                 showToastSafe(if (arabic) "📋 تم نسخ التقرير" else "📋 Copied", Toast.LENGTH_SHORT)
                             },
-                            modifier = Modifier.weight(0.8f),
+                            modifier = Modifier.weight(0.75f),
+                            contentPadding = PaddingValues(horizontal = 4.dp),
                             border = BorderStroke(1.dp, palette.goldPrimary)
                         ) {
                             Text(if (arabic) "نسخ" else "Copy", color = palette.goldSoft, fontSize = 11.sp)
