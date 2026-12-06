@@ -8,7 +8,7 @@ android {
     compileSdk 34
 
     defaultConfig {
-        applicationId "com.mira.jewelry.enterprise"
+        applicationId "com.mira.jewelry.enterprise.demo"
         minSdk 26
         targetSdk 34
         versionCode 6
@@ -21,14 +21,14 @@ android {
         //  ⚡ MIRA License Center — مركز الترخيص (الآن على Laravel)
         //  يستخدمه ActivationActivity.getCentralUrl()
         // ═══════════════════════════════════════════════════════════════
-        buildConfigField "String", "MIRA_LICENSE_BASE_URL", '"https://jewelry.ibreg.org/api/v1"'
+        buildConfigField "String", "MIRA_LICENSE_BASE_URL", '"https://mira-id.miratechye.com/api/v1"'
 
         // ═══════════════════════════════════════════════════════════════
         //  ⚡ Customer API Server — سيرفر العميل (Laravel)
         // ═══════════════════════════════════════════════════════════════
-        buildConfigField "String", "DEFAULT_SERVER_URL", '"https://jewelry.ibreg.org/api"'
+        buildConfigField "String", "DEFAULT_SERVER_URL", '"https://mira-id.miratechye.com/api"'
         buildConfigField "String", "API_NAMESPACE",      '"mira/v2"'
-        buildConfigField "String", "API_BASE_URL",       '"https://jewelry.ibreg.org/api/mira/v2/"'
+        buildConfigField "String", "API_BASE_URL",       '"https://mira-id.miratechye.com/api/mira/v2/"'
 
         // ═══════════════════════════════════════════════════════════════
         //  ⚡ Environment & Currency
@@ -245,7 +245,7 @@ dependencies {
 android.applicationVariants.all { variant ->
     variant.outputs.all { output ->
         def versionName = variant.versionName
-        def apkName = "MIRA_ID_Smart_Jewelry_Tag_v${versionName}.apk"
+        def apkName = "MIRA_ID_Demo_v${versionName}.apk"
         output.outputFileName = apkName
     }
 }
