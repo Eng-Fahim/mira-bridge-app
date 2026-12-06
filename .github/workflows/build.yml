@@ -4,7 +4,7 @@ on:
   push:
     branches: [ main, master, demo ]
   pull_request:
-    branches: [ main, master, demo ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 concurrency:
@@ -36,40 +36,33 @@ jobs:
             "platforms;android-34" \
             "build-tools;34.0.0" > /dev/null 2>&1 || true
 
-      - name: 🔐 Restore keystore (optional)
+      - name: 🔐 Restore or generate Release keystore
         run: |
           if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
             echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > app/uhf-serial_release.jks
-            echo "✅ Keystore restored"
+            echo "✅ Keystore restored from secret"
           else
-            echo "⚠️ No keystore secret found — skipping"
+            keytool -genkeypair -v \
+              -keystore app/uhf-serial_release.jks \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias mira_demo_key \
+              -storepass mira2026demo -keypass mira2026demo \
+              -dname "CN=Mira Technology, O=Mira Tech, L=Sanaa, C=YE"
+            echo "✅ Generated standalone demo release keystore"
           fi
 
       - name: 🔧 Make gradlew executable
         run: chmod +x ./gradlew
 
-      - name: 🏗️ Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace --no-daemon
-
-      - name: 🏗️ Build Release APK
+      - name: 🏗️ Build Release APK Only
         run: ./gradlew assembleRelease --stacktrace --no-daemon
-        continue-on-error: true
-
-      - name: 📤 Upload Debug APK
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: mira-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: warn
 
       - name: 📤 Upload Release APK
-        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: mira-release-apk
           path: app/build/outputs/apk/release/*.apk
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: 📋 Upload build reports
         if: failure()
