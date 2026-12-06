@@ -26,7 +26,7 @@ import com.example.uhf.MiraRfid.MiraReaderSettings;
 import com.example.uhf.MiraRfid.RFIDManager;
 import com.example.uhf.R;
 import com.example.uhf.fragment.KeyDwonFragment;
-import com.example.uhf.fragment.MiraInventoryProFragment;
+import com.example.uhf.fragment.MiraInventoryFragment;
 import com.example.uhf.tools.DeviceDetector;
 import com.example.uhf.tools.MemoryManager;
 import com.example.uhf.tools.UIHelper;
@@ -42,7 +42,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * BaseTabFragmentActivity v4.2 — متوافق بالكامل مع مسار الجرد MiraInventoryProFragment
+ * BaseTabFragmentActivity v4.3 — متوافق بالكامل مع مسار الجرد المعتمد MiraInventoryFragment
+ * ومعزول تماماً عن التداخل مع إعدادات القارئ أو إيقاف المسح عبر زر الـ Trigger.
  */
 public class BaseTabFragmentActivity extends BaseActivity {
 
@@ -160,7 +161,8 @@ public class BaseTabFragmentActivity extends BaseActivity {
         super.onResume();
         Log.d(TAG, "▶️ onResume — syncing reader settings");
 
-        if (!(currentFragment instanceof MiraInventoryProFragment)) {
+        // عزل تام: عدم الكتابة فوق إعدادات القارئ أثناء نشاط شاشة الجرد المعتمدة
+        if (!isActiveInventoryFragment()) {
             boolean ok = applyReaderSettingsToSharedReader(false);
             Log.d(TAG, "   └─ Settings applied: " + ok);
         }
@@ -177,7 +179,8 @@ public class BaseTabFragmentActivity extends BaseActivity {
                 public void onReady(MiraIRFIDReader reader) {
                     Log.i(TAG, "✅ RFIDManager.ensureReady → READY");
 
-                    if (!(currentFragment instanceof MiraInventoryProFragment)) {
+                    // عزل تام: MiraInventoryFragment يدير إعدادات القارئ بنفسه
+                    if (!isActiveInventoryFragment()) {
                         applyReaderSettingsToSharedReader(true);
                     }
 
@@ -289,8 +292,8 @@ public class BaseTabFragmentActivity extends BaseActivity {
         }
     }
 
-    private boolean isActiveInventoryProFragment() {
-        return currentFragment instanceof MiraInventoryProFragment
+    protected boolean isActiveInventoryFragment() {
+        return currentFragment instanceof MiraInventoryFragment
                 && currentFragment.isAdded()
                 && !currentFragment.isRemoving();
     }
@@ -336,7 +339,9 @@ public class BaseTabFragmentActivity extends BaseActivity {
             }
         }
 
-        if (!isActiveInventoryProFragment()) {
+        // عدم إيقاف المسح تلقائياً عند رفع الإصبع أثناء نشاط شاشة الجرد المعتمدة
+        // لأن MiraInventoryFragment يتحكم في دورة التشغيل/الإيقاف بنفسه
+        if (!isActiveInventoryFragment()) {
             stopRfidScanSafely();
         }
         return true;
