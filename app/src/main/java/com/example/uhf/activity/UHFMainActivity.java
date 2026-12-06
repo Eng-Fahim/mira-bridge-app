@@ -218,14 +218,9 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         this.activeInventoryFragment = fragment;
     }
 
-
-    public void setActiveInventoryFragment(MiraInventoryFragment fragment) {
-        this.activeInventoryFragment = fragment;
-    }
-
     /**
-     * دالة توافقية (No-Op) لإرضاء مترجم Kotlin في حال بقاء ملف MiraInventoryProFragment.kt
-     * في المشروع، دون تسجيله أو السماح له بالتحكم في الجرد.
+     * دالة توافقية (No-Op) لقبول استدعاءات MiraInventoryProFragment.kt أثناء الترجمة
+     * دون تسجيله أو السماح له بالتحكم في الجرد.
      */
     public void setActiveInventoryFragment(Fragment fragment) {
         if (fragment instanceof MiraInventoryFragment) {
