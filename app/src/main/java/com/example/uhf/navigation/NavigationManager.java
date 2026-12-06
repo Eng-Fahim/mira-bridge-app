@@ -422,7 +422,7 @@ public Fragment createFragmentByTag(@Nullable String tag) {
 
     switch (tag) {
         case TAG_DASHBOARD:         return new MiraDashboardFragment();
-        case TAG_INVENTORY:         return new MiraInventoryProFragment();
+        case TAG_INVENTORY:         return new MiraInventoryFragment();
         case TAG_POS:               return new MiraPosFragment();
         case TAG_TRANSFERS:         return new MiraTransferFragment();
         case TAG_IDENTITY_STUDIO:   return new MiraIdentityStudioFragment();
