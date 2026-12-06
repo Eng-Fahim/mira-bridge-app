@@ -39,7 +39,7 @@ jobs:
       - name: 🔐 Prepare Release keystore
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || '123456' }}
-          KEY_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || '123456' }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || '123456' }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'uhf-serial-key' }}
         run: |
           rm -f app/uhf-serial_release.jks
@@ -62,9 +62,16 @@ jobs:
       - name: 🏗️ Build Release APK Only
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || '123456' }}
-          KEY_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || '123456' }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || '123456' }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'uhf-serial-key' }}
-        run: ./gradlew assembleRelease --stacktrace --no-daemon
+          ORG_GRADLE_PROJECT_org_gradle_jvmargs: "-Xmx3g -XX:MaxMetaspaceSize=768m"
+        run: |
+          set -o pipefail
+          ./gradlew assembleRelease --warning-mode=none --no-daemon 2>&1 | tee build.log || {
+            echo "=== LAST 50 LINES ON FAILURE ==="
+            tail -n 50 build.log
+            exit 1
+          }
 
       - name: 📤 Upload Release APK
         uses: actions/upload-artifact@v4
@@ -81,4 +88,5 @@ jobs:
           path: |
             app/build/reports/**
             app/build/outputs/logs/**
+            build.log
           if-no-files-found: ignore

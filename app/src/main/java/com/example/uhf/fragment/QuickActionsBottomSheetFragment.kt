@@ -149,7 +149,7 @@ class QuickActionsBottomSheetFragment : BottomSheetDialogFragment() {
         QuickMenuItemConfig("reader_setup", NavigationManager.TAG_READER_SETUP, "إعداد القارئ", "Reader Setup", Icons.Rounded.SettingsRemote, CyanAccent, ActionCategory.MANAGEMENT),
         QuickMenuItemConfig("admin_hub", NavigationManager.TAG_ADMIN_HUB, "مركز الإدارة", "Admin Hub", Icons.Rounded.AdminPanelSettings, Color(0xFFF59E0B), ActionCategory.MANAGEMENT),
         QuickMenuItemConfig("quick_access", NavigationManager.TAG_QUICK_ACCESS, "الوصول السريع", "Quick Access", Icons.Rounded.Tune, Color(0xFF818CF8), ActionCategory.MANAGEMENT),
-        QuickMenuItemConfig("audit_logs", NavigationManager.TAG_AUDIT_LOGS, "سجل التدقيق", "Audit Logs", Icons.Rounded.Security, if (isDark) Color(0xFF94A3B8) else Color(0xFF475569), ActionCategory.MANAGEMENT),
+        QuickMenuItemConfig("audit_logs", NavigationManager.TAG_AUDIT_LOGS, "سجل التدقيق", "Audit Logs", Icons.Rounded.Security, if (isDark) if (isMiraDarkTheme()) Color(0xFF94A3B8) else Color(0xFF475569) else Color(0xFF475569), ActionCategory.MANAGEMENT),
         QuickMenuItemConfig("server_config", NavigationManager.TAG_SERVER_CONFIG, "السيرفر", "Server Config", Icons.Rounded.Dns, Color(0xFF06B6D4), ActionCategory.MANAGEMENT)
     )
 
@@ -390,6 +390,24 @@ class QuickActionsBottomSheetFragment : BottomSheetDialogFragment() {
     // ═══════════════════════════════════════════════════════════════════
 
     
+
+@Composable
+private fun isMiraDarkTheme(): Boolean {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val sysDark = isSystemInDarkTheme()
+    return try {
+        val mode = ctx.getSharedPreferences("app_theme", android.content.Context.MODE_PRIVATE)
+            .getInt("theme_mode", AppCompatDelegate.getDefaultNightMode())
+        when (mode) {
+            AppCompatDelegate.MODE_NIGHT_YES -> true
+            AppCompatDelegate.MODE_NIGHT_NO -> false
+            else -> sysDark
+        }
+    } catch (_: Throwable) {
+        sysDark
+    }
+}
+
 @Composable
 private fun resolveEffectiveDarkTheme(): Boolean {
     val ctx = androidx.compose.ui.platform.LocalContext.current
@@ -584,7 +602,7 @@ private fun resolveEffectiveDarkTheme(): Boolean {
                                     text = if (isArabic) "مركز القيادة السريع" else "MIRA Command Hub",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.ExtraBold,
-                                    color = if (isDark) Color(0xFFF8FAFC) else Color(0xFF0F172A)
+                                    color = if (isDark) if (isMiraDarkTheme()) Color(0xFFF8FAFC) else Color(0xFF0F172A) else Color(0xFF0F172A)
                                 )
                                 Text(
                                     text = if (isArabic) "وصول فوري للعمليات والأنظمة الذكية" else "Instant access to enterprise modules",
@@ -623,7 +641,7 @@ private fun resolveEffectiveDarkTheme(): Boolean {
                             RoyalHeaderCircleButton(
                                 icon = Icons.Rounded.Close,
                                 active = false,
-                                tint = if (isDark) Color(0xFF94A3B8) else Color(0xFF475569),
+                                tint = if (isDark) if (isMiraDarkTheme()) Color(0xFF94A3B8) else Color(0xFF475569) else Color(0xFF475569),
                                 onClick = {
                                     performHaptic()
                                     triggerAnimatedDismiss()
@@ -649,13 +667,13 @@ private fun resolveEffectiveDarkTheme(): Boolean {
                         onValueChange = { searchQuery = it },
                         singleLine = true,
                         textStyle = MaterialTheme.typography.bodyMedium.copy(
-                            color = if (isDark) Color(0xFFF8FAFC) else Color(0xFF0F172A)
+                            color = if (isDark) if (isMiraDarkTheme()) Color(0xFFF8FAFC) else Color(0xFF0F172A) else Color(0xFF0F172A)
                         ),
                         placeholder = {
                             Text(
                                 text = if (isArabic) "ابحث عن خدمة أو وحدة..." else "Search action or module...",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (isDark) Color(0xFF94A3B8) else Color(0xFF475569)
+                                color = if (isDark) if (isMiraDarkTheme()) Color(0xFF94A3B8) else Color(0xFF475569) else Color(0xFF475569)
                             )
                         },
                         leadingIcon = {
@@ -664,7 +682,7 @@ private fun resolveEffectiveDarkTheme(): Boolean {
                         trailingIcon = {
                             if (searchQuery.isNotEmpty()) {
                                 IconButton(onClick = { searchQuery = "" }) {
-                                    Icon(Icons.Rounded.Clear, contentDescription = null, tint = if (isDark) Color(0xFF94A3B8) else Color(0xFF475569))
+                                    Icon(Icons.Rounded.Clear, contentDescription = null, tint = if (isDark) if (isMiraDarkTheme()) Color(0xFF94A3B8) else Color(0xFF475569) else Color(0xFF475569))
                                 }
                             }
                         },
@@ -765,7 +783,7 @@ private fun resolveEffectiveDarkTheme(): Boolean {
                                                 text = if (isArabic) "استوديو التكويد" else "Encoding Studio",
                                                 style = MaterialTheme.typography.titleSmall,
                                                 fontWeight = FontWeight.ExtraBold,
-                                                color = if (isDark) Color(0xFFF8FAFC) else Color(0xFF0F172A)
+                                                color = if (isDark) if (isMiraDarkTheme()) Color(0xFFF8FAFC) else Color(0xFF0F172A) else Color(0xFF0F172A)
                                             )
                                             Spacer(modifier = Modifier.width(8.dp))
                                             Surface(
@@ -928,7 +946,7 @@ private fun resolveEffectiveDarkTheme(): Boolean {
                                             text = if (isArabic) "حالة الترخيص" else "License Status",
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.ExtraBold,
-                                            color = if (isDark) Color(0xFFF8FAFC) else Color(0xFF0F172A)
+                                            color = if (isDark) if (isMiraDarkTheme()) Color(0xFFF8FAFC) else Color(0xFF0F172A) else Color(0xFF0F172A)
                                         )
                                         Text(
                                             text = if (isArabic) "عرض تفاصيل ترخيص MIRA ID™ المعتمد" else "View verified MIRA ID™ license details",
@@ -1157,7 +1175,7 @@ private fun resolveEffectiveDarkTheme(): Boolean {
                     fontSize = 10.sp,
                     lineHeight = 12.sp,
                     fontWeight = FontWeight.Bold,
-                    color = if (isDark) Color(0xFFF8FAFC) else Color(0xFF0F172A),
+                    color = if (isDark) if (isMiraDarkTheme()) Color(0xFFF8FAFC) else Color(0xFF0F172A) else Color(0xFF0F172A),
                     textAlign = TextAlign.Center,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
