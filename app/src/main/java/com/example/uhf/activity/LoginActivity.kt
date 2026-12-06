@@ -1390,7 +1390,7 @@ private fun LoginVaultScreen(
                                 onClick = { onDemoQuickLogin("demo_manager", "Demo@2026") },
                                 enabled = !isLoggingIn,
                                 shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, EmeraldStatus.copy(alpha = 0.6f)),
+                                border = BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.6f)),
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Text(
