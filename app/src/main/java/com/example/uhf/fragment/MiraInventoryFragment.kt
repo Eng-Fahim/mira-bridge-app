@@ -73,6 +73,7 @@ import java.lang.reflect.Method
 import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -184,13 +185,17 @@ class MiraInventoryFragment : Fragment() {
     }
 
     private val stateLock = Any()
+    private val uartLock = Any()
     private val scanState = AtomicInteger(STATE_IDLE)
     private val snapshotDirty = AtomicBoolean(false)
     private val totalReads = AtomicLong(0L)
     private val lastFeedbackMs = AtomicLong(0L)
     private val lastTriggerToggleMs = AtomicLong(0L)
     private val completionAlertShown = AtomicBoolean(false)
-    private val isIsolatingHardware = AtomicBoolean(false)
+
+    private val hardwareExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "MiraPro-UART-Queue").apply { isDaemon = true }
+    }
 
     private val tagIndexMap = ConcurrentHashMap<String, FastTagEntry>()
     private val orderedTagKeys = ArrayList<String>()
@@ -333,6 +338,7 @@ class MiraInventoryFragment : Fragment() {
         super.onDestroyView()
         stopRefreshLoop()
         stopDirectHardwarePolling()
+        runCatching { hardwareExecutor.shutdownNow() }
         mainHandler.removeCallbacksAndMessages(null)
         rootComposeView = null
 
@@ -399,7 +405,6 @@ class MiraInventoryFragment : Fragment() {
 
     private fun adoptExternalTriggerScanIfEligible(): Boolean {
         if (isScanning()) return true
-        // منع إعادة التشغيل التلقائي خلال 900ms من الإيقاف اليدوي لتفريغ المخزن المؤقت
         if (System.currentTimeMillis() - lastManualStopMs < 900L) return false
         if (!scanState.compareAndSet(STATE_IDLE, STATE_SCANNING)) return isScanning()
 
@@ -414,7 +419,7 @@ class MiraInventoryFragment : Fragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    //  عزل وتصفير قارئ UHF والتحكم بالمسح
+    //  عزل وتصفير قارئ UHF والتحكم التسلسلي بالمسح (UART Thread-Safe)
     // ═══════════════════════════════════════════════════════════════════════════
 
     private fun resetAndIsolateReaderAndState(resetPowerToMax: Boolean) {
@@ -443,20 +448,19 @@ class MiraInventoryFragment : Fragment() {
         if (isScanning()) return
         runCatching { mainActivity?.stopUHFScan() }
         val reader = uhfReaderInstance ?: return
-        if (!isIsolatingHardware.compareAndSet(false, true)) return
 
-        Thread({
-            try {
-                if (isScanning()) return@Thread
+        hardwareExecutor.execute {
+            synchronized(uartLock) {
+                if (isScanning()) return@execute
                 runCatching { mStopInventory?.invoke(reader) }
                 if (mReadTagFromBuffer != null) {
-                    for (i in 0 until 120) {
-                        if (isScanning()) return@Thread
+                    for (i in 0 until 100) {
+                        if (isScanning()) return@execute
                         val leftover = runCatching { mReadTagFromBuffer?.invoke(reader) }.getOrNull()
                         if (leftover == null) break
                     }
                 }
-                if (isScanning()) return@Thread
+                if (isScanning()) return@execute
                 runCatching {
                     val setFilter = reader.javaClass.getMethod(
                         "setFilter", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
@@ -465,16 +469,11 @@ class MiraInventoryFragment : Fragment() {
                     setFilter.invoke(reader, 1, 0, 0, "")
                     setFilter.invoke(reader, 2, 0, 0, "")
                 }
-                if (isScanning()) return@Thread
+                if (isScanning()) return@execute
                 runCatching {
                     reader.javaClass.getMethod("setEPCAndTIDMode").invoke(reader)
                 }
-            } finally {
-                isIsolatingHardware.set(false)
             }
-        }, "MiraInv-Isolate").apply {
-            isDaemon = true
-            start()
         }
     }
 
@@ -951,7 +950,6 @@ class MiraInventoryFragment : Fragment() {
                 return 58f
             }
 
-            // ترويسة الصفحة الأولى
             canvas.drawRect(0f, 0f, pageW.toFloat(), 82f, headerBgPaint)
             canvas.drawText("MIRA ID™ • JEWELRY ENTERPRISE", 36f, 34f, goldPaint)
             canvas.drawText(
@@ -968,7 +966,6 @@ class MiraInventoryFragment : Fragment() {
             canvas.drawLine(36f, y, pageW - 36f, y, linePaint)
             y += 20f
 
-            // ملخص المؤشرات
             canvas.drawText(if (arabic) "Executive Summary / الملخص التنفيذي:" else "Executive Summary:", 36f, y, sectionPaint)
             y += 18f
             canvas.drawText(
@@ -984,7 +981,6 @@ class MiraInventoryFragment : Fragment() {
             canvas.drawLine(36f, y, pageW - 36f, y, linePaint)
             y += 22f
 
-            // 1. القطع المطابقة
             canvas.drawText("1. Matched Items (${snap.matchedRows.size})", 36f, y, sectionPaint)
             y += 16f
             snap.matchedRows.forEachIndexed { idx, row ->
@@ -999,7 +995,6 @@ class MiraInventoryFragment : Fragment() {
                 y += 15f
             }
 
-            // 2. القطع الناقصة
             y = newPageIfNeeded(y, 40f)
             y += 6f
             canvas.drawText("2. Missing Items (${snap.missingServerItems.size})", 36f, y, sectionPaint)
@@ -1013,7 +1008,6 @@ class MiraInventoryFragment : Fragment() {
                 y += 15f
             }
 
-            // 3. الشرائح الزائدة
             if (snap.extraRows.isNotEmpty()) {
                 y = newPageIfNeeded(y, 40f)
                 y += 6f
@@ -1408,7 +1402,7 @@ class MiraInventoryFragment : Fragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    //  حلقة التحديث الفوري وإعدادات العتاد
+    //  حلقة التحديث الفوري وإعدادات العتاد المحصّنة ضد التداخل
     // ═══════════════════════════════════════════════════════════════════════════
 
     private fun startRefreshLoop() {
@@ -1534,9 +1528,19 @@ class MiraInventoryFragment : Fragment() {
 
         val reader = uhfReaderInstance ?: return
         val setter = mSetPower ?: return
-        Thread({ runCatching { setter.invoke(reader, clamped) } }, "MiraPro-Power").apply {
-            isDaemon = true
-            start()
+        hardwareExecutor.execute {
+            synchronized(uartLock) {
+                val wasScanning = isScanning()
+                if (wasScanning) {
+                    runCatching { mStopInventory?.invoke(reader) }
+                    Thread.sleep(30L)
+                }
+                runCatching { setter.invoke(reader, clamped) }
+                if (wasScanning && isScanning()) {
+                    Thread.sleep(20L)
+                    runCatching { mStartInventoryTag?.invoke(reader) }
+                }
+            }
         }
     }
 
@@ -1549,12 +1553,21 @@ class MiraInventoryFragment : Fragment() {
         directHardwarePolling = true
         directHardwareThread = Thread({
             try {
-                var started = mStart.invoke(reader)
-                if (started is Boolean && !started) {
-                    runCatching { reader.javaClass.getMethod("init").invoke(reader) }
+                var started: Any?
+                synchronized(uartLock) {
                     started = mStart.invoke(reader)
+                    if (started is Boolean && !(started as Boolean)) {
+                        runCatching { mStopInventory?.invoke(reader) }
+                        runCatching { reader.javaClass.getMethod("free").invoke(reader) }
+                        Thread.sleep(90L)
+                        runCatching { reader.javaClass.getMethod("init").invoke(reader) }
+                        Thread.sleep(50L)
+                        runCatching { mSetPower?.invoke(reader, uiRfPower.intValue) }
+                        runCatching { reader.javaClass.getMethod("setEPCAndTIDMode").invoke(reader) }
+                        started = mStart.invoke(reader)
+                    }
                 }
-                if (started is Boolean && !started) {
+                if (started is Boolean && !(started as Boolean)) {
                     mainHandler.post {
                         mainActivity?.let { act ->
                             runCatching {
@@ -1566,7 +1579,7 @@ class MiraInventoryFragment : Fragment() {
                 }
 
                 while (directHardwarePolling && isScanning()) {
-                    val tagInfo = mRead.invoke(reader)
+                    val tagInfo = synchronized(uartLock) { mRead.invoke(reader) }
                     if (tagInfo != null) {
                         val epc = invokeStringMethod(mTagGetEpc, tagInfo)
                         val tid = invokeStringMethod(mTagGetTid, tagInfo)
@@ -1579,7 +1592,9 @@ class MiraInventoryFragment : Fragment() {
             } catch (_: Throwable) {
             } finally {
                 directHardwarePolling = false
-                runCatching { mStopInventory?.invoke(reader) }
+                synchronized(uartLock) {
+                    runCatching { mStopInventory?.invoke(reader) }
+                }
             }
         }, "MiraPro-Poller").apply {
             isDaemon = true
@@ -1846,7 +1861,7 @@ class MiraInventoryFragment : Fragment() {
                             }
                         }
 
-                        // 2. بطاقة التحكم والعتاد المدمجة
+                        // 2. بطاقة التحكم والعتاد المدمجة (إرسال الأمر عند رفع الإصبع لمنع إغراق UART)
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = palette.cardGlass,
@@ -1870,7 +1885,8 @@ class MiraInventoryFragment : Fragment() {
                                     )
                                     Slider(
                                         value = rfPower.toFloat(),
-                                        onValueChange = { applyRfPower(it.roundToInt()) },
+                                        onValueChange = { uiRfPower.intValue = it.roundToInt().coerceIn(5, 30) },
+                                        onValueChangeFinished = { applyRfPower(uiRfPower.intValue) },
                                         valueRange = 5f..30f,
                                         modifier = Modifier
                                             .weight(1f)
@@ -2749,7 +2765,7 @@ class MiraInventoryFragment : Fragment() {
                             colors = ButtonDefaults.buttonColors(containerColor = palette.goldPrimary)
                         ) {
                             Text(
-                                text = if (arabic) "📄 PDF" else "📄 PDF",
+                                text = "📄 PDF",
                                 color = palette.bgDeep,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.ExtraBold
@@ -2999,7 +3015,7 @@ class MiraInventoryFragment : Fragment() {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         TextButton(enabled = !submitting, onClick = onDismiss) {
-                            Text(if (arabic) "إلغاء" else "Cancel", color = palette.textSecondary)
+                            Text(if (arabic) "إغلاق" else "Close", color = palette.textSecondary)
                         }
                         Spacer(Modifier.width(6.dp))
                         Button(
