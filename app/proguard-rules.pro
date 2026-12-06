@@ -288,3 +288,10 @@
 # }
 
 # ==================== ✅ نهاية الملف ====================
+
+# Keep Mira Demo & SDK classes
+-keep class com.example.uhf.** { *; }
+-keep class com.rscja.** { *; }
+-keep class com.imagealgorithmlab.** { *; }
+-dontwarn com.rscja.**
+-dontwarn com.imagealgorithmlab.**

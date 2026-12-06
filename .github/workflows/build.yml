@@ -37,6 +37,10 @@ jobs:
             "build-tools;34.0.0" > /dev/null 2>&1 || true
 
       - name: 🔐 Prepare Release keystore
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || '123456' }}
+          KEY_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || '123456' }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'uhf-serial-key' }}
         run: |
           rm -f app/uhf-serial_release.jks
           if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
@@ -46,16 +50,20 @@ jobs:
             keytool -genkeypair -v \
               -keystore app/uhf-serial_release.jks \
               -keyalg RSA -keysize 2048 -validity 10000 \
-              -alias mira_demo_key \
-              -storepass mira2026demo -keypass mira2026demo \
+              -alias "$KEY_ALIAS" \
+              -storepass "$KEYSTORE_PASSWORD" -keypass "$KEY_PASSWORD" \
               -dname "CN=Mira Technology, O=Mira Tech, L=Sanaa, C=YE"
-            echo "✅ Generated fresh standalone demo release keystore"
+            echo "✅ Generated matching standalone demo release keystore"
           fi
 
       - name: 🔧 Make gradlew executable
         run: chmod +x ./gradlew
 
       - name: 🏗️ Build Release APK Only
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || '123456' }}
+          KEY_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || '123456' }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'uhf-serial-key' }}
         run: ./gradlew assembleRelease --stacktrace --no-daemon
 
       - name: 📤 Upload Release APK
