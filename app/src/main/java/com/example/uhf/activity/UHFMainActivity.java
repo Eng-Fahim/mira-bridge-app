@@ -92,10 +92,8 @@ import java.util.List;
  * UHFMainActivity — النسخة النهائية المعتمدة
  *
  * ✅ MiraInventoryFragment هو المتحكم الوحيد والأوحد في عملية الجرد وإعدادات القارئ الخاصة بالجرد
- * ✅ حظر جذري لشاشة الجرد القديمة (MiraInventoryProFragment) ولوحات التحكم الخارجية بالقارئ
- *    (MiraReaderControlFragment / MiraReaderSetupFragment / MiraRfidSettingsFragment)
- * ✅ عزل تام لهاردوير RFID (HardwareManager) أثناء نشاط شاشة الجرد لمنع أي تضارب أو إيقاف مفاجئ
- * ✅ الإعداد المحاسبي والعمليات الإدارية مُدارة عبر الويب (Web-First)
+ * ✅ حظر شاشة الجرد القديمة (MiraInventoryProFragment) ولوحات التحكم الخارجية بالقارئ
+ * ✅ تمرير أوامر التشغيل والقراءة بشكل طبيعي عبر HardwareManager لجميع شاشات المنظومة (الجرد، البيع، الترميز)
  */
 public class UHFMainActivity extends BaseTabFragmentActivity {
 
@@ -299,7 +297,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
 
     /**
      * حاجز الحظر المركزي: يمنع فتح شاشة الجرد القديمة أو لوحات التحكم الخارجية بالقارئ
-     * لمنع أي تعديل خارجي على طاقة الإرسال أو Session أو Trigger أو RFLink
      */
     private boolean isBlockedExternalFragment(Fragment fragment, String tag) {
         if (fragment != null) {
@@ -475,14 +472,11 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
 
                 @Override
                 public void onTagRead(String epc) {
-                    // عزل تام: عدم تمرير أي قراءة من HardwareManager أثناء نشاط شاشة الجرد
-                    if (isInventoryScreenActive()) return;
                     UHFMainActivity.this.onTagRead(epc);
                 }
 
                 @Override
                 public void onError(String error) {
-                    if (isInventoryScreenActive()) return;
                     showToast("RFID Error: " + error);
                 }
             });
@@ -906,7 +900,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     }
 
     private void showHardwareOptionsDialog() {
-        // إذا كان المستخدم داخل شاشة الجرد، يُمنع فتح أي إعدادات خارجية للقارئ
         if (isInventoryScreenActive()) {
             notifyInventoryFragmentAction("power");
             return;
@@ -916,8 +909,6 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         List<String> optionsList = new ArrayList<>();
         List<Runnable> actionsList = new ArrayList<>();
 
-        // تم إيقاف شاشات لوحة التحكم بالقارئ الخارجية (MiraReaderControlFragment / MiraReaderSetupFragment)
-        // وحصر التحكم بالقارئ داخل ملف الجرد MiraInventoryFragment فقط
         if (pm.isAdmin() || pm.isInventoryManager() || pm.isSystemAdmin()) {
             optionsList.add(isArabic ? "📦 فتح شاشة الجرد وإعدادات القارئ" : "📦 Open Inventory & Reader Settings");
             actionsList.add(() -> loadFragment(new MiraInventoryFragment(), NavigationManager.TAG_INVENTORY));
@@ -1195,7 +1186,7 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
             forceHideLoadingImmediate();
             stopActiveInventory();
 
-            if (!isInventoryScreenActive() && hardwareManager != null) {
+            if (hardwareManager != null) {
                 try {
                     hardwareManager.stopScan();
                 } catch (Exception e) {
@@ -1238,15 +1229,12 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
         AppWatchdog.getInstance().stopMonitoring();
         if (statusIndicatorManager != null) statusIndicatorManager.cleanup();
 
-        // عدم إيقاف المسح من HardwareManager إذا كانت شاشة MiraInventoryFragment نشطة
-        if (!isInventoryScreenActive()) {
-            try {
-                if (hardwareManager != null) {
-                    hardwareManager.stopScan();
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "Error stopping scan in onPause: " + e.getMessage());
+        try {
+            if (hardwareManager != null) {
+                hardwareManager.stopScan();
             }
+        } catch (Exception e) {
+            Log.w(TAG, "Error stopping scan in onPause: " + e.getMessage());
         }
     }
 
@@ -1469,11 +1457,10 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     }
 
     // ═══════════════════════════════════════════════════════
-    //  RFID (معزول تماماً عن شاشة الجرد MiraInventoryFragment)
+    //  RFID
     // ═══════════════════════════════════════════════════════
 
     public boolean startInventoryUHFScan() {
-        if (isInventoryScreenActive()) return false;
         if (hardwareManager != null) {
             return hardwareManager.startInventoryScan();
         }
@@ -1481,26 +1468,21 @@ public class UHFMainActivity extends BaseTabFragmentActivity {
     }
 
     public void startUHFScan() {
-        if (isInventoryScreenActive()) return;
         if (hardwareManager != null) {
             hardwareManager.startScan();
         }
     }
 
     public void stopUHFScan() {
-        if (isInventoryScreenActive()) return;
         if (hardwareManager != null) {
             hardwareManager.stopScan();
         }
     }
 
     public void onTagRead(String epc) {
-        // ملف الجرد MiraInventoryFragment هو المتحكم الوحيد بقراءة التاجات أثناء الجرد
-        if (isInventoryScreenActive()) return;
-
         mainHandler.post(() -> {
             try {
-                if (isFinishing() || isDestroyed() || isInventoryScreenActive()) return;
+                if (isFinishing() || isDestroyed()) return;
 
                 if (activeEncodingFragment != null
                         && activeEncodingFragment.isAdded()
