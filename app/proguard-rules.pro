@@ -295,3 +295,8 @@
 -keep class com.imagealgorithmlab.** { *; }
 -dontwarn com.rscja.**
 -dontwarn com.imagealgorithmlab.**
+
+# Fix R8 missing class sun.security.x509.X509Key referenced by net.i2p.crypto.eddsa
+-dontwarn sun.security.x509.X509Key
+-dontwarn sun.security.x509.**
+-keep class net.i2p.crypto.eddsa.** { *; }
