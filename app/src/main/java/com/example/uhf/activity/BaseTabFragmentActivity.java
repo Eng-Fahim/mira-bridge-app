@@ -160,7 +160,7 @@ public class BaseTabFragmentActivity extends BaseActivity {
         super.onResume();
         Log.d(TAG, "▶️ onResume — syncing reader settings");
 
-        if (!(currentFragment instanceof MiraInventoryProFragment)) {
+        if (!(currentFragment instanceof MiraInventoryFragment)) {
             boolean ok = applyReaderSettingsToSharedReader(false);
             Log.d(TAG, "   └─ Settings applied: " + ok);
         }
