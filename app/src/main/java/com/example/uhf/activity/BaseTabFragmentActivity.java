@@ -26,7 +26,7 @@ import com.example.uhf.MiraRfid.MiraReaderSettings;
 import com.example.uhf.MiraRfid.RFIDManager;
 import com.example.uhf.R;
 import com.example.uhf.fragment.KeyDwonFragment;
-import com.example.uhf.fragment.MiraInventoryProFragment;
+import com.example.uhf.fragment.MiraInventoryFragment;
 import com.example.uhf.tools.DeviceDetector;
 import com.example.uhf.tools.MemoryManager;
 import com.example.uhf.tools.UIHelper;
@@ -42,7 +42,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * BaseTabFragmentActivity v4.2 — متوافق بالكامل مع مسار الجرد MiraInventoryProFragment
+ * BaseTabFragmentActivity v4.2 — متوافق بالكامل مع مسار الجرد MiraInventoryFragment
  */
 public class BaseTabFragmentActivity extends BaseActivity {
 
