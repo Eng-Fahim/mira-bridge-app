@@ -1,11 +1,13 @@
 package com.example.uhf.fragment
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -15,6 +17,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.util.Log
 import android.view.LayoutInflater
+import android.view.PixelCopy
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
@@ -45,7 +48,6 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -103,18 +105,21 @@ private data class MiraUiPalette(
 )
 
 private fun resolveAppPalette(ctx: Context): MiraUiPalette {
-    val prefs = ctx.getSharedPreferences("MIRA_BRIDGE_SETTINGS", Context.MODE_PRIVATE)
-    val themePref = (prefs.getString("app_theme", "") ?: prefs.getString("theme_mode", "") ?: "")
+    val appThemePrefs = ctx.getSharedPreferences("app_theme", Context.MODE_PRIVATE)
+    val savedAppMode = appThemePrefs.getInt("theme_mode", AppCompatDelegate.getDefaultNightMode())
+
+    val bridgePrefs = ctx.getSharedPreferences("MIRA_BRIDGE_SETTINGS", Context.MODE_PRIVATE)
+    val themePref = (bridgePrefs.getString("app_theme", "") ?: bridgePrefs.getString("theme_mode", "") ?: "")
         .lowercase(Locale.US)
-    val nightMode = AppCompatDelegate.getDefaultNightMode()
+
     val sysDark = (ctx.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
             android.content.res.Configuration.UI_MODE_NIGHT_YES
 
     val isDark = when {
+        savedAppMode == AppCompatDelegate.MODE_NIGHT_YES -> true
+        savedAppMode == AppCompatDelegate.MODE_NIGHT_NO -> false
         themePref.contains("light") || themePref == "day" -> false
         themePref.contains("dark") || themePref == "night" -> true
-        nightMode == AppCompatDelegate.MODE_NIGHT_YES -> true
-        nightMode == AppCompatDelegate.MODE_NIGHT_NO -> false
         else -> sysDark
     }
 
@@ -181,6 +186,7 @@ class MiraInventoryFragment : Fragment() {
     private val lastFeedbackMs = AtomicLong(0L)
     private val lastTriggerToggleMs = AtomicLong(0L)
     private val completionAlertShown = AtomicBoolean(false)
+    private val isIsolatingHardware = AtomicBoolean(false)
 
     private val tagIndexMap = ConcurrentHashMap<String, FastTagEntry>()
     private val orderedTagKeys = ArrayList<String>()
@@ -208,6 +214,7 @@ class MiraInventoryFragment : Fragment() {
     private val uiFilterStatus = mutableIntStateOf(FILTER_ALL)
     private val uiSearchQuery = mutableStateOf("")
     private val uiLocation = mutableStateOf("showroom")
+    private val uiHardwareReady = mutableStateOf(false)
 
     private val uiTagCount = mutableIntStateOf(0)
     private val uiAllReads = mutableLongStateOf(0L)
@@ -283,6 +290,9 @@ class MiraInventoryFragment : Fragment() {
             runCatching { act.setActiveInventoryBasicFragment(this) }
             listenerRegistered = true
         }
+        if (uhfReaderInstance == null) {
+            initChainwayHardwareBridge()
+        }
         isolateReaderHardwareState()
         applyRfPower(uiRfPower.intValue)
     }
@@ -321,7 +331,7 @@ class MiraInventoryFragment : Fragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    //  عزل وتصفير قارئ UHF والتحكم بالمسح
+    //  عزل وتصفير قارئ UHF والتحكم بالمسح (بدون تعارض خيوط)
     // ═══════════════════════════════════════════════════════════════════════════
 
     private fun resetAndIsolateReaderAndState(resetPowerToMax: Boolean) {
@@ -347,27 +357,37 @@ class MiraInventoryFragment : Fragment() {
     }
 
     private fun isolateReaderHardwareState() {
+        if (isScanning()) return
         runCatching { mainActivity?.stopUHFScan() }
         val reader = uhfReaderInstance ?: return
+        if (!isIsolatingHardware.compareAndSet(false, true)) return
 
         Thread({
-            runCatching { mStopInventory?.invoke(reader) }
-            if (mReadTagFromBuffer != null) {
-                for (i in 0 until 150) {
-                    val leftover = runCatching { mReadTagFromBuffer?.invoke(reader) }.getOrNull()
-                    if (leftover == null) break
+            try {
+                if (isScanning()) return@Thread
+                runCatching { mStopInventory?.invoke(reader) }
+                if (mReadTagFromBuffer != null) {
+                    for (i in 0 until 120) {
+                        if (isScanning()) return@Thread
+                        val leftover = runCatching { mReadTagFromBuffer?.invoke(reader) }.getOrNull()
+                        if (leftover == null) break
+                    }
                 }
-            }
-            runCatching {
-                val setFilter = reader.javaClass.getMethod(
-                    "setFilter", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
-                    Int::class.javaPrimitiveType, String::class.java
-                )
-                setFilter.invoke(reader, 1, 0, 0, "")
-                setFilter.invoke(reader, 2, 0, 0, "")
-            }
-            runCatching {
-                reader.javaClass.getMethod("setEPCAndTIDMode").invoke(reader)
+                if (isScanning()) return@Thread
+                runCatching {
+                    val setFilter = reader.javaClass.getMethod(
+                        "setFilter", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType,
+                        Int::class.javaPrimitiveType, String::class.java
+                    )
+                    setFilter.invoke(reader, 1, 0, 0, "")
+                    setFilter.invoke(reader, 2, 0, 0, "")
+                }
+                if (isScanning()) return@Thread
+                runCatching {
+                    reader.javaClass.getMethod("setEPCAndTIDMode").invoke(reader)
+                }
+            } finally {
+                isIsolatingHardware.set(false)
             }
         }, "MiraInv-Isolate").apply {
             isDaemon = true
@@ -549,7 +569,8 @@ class MiraInventoryFragment : Fragment() {
         }
 
         snapshotDirty.set(true)
-        if (isNewUnique || allowDup) {
+        // إصدار الصوت والاهتزاز عند اكتشاف شريحة جديدة فقط لوضوح العرض أمام العميل
+        if (isNewUnique) {
             playThrottledScanBeep()
         }
 
@@ -588,7 +609,7 @@ class MiraInventoryFragment : Fragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    //  مزامنة كتالوج السيرفر الكامل
+    //  مزامنة كتالوج السيرفر الكامل (مع مسار احتياطي شامل للديمو)
     // ═══════════════════════════════════════════════════════════════════════════
 
     private fun loadServerCatalogFromApiAndCache(forceRemoteRefresh: Boolean) {
@@ -611,6 +632,12 @@ class MiraInventoryFragment : Fragment() {
 
                     if (arr == null || arr.length() == 0) {
                         resp = client.getWithAuthLongTimeout("/items?branch_id=$activeBranchId&per_page=500")
+                        arr = if (resp != null && resp.isSuccess && resp.data != null) extractCatalogArray(resp.data) else null
+                    }
+
+                    // مسار احتياطي عام بدون تقييد الفرع لضمان تحميل كتالوج الديمو دائماً
+                    if (arr == null || arr.length() == 0) {
+                        resp = client.getWithAuthLongTimeout("/items?per_page=500")
                         arr = if (resp != null && resp.isSuccess && resp.data != null) extractCatalogArray(resp.data) else null
                     }
 
@@ -727,7 +754,7 @@ class MiraInventoryFragment : Fragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    //  الميزات المتقدمة: الجلسات + لقطة الشاشة + الاعتماد + الإرسال المرن
+    //  الميزات المتقدمة: الجلسات + لقطة الشاشة (PixelCopy) + الاعتماد
     // ═══════════════════════════════════════════════════════════════════════════
 
     private fun buildComparisonSnapshot(): ComparisonSnapshot {
@@ -908,11 +935,35 @@ class MiraInventoryFragment : Fragment() {
             return
         }
 
-        runCatching {
-            val bitmap = Bitmap.createBitmap(targetView.width, targetView.height, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bitmap)
-            targetView.draw(canvas)
+        val bitmap = Bitmap.createBitmap(targetView.width, targetView.height, Bitmap.Config.ARGB_8888)
+        val hostActivity = activity as? Activity
+        val window = hostActivity?.window
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && window != null) {
+            val loc = IntArray(2)
+            targetView.getLocationInWindow(loc)
+            val rect = Rect(loc[0], loc[1], loc[0] + targetView.width, loc[1] + targetView.height)
+            runCatching {
+                PixelCopy.request(window, rect, bitmap, { copyResult ->
+                    if (copyResult == PixelCopy.SUCCESS) {
+                        saveAndShareBitmap(ctx, bitmap, arabic)
+                    } else {
+                        runCatching { targetView.draw(Canvas(bitmap)) }
+                        saveAndShareBitmap(ctx, bitmap, arabic)
+                    }
+                }, mainHandler)
+            }.onFailure {
+                runCatching { targetView.draw(Canvas(bitmap)) }
+                saveAndShareBitmap(ctx, bitmap, arabic)
+            }
+        } else {
+            runCatching { targetView.draw(Canvas(bitmap)) }
+            saveAndShareBitmap(ctx, bitmap, arabic)
+        }
+    }
+
+    private fun saveAndShareBitmap(ctx: Context, bitmap: Bitmap, arabic: Boolean) {
+        runCatching {
             val snapDir = File(ctx.cacheDir, "mira_snapshots").apply { mkdirs() }
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val outFile = File(snapDir, "MIRA_Inventory_$stamp.png")
@@ -998,7 +1049,6 @@ class MiraInventoryFragment : Fragment() {
                     put("scanned_tags", scannedArr)
                 }
 
-                // محاولة الإرسال عبر الدالة المخصصة ثم مسار احتياطي عام إذا لم يكن endpoint الجرد مفعلاً بعد
                 var resp = client?.submitInventoryAuditReport(payload)
                 val notMigratedMsg = resp?.error?.contains("لم تُنقل", ignoreCase = true) == true ||
                         resp?.error?.contains("not", ignoreCase = true) == true
@@ -1013,7 +1063,6 @@ class MiraInventoryFragment : Fragment() {
                 val ok = resp != null && resp.isSuccess
                 mainHandler.post {
                     isSubmittingToServer.value = false
-                    // حفظ الجلسة محلياً دائماً حتى لا يضيع اعتماد المستخدم حتى لو لم يكن endpoint السيرفر جاهزاً بعد
                     val stamp = SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date())
                     val label = if (isApproved) {
                         (if (arabic) "معتمد" else "Approved") + " • $stamp"
@@ -1031,8 +1080,8 @@ class MiraInventoryFragment : Fragment() {
                         )
                     } else {
                         showToastSafe(
-                            if (arabic) "💾 تم الاعتماد وحفظ الجلسة محلياً (مسار السيرفر قيد التفعيل)"
-                            else "💾 Saved locally (server route pending)",
+                            if (arabic) "💾 تم الاعتماد وحفظ الجلسة محلياً"
+                            else "💾 Saved locally",
                             Toast.LENGTH_LONG
                         )
                     }
@@ -1060,7 +1109,7 @@ class MiraInventoryFragment : Fragment() {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    //  حلقة التحديث الفوري وإعدادات العتاد
+    //  حلقة التحديث الفوري وإعدادات العتاد (آمنة ضد اختلاف إصدارات SDK)
     // ═══════════════════════════════════════════════════════════════════════════
 
     private fun startRefreshLoop() {
@@ -1156,19 +1205,27 @@ class MiraInventoryFragment : Fragment() {
     private fun initChainwayHardwareBridge() {
         runCatching {
             val readerCls = Class.forName("com.rscja.deviceapi.RFIDWithUHFUART")
-            uhfReaderInstance = readerCls.getMethod("getInstance").invoke(null)
-            if (uhfReaderInstance != null) {
-                mSetPower = readerCls.getMethod("setPower", Int::class.javaPrimitiveType)
-                mStartInventoryTag = readerCls.getMethod("startInventoryTag")
-                mStopInventory = readerCls.getMethod("stopInventory")
-                mReadTagFromBuffer = readerCls.getMethod("readTagFromBuffer")
+            val inst = readerCls.getMethod("getInstance").invoke(null)
+            if (inst != null) {
+                mSetPower = runCatching { readerCls.getMethod("setPower", Int::class.javaPrimitiveType) }.getOrNull()
+                mStartInventoryTag = runCatching { readerCls.getMethod("startInventoryTag") }.getOrNull()
+                mStopInventory = runCatching { readerCls.getMethod("stopInventory") }.getOrNull()
+                mReadTagFromBuffer = runCatching { readerCls.getMethod("readTagFromBuffer") }.getOrNull()
 
                 val tagInfoCls = Class.forName("com.rscja.deviceapi.entity.UHFTAGInfo")
-                mTagGetEpc = tagInfoCls.getMethod("getEPC")
-                mTagGetTid = tagInfoCls.getMethod("getTid")
-                mTagGetRssi = tagInfoCls.getMethod("getRssi")
+                mTagGetEpc = runCatching { tagInfoCls.getMethod("getEPC") }.getOrNull()
+                mTagGetTid = runCatching { tagInfoCls.getMethod("getTid") }.getOrNull()
+                    ?: runCatching { tagInfoCls.getMethod("getTID") }.getOrNull()
+                mTagGetRssi = runCatching { tagInfoCls.getMethod("getRssi") }.getOrNull()
+
+                uhfReaderInstance = inst
+                uiHardwareReady.value = true
             }
-        }.onFailure { uhfReaderInstance = null }
+        }.onFailure {
+            Log.w(TAG, "Chainway UHF bridge init warning: ${it.message}")
+            uhfReaderInstance = null
+            uiHardwareReady.value = false
+        }
     }
 
     private fun applyRfPower(powerDbm: Int) {
@@ -1193,7 +1250,23 @@ class MiraInventoryFragment : Fragment() {
         directHardwarePolling = true
         directHardwareThread = Thread({
             try {
-                mStart.invoke(reader)
+                var started = mStart.invoke(reader)
+                // إعادة تهيئة وحدة UHF تلقائياً إذا أغلقتها شاشة سابقة
+                if (started is Boolean && !started) {
+                    runCatching { reader.javaClass.getMethod("init").invoke(reader) }
+                    started = mStart.invoke(reader)
+                }
+                if (started is Boolean && !started) {
+                    mainHandler.post {
+                        mainActivity?.let { act ->
+                            runCatching {
+                                if (uiSingleMode.value) act.startUHFScan() else invokeActivityInventoryStart(act)
+                            }
+                        }
+                    }
+                    return@Thread
+                }
+
                 while (directHardwarePolling && isScanning()) {
                     val tagInfo = mRead.invoke(reader)
                     if (tagInfo != null) {
@@ -1902,10 +1975,6 @@ class MiraInventoryFragment : Fragment() {
                         }
                     }
                 }
-
-                // ═══════════════════════════════════════════════════════════════════
-                //  النوافذ المنبثقة المتقدمة (مع دعم الكيبورد بشكل سليم)
-                // ═══════════════════════════════════════════════════════════════════
 
                 showCompletionDialog.value?.let { comp ->
                     AlertDialog(
