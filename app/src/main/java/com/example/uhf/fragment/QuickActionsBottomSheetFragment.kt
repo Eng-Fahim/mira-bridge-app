@@ -308,7 +308,7 @@ class QuickActionsBottomSheetFragment : BottomSheetDialogFragment() {
     private fun stopActiveScannerSafely(mainActivity: UHFMainActivity) {
         try {
             val current = mainActivity.navigationManager?.currentFragment
-            if (current is MiraInventoryProFragment) {
+            if (current is MiraInventoryFragment) {
                 current.stopScanning()
             } else if (current is MiraUHFReadTagFragment) {
                 current.stopScanning()
