@@ -11,18 +11,18 @@ import com.example.uhf.activity.UHFMainActivity;
  * - يوجّه EPC إلى UnifiedScanManager
  */
 public class RfidScanHandler {
-    
+
     private static final String TAG = "RfidScanHandler";
-    
+
     private final Context context;
     private final UnifiedScanManager scanManager;
     private boolean isScanning = false;
-    
+
     public RfidScanHandler(Context context) {
         this.context = context;
         this.scanManager = UnifiedScanManager.getInstance(context);
     }
-    
+
     /**
      * ✅ بدء المسح
      */
@@ -31,59 +31,72 @@ public class RfidScanHandler {
             Log.w(TAG, "Already scanning");
             return;
         }
-        
+
         try {
+            if (!(context instanceof UHFMainActivity)) {
+                Log.w(TAG, "Context is not UHFMainActivity");
+                return;
+            }
             UHFMainActivity activity = (UHFMainActivity) context;
-            
+
             // ✅ سجّل listener
             activity.setActiveRfidListener(this::onRfidTagRead);
-            
+
             // ✅ ابدأ القارئ
-            activity.startUHFScan();
+            if (activity.mReader != null) {
+                activity.mReader.startInventoryTag();
+            }
             isScanning = true;
-            
+
             Log.d(TAG, "✅ RFID scanning started");
-            
+
         } catch (Exception e) {
             Log.e(TAG, "startScanning error: " + e.getMessage());
         }
     }
-    
+
     /**
      * ✅ إيقاف المسح
      */
     public void stopScanning() {
         if (!isScanning) return;
-        
+
         try {
-            UHFMainActivity activity = (UHFMainActivity) context;
-            
-            // ✅ أوقف القارئ
-            activity.stopUHFScan();
-            
-            // ✅ أزل listener
-            activity.setActiveRfidListener(null);
-            
+            if (context instanceof UHFMainActivity) {
+                UHFMainActivity activity = (UHFMainActivity) context;
+
+                // ✅ أوقف القارئ
+                if (activity.mReader != null) {
+                    try {
+                        activity.mReader.stopInventory();
+                    } catch (Exception ignored) {
+                    }
+                }
+
+                // ✅ أزل listener
+                activity.setActiveRfidListener(null);
+            }
+
             isScanning = false;
-            
+
             Log.d(TAG, "RFID scanning stopped");
-            
+
         } catch (Exception e) {
             Log.e(TAG, "stopScanning error: " + e.getMessage());
         }
     }
-    
+
     /**
      * ✅ استقبال EPC من القارئ
      */
     private void onRfidTagRead(String epc) {
         if (epc == null || epc.trim().isEmpty()) return;
-        
+
         Log.d(TAG, "📡 RFID read: " + epc);
-        
+
         // ✅ أرسل للمسح (Unified manager يمنع المكرر)
         scanManager.scanItem(ScanMethod.RFID, epc, null);
     }
-    
+
     public boolean isScanning() { return isScanning; }
 }
