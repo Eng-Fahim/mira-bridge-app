@@ -41,7 +41,10 @@ import com.example.uhf.manager.MiraBranchesManager
 import com.example.uhf.model.InventoryItem
 import com.example.uhf.utils.RFIDCodeUtils
 import com.example.uhf.utils.SoundManager
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -103,6 +106,7 @@ class MiraInventoryFragment : Fragment() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val timeFormatter = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val fragmentScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val catalogByEpc = ConcurrentHashMap<String, InventoryItem>()
     private val rowsMap = ConcurrentHashMap<String, JewelryAuditRow>()
@@ -270,6 +274,11 @@ class MiraInventoryFragment : Fragment() {
         detachListener()
     }
 
+    override fun onDestroy() {
+        super.onDestroy()
+        fragmentScope.cancel()
+    }
+
     // ==================== واجهة الاستدعاء من UHFMainActivity ====================
 
     fun startScanning(): Boolean {
@@ -285,7 +294,6 @@ class MiraInventoryFragment : Fragment() {
             return false
         }
 
-        // إيقاف أي جلسة سابقة وتنظيف الحالات قبل البدء
         try {
             mgr.stopScan()
         } catch (_: Exception) {}
@@ -366,14 +374,27 @@ class MiraInventoryFragment : Fragment() {
     // ==================== العمليات الداخلية ====================
 
     private fun bindDependencies() {
-        val act = activity as? UHFMainActivity ?: return
-        runCatching { act.rfidManager }?.getOrNull()?.let {
-            rfidManager = it
-            attachListener(it)
+        val ctx = context ?: return
+        val mgr = runCatching { RFIDManager.getInstance(ctx) }.getOrNull()
+        if (mgr != null) {
+            rfidManager = mgr
+            attachListener(mgr)
         }
-        runCatching { act.apiClient }?.getOrNull()?.let { apiClient = it }
-        runCatching { act.branchesManager }?.getOrNull()?.let { branchesManager = it }
-        runCatching { act.soundManager }?.getOrNull()?.let { soundManager = it }
+        apiClient = runCatching { MiraApiClient.getInstance(ctx) }.getOrNull()
+
+        val act = activity as? UHFMainActivity
+        if (act != null) {
+            runCatching {
+                val field = act.javaClass.getDeclaredField("branchesManager")
+                field.isAccessible = true
+                branchesManager = field.get(act) as? MiraBranchesManager
+            }
+            runCatching {
+                val field = act.javaClass.getDeclaredField("soundManager")
+                field.isAccessible = true
+                soundManager = field.get(act) as? SoundManager
+            }
+        }
 
         val bId = branchesManager?.activeBranchId ?: uiState.value.branchId
         val bName = runCatching { branchesManager?.activeBranchName }.getOrNull()
@@ -468,8 +489,17 @@ class MiraInventoryFragment : Fragment() {
     private fun playBeep(known: Boolean) {
         if (!uiState.value.soundEnabled) return
         runCatching {
-            val type = if (known) SoundManager.FeedbackType.KNOWN_ITEM else SoundManager.FeedbackType.NEW_ITEM
-            soundManager?.playBeep(type)
+            val snd = soundManager ?: return
+            val feedbackValue = if (known) {
+                SoundManager.FeedbackType.KNOWN_ITEM
+            } else {
+                SoundManager.FeedbackType.values().firstOrNull {
+                    it.name.contains("UNKNOWN", ignoreCase = true) ||
+                        it.name.contains("ALERT", ignoreCase = true) ||
+                        it.name.contains("ERROR", ignoreCase = true)
+                } ?: SoundManager.FeedbackType.KNOWN_ITEM
+            }
+            snd.playBeep(feedbackValue)
         }
     }
 
@@ -516,7 +546,7 @@ class MiraInventoryFragment : Fragment() {
         val branchId = uiState.value.branchId
         uiState.value = uiState.value.copy(isLoadingCatalog = true)
 
-        kotlinx.coroutines.MainScope().launch(Dispatchers.IO) {
+        fragmentScope.launch(Dispatchers.IO) {
             val loaded = LinkedHashMap<String, InventoryItem>()
             runCatching {
                 val resp = api.getBranchItemsListWithLongTimeout(branchId)
