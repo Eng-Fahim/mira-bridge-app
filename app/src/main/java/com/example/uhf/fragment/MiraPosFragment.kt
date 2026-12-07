@@ -4526,6 +4526,17 @@ class MiraPosFragment : MiraBaseFragment() {
         }
     }
 
+    private var lastHeaderActionTimeMs = 0L
+
+    private fun canTriggerHeaderAction(): Boolean {
+        if (!isFragmentAlive() || isCheckoutDialogShowing || isButtonsBusyState) return false
+        val now = System.currentTimeMillis()
+        if (now - lastHeaderActionTimeMs < 350L) return false
+        lastHeaderActionTimeMs = now
+        return true
+    }
+
+
     private fun getEffectiveYerRate(): Double {
         if (activeUsdToYerRateState > 1.0 && activeUsdToYerRateState.isFinite()) {
             return activeUsdToYerRateState
