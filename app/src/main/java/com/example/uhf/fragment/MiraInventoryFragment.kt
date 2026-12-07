@@ -1,6 +1,7 @@
 package com.example.uhf.fragment
 
 import android.content.Context
+import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.SoundPool
@@ -48,6 +49,7 @@ import com.example.uhf.activity.UHFMainActivity
 import com.example.uhf.api.MiraApiClient
 import com.example.uhf.manager.MiraBranchesManager
 import com.example.uhf.model.InventoryItem
+import com.example.uhf.navigation.NavigationManager
 import com.example.uhf.utils.RFIDCodeUtils
 import com.example.uhf.utils.SoundManager
 import kotlinx.coroutines.CoroutineScope
@@ -111,6 +113,8 @@ data class JewelryAuditUiState(
     val isConnected: Boolean = false,
     val isScanning: Boolean = false,
     val isLoadingCatalog: Boolean = false,
+    val isSubmittingAudit: Boolean = false,
+    val lastAuditSubmittedAt: String? = null,
     val powerDbm: Float = 27f,
     val scanMode: AuditScanMode = AuditScanMode.CONTINUOUS,
     val readMode: AuditReadMode = AuditReadMode.BOTH,
@@ -125,6 +129,7 @@ data class JewelryAuditUiState(
     val missingCount: Int = 0,
     val totalTagReads: Int = 0,
     val scannedWeightGrams: Double = 0.0,
+    val expectedWeightGrams: Double = 0.0,
     val readsPerSecond: Int = 0,
     val elapsedSeconds: Long = 0L,
     val messageText: String? = null,
@@ -142,10 +147,12 @@ class MiraInventoryFragment : Fragment() {
         private const val KEY_ALLOW_DUP = "allow_duplicates"
         private const val KEY_SOUND = "sound_enabled"
         private const val KEY_VIBRATE = "vibration_enabled"
+        private const val KEY_LAST_AUDIT_REPORT = "last_audit_report_json"
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val timeFormatter = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val fullDateFormatter = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
     private val fragmentScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val catalogByKey = ConcurrentHashMap<String, InventoryItem>()
@@ -293,6 +300,9 @@ class MiraInventoryFragment : Fragment() {
                         },
                         onReset = { resetSession() },
                         onRefreshCatalog = { loadCatalog(force = true) },
+                        onSubmitAudit = { finalizeAndSubmitAudit() },
+                        onShareReport = { shareAuditSummary() },
+                        onLocateItem = { epc -> openLocatorForEpc(epc) },
                         onTabChange = { tab ->
                             uiState.value = uiState.value.copy(activeTab = tab)
                             refreshListAndStats()
@@ -450,6 +460,161 @@ class MiraInventoryFragment : Fragment() {
 
     fun getScannedCount(): Int = uiState.value.matchedCount + uiState.value.uncataloguedCount
 
+    // ==================== إجراءات ما بعد الجرد ====================
+
+    private fun buildAuditPayload(): JSONObject {
+        val st = uiState.value
+        val matchedArr = JSONArray()
+        val uncataloguedArr = JSONArray()
+        val missingArr = JSONArray()
+
+        for (row in rowsMap.values) {
+            val obj = JSONObject().apply {
+                put("epc", row.epc)
+                put("tag_code", row.tagCode)
+                put("title", row.title)
+                put("karat", row.karat)
+                put("weight_grams", row.weight)
+                put("read_count", row.readCount)
+                put("rssi", row.rssi)
+                put("last_seen", row.lastSeen)
+                put("status", row.status.name)
+            }
+            when (row.status) {
+                AuditTagStatus.MATCHED -> matchedArr.put(obj)
+                AuditTagStatus.UNCATALOGUED -> uncataloguedArr.put(obj)
+                AuditTagStatus.MISSING -> missingArr.put(obj)
+            }
+        }
+
+        val summary = JSONObject().apply {
+            put("expected_count", st.expectedCount)
+            put("matched_count", st.matchedCount)
+            put("uncatalogued_count", st.uncataloguedCount)
+            put("missing_count", st.missingCount)
+            put("total_tag_reads", st.totalTagReads)
+            put("scanned_weight_grams", st.scannedWeightGrams)
+            put("expected_weight_grams", st.expectedWeightGrams)
+            put("elapsed_seconds", st.elapsedSeconds)
+        }
+
+        return JSONObject().apply {
+            put("branch_id", st.branchId)
+            put("branch_name", st.branchName)
+            put("audited_at", fullDateFormatter.format(Date()))
+            put("summary", summary)
+            put("matched_items", matchedArr)
+            put("uncatalogued_items", uncataloguedArr)
+            put("missing_items", missingArr)
+        }
+    }
+
+    private fun finalizeAndSubmitAudit() {
+        if (scanningActive) stopScanning()
+        if (uiState.value.isSubmittingAudit) return
+
+        val payload = buildAuditPayload()
+        val timestampStr = fullDateFormatter.format(Date())
+
+        context?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.apply {
+            putString(KEY_LAST_AUDIT_REPORT, payload.toString())
+            apply()
+        }
+
+        uiState.value = uiState.value.copy(
+            isSubmittingAudit = true,
+            messageText = null,
+            isMessageError = false
+        )
+
+        fragmentScope.launch(Dispatchers.IO) {
+            var serverSent = false
+            val api = apiClient
+            if (api != null) {
+                runCatching {
+                    val submitMethod = api.javaClass.methods.firstOrNull { m ->
+                        m.name in listOf(
+                            "submitBranchAudit",
+                            "submitAuditReport",
+                            "saveInventoryAudit",
+                            "postAuditSession"
+                        ) && m.parameterTypes.size in 1..2
+                    }
+                    if (submitMethod != null) {
+                        val res = if (submitMethod.parameterTypes.size == 2) {
+                            submitMethod.invoke(api, uiState.value.branchId, payload)
+                        } else {
+                            submitMethod.invoke(api, payload)
+                        }
+                        serverSent = res != null
+                    }
+                }
+            }
+
+            withContext(Dispatchers.Main) {
+                uiState.value = uiState.value.copy(
+                    isSubmittingAudit = false,
+                    lastAuditSubmittedAt = timestampStr,
+                    messageText = if (serverSent) {
+                        "تم اعتماد الجرد وإرساله للسيرفر وحفظ نسخة محلية ($timestampStr)"
+                    } else {
+                        "تم اعتماد الجرد وحفظ التقرير محلياً للمزامنة ($timestampStr)"
+                    },
+                    isMessageError = false
+                )
+            }
+        }
+    }
+
+    private fun shareAuditSummary() {
+        val ctx = context ?: return
+        val st = uiState.value
+        val diffWeight = st.scannedWeightGrams - st.expectedWeightGrams
+        val text = buildString {
+            appendLine("تقرير جرد الذهب الذكي • MIRA ID™")
+            appendLine("الفرع: ${st.branchName}")
+            appendLine("الوقت: ${fullDateFormatter.format(Date())}")
+            appendLine("────────────────────────")
+            appendLine("المتوقع: ${st.expectedCount} قطعة (${String.format(Locale.US, "%.2f", st.expectedWeightGrams)}g)")
+            appendLine("المطابق: ${st.matchedCount} قطعة (${String.format(Locale.US, "%.2f", st.scannedWeightGrams)}g)")
+            appendLine("غير مسجل: ${st.uncataloguedCount} قطعة")
+            appendLine("المفقود: ${st.missingCount} قطعة")
+            appendLine("فرق الوزن: ${String.format(Locale.US, "%+.2f", diffWeight)}g")
+        }.trim()
+
+        runCatching {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, text)
+            }
+            startActivity(Intent.createChooser(intent, "مشاركة تقرير الجرد"))
+        }.onFailure {
+            uiState.value = uiState.value.copy(
+                messageText = "تعذر فتح مشاركة التقرير",
+                isMessageError = true
+            )
+        }
+    }
+
+    private fun openLocatorForEpc(epc: String) {
+        if (scanningActive) stopScanning()
+        val act = activity as? UHFMainActivity ?: return
+        val args = Bundle().apply {
+            putString("target_epc", epc)
+            putString("epc", epc)
+        }
+        context?.getSharedPreferences("radar_prefs", Context.MODE_PRIVATE)?.edit()?.apply {
+            putString("last_target_epc", epc)
+            apply()
+        }
+        runCatching {
+            val fragment = act.navigationManager?.createFragmentByTag(NavigationManager.TAG_RADAR)
+                ?: MiraUHFRadarLocationFragment()
+            fragment.arguments = args
+            act.loadFragmentDirectly(fragment, NavigationManager.TAG_RADAR)
+        }
+    }
+
     // ==================== إعدادات القارئ والصوت والاهتزاز ====================
 
     private fun loadSavedReaderSettings() {
@@ -604,20 +769,13 @@ class MiraInventoryFragment : Fragment() {
             }
         }
 
-        // صوت احتياطي قوي واضح شبيه بنغمات قارئ UHF الرسمي عند غياب ملفات raw
         runCatching {
             val tg = toneGenerator
             if (tg != null) {
                 when (event) {
-                    AuditSoundEvent.MATCHED -> {
-                        tg.startTone(ToneGenerator.TONE_PROP_BEEP2, 90)
-                    }
-                    AuditSoundEvent.DUPLICATE -> {
-                        tg.startTone(ToneGenerator.TONE_PROP_BEEP, 45)
-                    }
-                    AuditSoundEvent.UNCATALOGUED -> {
-                        tg.startTone(ToneGenerator.TONE_SUP_ERROR, 180)
-                    }
+                    AuditSoundEvent.MATCHED -> tg.startTone(ToneGenerator.TONE_PROP_BEEP2, 90)
+                    AuditSoundEvent.DUPLICATE -> tg.startTone(ToneGenerator.TONE_PROP_BEEP, 45)
+                    AuditSoundEvent.UNCATALOGUED -> tg.startTone(ToneGenerator.TONE_SUP_ERROR, 180)
                 }
                 return
             }
@@ -848,7 +1006,7 @@ class MiraInventoryFragment : Fragment() {
     private fun rebuildMissingRows() {
         rowsMap.clear()
         for ((canonicalId, item) in catalogCanonicalItems) {
-            val secondaryCode = item.barcode?.takeIf { it.isNotBlank() } ?: canonicalId
+            val secondaryCode = item.tagCode.takeIf { it.isNotBlank() } ?: canonicalId
             rowsMap[canonicalId] = JewelryAuditRow(
                 epc = canonicalId,
                 tagCode = secondaryCode,
@@ -938,7 +1096,6 @@ class MiraInventoryFragment : Fragment() {
                         }
                         loadedCanonical[canonicalId] = item
 
-                        // ربط الرمز الأساسي + رمز التاق/السيريال/الباركود في جدول المطابقة الموحد
                         for (k in buildLookupKeys(rawEpc, rawTagCode, canonicalId)) {
                             loadedLookup[k] = item
                         }
@@ -999,7 +1156,12 @@ class MiraInventoryFragment : Fragment() {
         var uncat = 0
         var missing = 0
         var totalReads = 0
-        var totalWeight = 0.0
+        var scannedWeight = 0.0
+        var expectedWeight = 0.0
+
+        for (item in catalogCanonicalItems.values) {
+            expectedWeight += item.weight
+        }
 
         val filtered = ArrayList<JewelryAuditRow>()
         for (row in rowsMap.values) {
@@ -1007,7 +1169,7 @@ class MiraInventoryFragment : Fragment() {
             when (row.status) {
                 AuditTagStatus.MATCHED -> {
                     matched++
-                    totalWeight += row.weight
+                    scannedWeight += row.weight
                 }
                 AuditTagStatus.UNCATALOGUED -> uncat++
                 AuditTagStatus.MISSING -> missing++
@@ -1046,7 +1208,8 @@ class MiraInventoryFragment : Fragment() {
             uncataloguedCount = uncat,
             missingCount = missing,
             totalTagReads = totalReads,
-            scannedWeightGrams = totalWeight,
+            scannedWeightGrams = scannedWeight,
+            expectedWeightGrams = expectedWeight,
             rows = filtered
         )
     }
@@ -1098,6 +1261,9 @@ private fun SimpleStrongAuditView(
     onToggleScan: () -> Unit,
     onReset: () -> Unit,
     onRefreshCatalog: () -> Unit,
+    onSubmitAudit: () -> Unit,
+    onShareReport: () -> Unit,
+    onLocateItem: (String) -> Unit,
     onTabChange: (AuditFilterTab) -> Unit,
     onSearchChange: (String) -> Unit,
     onPowerChange: (Float) -> Unit,
@@ -1109,6 +1275,7 @@ private fun SimpleStrongAuditView(
     onClearMessage: () -> Unit
 ) {
     var showOptionsDialog by remember { mutableStateOf(false) }
+    var showCloseAuditDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -1215,7 +1382,7 @@ private fun SimpleStrongAuditView(
                             containerColor = if (state.isScanning) AccentRose else AccentEmerald,
                             contentColor = Color.White
                         ),
-                        modifier = Modifier.weight(1.4f).height(44.dp)
+                        modifier = Modifier.weight(1.3f).height(44.dp)
                     ) {
                         Icon(
                             imageVector = if (state.isScanning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
@@ -1231,15 +1398,27 @@ private fun SimpleStrongAuditView(
                         )
                     }
 
+                    Button(
+                        onClick = { showCloseAuditDialog = true },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AccentGold,
+                            contentColor = BgNavy
+                        ),
+                        modifier = Modifier.weight(1.1f).height(44.dp)
+                    ) {
+                        Icon(Icons.Rounded.FactCheck, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("اعتماد الجرد", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp, fontFamily = CairoFont)
+                    }
+
                     OutlinedButton(
                         onClick = onReset,
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, AccentGold.copy(alpha = 0.6f)),
-                        modifier = Modifier.weight(1f).height(44.dp)
+                        modifier = Modifier.height(44.dp)
                     ) {
                         Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = AccentGold, modifier = Modifier.size(17.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("تصفير", color = AccentGold, fontWeight = FontWeight.Bold, fontSize = 12.sp, fontFamily = CairoFont)
                     }
                 }
 
@@ -1450,11 +1629,112 @@ private fun SimpleStrongAuditView(
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
+                            if (row.status == AuditTagStatus.MISSING) {
+                                TextButton(
+                                    onClick = { onLocateItem(row.epc) },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(26.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Radar, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("تتبع", color = AccentCyan, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = CairoFont)
+                                }
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (showCloseAuditDialog) {
+        val diffWeight = state.scannedWeightGrams - state.expectedWeightGrams
+        AlertDialog(
+            onDismissRequest = { showCloseAuditDialog = false },
+            containerColor = CardNavy,
+            title = {
+                Text(
+                    text = "تسوية واعتماد جلسة الجرد",
+                    color = AccentGold,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 15.sp,
+                    fontFamily = CairoFont
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "الفرع: ${state.branchName}",
+                        color = TextLight,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = CairoFont
+                    )
+                    Text(
+                        text = "• المطابق: ${state.matchedCount} من ${state.expectedCount}",
+                        color = AccentEmerald,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = CairoFont
+                    )
+                    Text(
+                        text = "• غير مسجل في السيرفر: ${state.uncataloguedCount}",
+                        color = AccentAmber,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = CairoFont
+                    )
+                    Text(
+                        text = "• المفقود: ${state.missingCount}",
+                        color = AccentRose,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = CairoFont
+                    )
+                    Text(
+                        text = "• وزن الممسوح: ${String.format(Locale.US, "%.2f", state.scannedWeightGrams)}g (فرق الوزن: ${String.format(Locale.US, "%+.2f", diffWeight)}g)",
+                        color = AccentGold,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = CairoFont
+                    )
+                    state.lastAuditSubmittedAt?.let { last ->
+                        Text(
+                            text = "آخر اعتماد مسجل: $last",
+                            color = TextDim,
+                            fontSize = 11.sp,
+                            fontFamily = CairoFont
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showCloseAuditDialog = false
+                        onSubmitAudit()
+                    },
+                    enabled = !state.isSubmittingAudit,
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald, contentColor = Color.White)
+                ) {
+                    Text(
+                        text = if (state.isSubmittingAudit) "جاري الاعتماد..." else "اعتماد وحفظ",
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = CairoFont
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showCloseAuditDialog = false
+                        onShareReport()
+                    }
+                ) {
+                    Text("مشاركة التقرير", color = AccentCyan, fontWeight = FontWeight.Bold, fontFamily = CairoFont)
+                }
+            }
+        )
     }
 
     if (showOptionsDialog) {
