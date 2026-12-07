@@ -1772,7 +1772,7 @@ class MiraDashboardFragment : Fragment() {
                     titleEn = "Quick Scan",
                     icon = Icons.Rounded.QrCodeScanner,
                     accentColor = Color(0xFF38BDF8),
-                    fragmentProvider = { MiraInventoryProFragment() }
+                    fragmentProvider = { MiraInventoryFragment() }
                 ),
                 QuickActionItem(
                     tag = "Transfers",
