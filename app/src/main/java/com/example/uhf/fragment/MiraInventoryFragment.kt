@@ -1149,17 +1149,19 @@ class MiraInventoryFragment : Fragment() {
     private fun findFieldRecursive(target: Any?, fieldName: String): Any? {
         var cls: Class<*>? = target?.javaClass
         while (cls != null && cls != Any::class.java) {
-            val field = runCatching { cls.getDeclaredField(fieldName) }.getOrNull()
+            val currentClass = cls
+            val field = runCatching { currentClass.getDeclaredField(fieldName) }.getOrNull()
             if (field != null) {
                 return runCatching {
                     field.isAccessible = true
                     field.get(target)
                 }.getOrNull()
             }
-            cls = cls.superclass
+            cls = currentClass.superclass
         }
         return null
     }
+
 
     private fun bindDependencies() {
         val ctx = context ?: return
