@@ -42,7 +42,7 @@ import com.example.uhf.activity.UHFMainActivity
 import com.example.uhf.api.MiraApiClient
 import com.example.uhf.fragment.MiraAllActivitiesFragment
 import com.example.uhf.fragment.MiraIdentityStudioFragment
-import com.example.uhf.fragment.MiraInventoryProFragment
+import com.example.uhf.fragment.MiraInventoryFragment
 import com.example.uhf.fragment.MiraPosFragment
 import com.example.uhf.fragment.MiraReceiptFragment
 import com.example.uhf.fragment.MiraSalesHistoryFragment
@@ -1159,7 +1159,7 @@ class ActivityDetailsBottomSheet : BottomSheetDialogFragment() {
                         isPrimary = true
                     ) {
                         dismiss()
-                        navigateTo(MiraInventoryProFragment(), "Scan")
+                        navigateTo(MiraInventoryFragment(), "Scan")
                     }
                 )
                 list.add(
