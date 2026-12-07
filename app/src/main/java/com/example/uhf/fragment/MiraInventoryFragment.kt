@@ -61,8 +61,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalTextStyle
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -72,8 +70,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.Typography
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -100,6 +96,8 @@ import com.example.uhf.api.MiraApiClient
 import com.example.uhf.manager.MiraBranchesManager
 import com.example.uhf.model.InventoryItem
 import com.example.uhf.navigation.NavigationManager
+import com.example.uhf.ui.theme.MiraJewelryTheme
+import com.example.uhf.ui.theme.MiraTheme
 import com.example.uhf.utils.RFIDCodeUtils
 import com.example.uhf.utils.SoundManager
 import kotlinx.coroutines.CoroutineScope
@@ -369,7 +367,7 @@ class MiraInventoryFragment : Fragment() {
         return ComposeView(requireContext()).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
-                MiraAuditTheme {
+                MiraJewelryTheme {
                     SimpleStrongAuditView(
                         state = uiState.value,
                         onToggleScan = {
@@ -550,7 +548,57 @@ class MiraInventoryFragment : Fragment() {
 
     // ==================== إدارة جلسات الجرد والطباعة الرسمية ====================
 
+    private fun notifyDashboardRefresh() {
+        val ctx = context ?: return
+        val pkg = ctx.packageName
+        ctx.sendBroadcast(Intent("com.example.uhf.REFRESH_INVENTORY").setPackage(pkg))
+        ctx.sendBroadcast(Intent("com.example.uhf.REFRESH_DASHBOARD").setPackage(pkg))
+    }
+
     private fun ensureActiveSessionInitialized() {
+        val requestedCode = arguments?.getString("session_code")?.trim().orEmpty()
+        if (requestedCode.isNotEmpty() && uiState.value.sessionCode != requestedCode) {
+            val raw = context?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                ?.getString(KEY_SAVED_SESSIONS, "[]") ?: "[]"
+            val arr = runCatching { JSONArray(raw) }.getOrDefault(JSONArray())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("session_code") == requestedCode) {
+                    rowsMap.clear()
+                    val itemsArr = obj.optJSONArray("items") ?: JSONArray()
+                    for (j in 0 until itemsArr.length()) {
+                        val itObj = itemsArr.optJSONObject(j) ?: continue
+                        val epc = itObj.optString("epc").trim()
+                        if (epc.isEmpty()) continue
+                        val st = runCatching {
+                            AuditTagStatus.valueOf(itObj.optString("status", "MATCHED"))
+                        }.getOrDefault(AuditTagStatus.MATCHED)
+                        rowsMap[epc] = JewelryAuditRow(
+                            epc = epc,
+                            tagCode = itObj.optString("tag_code", epc),
+                            title = itObj.optString("title", "قطعة مجوهرات"),
+                            karat = itObj.optString("karat", "—"),
+                            weight = itObj.optDouble("weight_grams", 0.0),
+                            readCount = itObj.optInt("read_count", 1),
+                            rssi = itObj.optInt("rssi", -60),
+                            lastSeen = itObj.optString("last_seen", ""),
+                            status = st
+                        )
+                    }
+                    uiState.value = uiState.value.copy(
+                        sessionCode = requestedCode,
+                        sessionOpenedAt = obj.optString("opened_at", ""),
+                        isSessionClosed = obj.optString("status") == "CLOSED",
+                        closedAt = obj.optString("closed_at", "").takeIf { it.isNotBlank() },
+                        messageText = "تم تحميل الجلسة ($requestedCode)",
+                        isMessageError = false
+                    )
+                    refreshListAndStats()
+                    return
+                }
+            }
+        }
+
         if (uiState.value.sessionCode.isBlank()) {
             val now = Date()
             uiState.value = uiState.value.copy(
@@ -697,6 +745,7 @@ class MiraInventoryFragment : Fragment() {
         val closedAtStr = fullDateFormatter.format(Date())
         val payload = buildAuditPayload(closedAtStr)
         persistSessionToStorage(payload)
+        notifyDashboardRefresh()
 
         uiState.value = uiState.value.copy(
             isSessionClosed = true,
@@ -722,6 +771,9 @@ class MiraInventoryFragment : Fragment() {
 
             withContext(Dispatchers.Main) {
                 if (!isAdded || view == null) return@withContext
+                if (serverSent) {
+                    notifyDashboardRefresh()
+                }
                 val code = uiState.value.sessionCode
                 uiState.value = uiState.value.copy(
                     isSubmittingAudit = false,
@@ -962,9 +1014,7 @@ class MiraInventoryFragment : Fragment() {
         }
         runCatching {
             val act = activity as? UHFMainActivity
-            val readerField = act?.javaClass?.declaredFields?.firstOrNull { it.name == "mReader" }
-            readerField?.isAccessible = true
-            val rawReader = readerField?.get(act)
+            val rawReader = findFieldRecursive(act, "mReader")
             if (rawReader != null) {
                 rawReader.javaClass.methods.firstOrNull {
                     it.name == "setPower" && it.parameterTypes.size == 1
@@ -1162,7 +1212,6 @@ class MiraInventoryFragment : Fragment() {
         return null
     }
 
-
     private fun bindDependencies() {
         val ctx = context ?: return
         val mgr = runCatching { RFIDManager.getInstance(ctx) }.getOrNull()
@@ -1185,7 +1234,12 @@ class MiraInventoryFragment : Fragment() {
             branchesManager = runCatching { MiraBranchesManager.getInstance(ctx) }.getOrNull()
         }
 
-        val bId = runCatching { branchesManager?.activeBranchId }.getOrNull() ?: uiState.value.branchId
+        val argBranchId = arguments?.getInt("branch_id", 0) ?: 0
+        val bId = if (argBranchId > 0) {
+            argBranchId
+        } else {
+            runCatching { branchesManager?.activeBranchId }.getOrNull() ?: uiState.value.branchId
+        }
         val bName = runCatching { branchesManager?.activeBranchName }.getOrNull()
             ?.takeIf { !it.isNullOrBlank() }
             ?: if (bId > 0) "الفرع #$bId" else "الفرع الرئيسي - صنعاء"
@@ -1550,45 +1604,17 @@ class MiraInventoryFragment : Fragment() {
     }
 }
 
-// ==================== الواجهة والهوية البصرية ====================
+// ==================== الواجهة والهوية البصرية (متوافقة مع ثيم التطبيق) ====================
 
-private val BgNavy = Color(0xFF0A101D)
-private val CardNavy = Color(0xFF10192B)
-private val InnerNavy = Color(0xFF162238)
-private val AccentGold = Color(0xFFF5B942)
 private val AccentEmerald = Color(0xFF10B981)
 private val AccentAmber = Color(0xFFF59E0B)
 private val AccentRose = Color(0xFFF43F5E)
 private val AccentCyan = Color(0xFF22D3EE)
-private val TextLight = Color(0xFFF8FAFC)
-private val TextDim = Color(0xFF94A3B8)
 
 private val CairoFont = FontFamily(
     Font(R.font.cairo_regular, FontWeight.Normal),
     Font(R.font.cairo_bold, FontWeight.Bold)
 )
-
-@Composable
-private fun MiraAuditTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = darkColorScheme(
-            primary = AccentGold,
-            secondary = AccentEmerald,
-            background = BgNavy,
-            surface = CardNavy,
-            onPrimary = BgNavy,
-            onBackground = TextLight,
-            onSurface = TextLight
-        ),
-        typography = Typography(
-            bodyLarge = LocalTextStyle.current.copy(fontFamily = CairoFont),
-            bodyMedium = LocalTextStyle.current.copy(fontFamily = CairoFont),
-            titleMedium = LocalTextStyle.current.copy(fontFamily = CairoFont),
-            labelLarge = LocalTextStyle.current.copy(fontFamily = CairoFont)
-        ),
-        content = content
-    )
-}
 
 @Composable
 private fun SimpleStrongAuditView(
@@ -1611,6 +1637,14 @@ private fun SimpleStrongAuditView(
     onVibrationChange: (Boolean) -> Unit,
     onClearMessage: () -> Unit
 ) {
+    val themeColors = MiraTheme.colors
+    val BgNavy = themeColors.backgroundTop
+    val CardNavy = themeColors.cardSurface
+    val InnerNavy = themeColors.backgroundMid
+    val AccentGold = themeColors.goldPrimary
+    val TextLight = themeColors.textPrimary
+    val TextDim = themeColors.textSecondary
+
     var showOptionsDialog by remember { mutableStateOf(false) }
     var showCloseAuditDialog by remember { mutableStateOf(false) }
 
