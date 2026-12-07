@@ -88,9 +88,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.fragment.app.Fragment
-import com.example.uhf.MiraRfid.MiraIRFIDReader
-import com.example.uhf.MiraRfid.RFIDManager
-import com.example.uhf.MiraRfid.readers.ChainwayReader
 import com.example.uhf.R
 import com.example.uhf.activity.BaseTabFragmentActivity
 import com.example.uhf.activity.UHFMainActivity
@@ -104,6 +101,7 @@ import com.example.uhf.utils.MiraFileLogger
 import com.example.uhf.utils.RFIDCodeUtils
 import com.example.uhf.utils.SoundManager
 import com.rscja.deviceapi.RFIDWithUHFUART
+import com.rscja.deviceapi.entity.UHFTAGInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -118,6 +116,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class AuditTagStatus {
     MATCHED,
@@ -233,14 +234,14 @@ data class JewelryAuditUiState(
 class MiraInventoryFragment : Fragment() {
 
     companion object {
-        private const val TAG = "MiraAuditFragment"
-        private const val PREFS_NAME = "mira_audit_reader_prefs"
-        private const val KEY_POWER_DBM = "power_dbm"
-        private const val KEY_SCAN_MODE = "scan_mode"
-        private const val KEY_READ_MODE = "read_mode"
-        private const val KEY_ALLOW_DUP = "allow_duplicates"
-        private const val KEY_SOUND = "sound_enabled"
-        private const val KEY_VIBRATE = "vibration_enabled"
+        private const val TAG = "MiraAuditStandalone"
+        private const val PREFS_NAME = "mira_audit_standalone_prefs"
+        private const val KEY_POWER_DBM = "audit_power_dbm"
+        private const val KEY_SCAN_MODE = "audit_scan_mode"
+        private const val KEY_READ_MODE = "audit_read_mode"
+        private const val KEY_ALLOW_DUP = "audit_allow_duplicates"
+        private const val KEY_SOUND = "audit_sound_enabled"
+        private const val KEY_VIBRATE = "audit_vibration_enabled"
         private const val KEY_SAVED_SESSIONS = "saved_audit_sessions_v1"
     }
 
@@ -257,12 +258,22 @@ class MiraInventoryFragment : Fragment() {
     private val lastReadMsMap = ConcurrentHashMap<String, Long>()
 
     private val uiState = mutableStateOf(JewelryAuditUiState())
-    private var scanningActive = false
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // محرك المسح المستقل بالكامل داخل شاشة الجرد (لا يمر عبر ChainwayReader)
+    // ═══════════════════════════════════════════════════════════════════════
+    private val isAuditScanning = AtomicBoolean(false)
+    private val isHardwareInventoryRunning = AtomicBoolean(false)
+    private val hardwareLock = Any()
+
+    @Volatile
+    private var standaloneUartReader: RFIDWithUHFUART? = null
+    private var auditScanExecutor: ExecutorService? = null
+
     private var sessionStartMs = 0L
     private var elapsedAccumulatedMs = 0L
     private var readsThisSecond = 0
 
-    private var rfidManager: RFIDManager? = null
     private var apiClient: MiraApiClient? = null
     private var branchesManager: MiraBranchesManager? = null
     private var soundManager: SoundManager? = null
@@ -271,91 +282,10 @@ class MiraInventoryFragment : Fragment() {
     private val soundPoolIds = HashMap<AuditSoundEvent, Int>()
     private var toneGenerator: ToneGenerator? = null
 
-    private val readerListener = object : MiraIRFIDReader.OnTagReadListener {
-        override fun onTagRead(rawEpc: String?, rssi: Int) {
-            if (!scanningActive || rawEpc.isNullOrBlank()) return
-            if (uiState.value.isSessionClosed) return
-
-            val cleanedRaw = rawEpc.trim()
-            val normalizedEpc = normalizeTagIdentifier(cleanedRaw)
-            val lookupKeys = buildLookupKeys(cleanedRaw, normalizedEpc)
-            val matchedCatalog = findCatalogMatch(lookupKeys)
-
-            val canonicalId = matchedCatalog?.epc?.takeIf { it.isNotBlank() }
-                ?: normalizedEpc.ifEmpty { cleanedRaw.uppercase(Locale.US) }
-            if (canonicalId.isEmpty()) return
-
-            val now = SystemClock.elapsedRealtime()
-            val existingRow = rowsMap[canonicalId]
-            val alreadyScannedInSession = existingRow != null && existingRow.status != AuditTagStatus.MISSING
-
-            if (!uiState.value.allowDuplicates && alreadyScannedInSession) {
-                return
-            }
-
-            val prev = lastReadMsMap[canonicalId]
-            val isDuplicateInSession = alreadyScannedInSession && prev != null && (now - prev) < 1200L
-            lastReadMsMap[canonicalId] = now
-
-            postToMainIfAlive {
-                if (scanningActive && !uiState.value.isSessionClosed) {
-                    handleTagRead(
-                        canonicalId = canonicalId,
-                        displayTagCode = normalizedEpc.ifEmpty { cleanedRaw.uppercase(Locale.US) },
-                        matchedCatalog = matchedCatalog,
-                        rssi = rssi,
-                        isRapidDuplicate = isDuplicateInSession
-                    )
-                    if (uiState.value.scanMode == AuditScanMode.SINGLE) {
-                        stopScanning()
-                    }
-                }
-            }
-        }
-
-        override fun onScanStarted() {
-            postToMainIfAlive {
-                scanningActive = true
-                if (sessionStartMs == 0L) sessionStartMs = SystemClock.elapsedRealtime()
-                uiState.value = uiState.value.copy(
-                    isScanning = true,
-                    isConnected = true,
-                    messageText = null,
-                    isMessageError = false
-                )
-            }
-        }
-
-        override fun onScanStopped() {
-            postToMainIfAlive {
-                applyStoppedState()
-            }
-        }
-
-        override fun onConnectionChanged(connected: Boolean) {
-            postToMainIfAlive {
-                uiState.value = uiState.value.copy(isConnected = connected)
-            }
-        }
-
-        override fun onError(error: String?) {
-            postToMainIfAlive {
-                scanningActive = false
-                applyStoppedState()
-                val text = error?.takeIf { it.isNotBlank() } ?: "تعذر تشغيل القارئ"
-                uiState.value = uiState.value.copy(
-                    isScanning = false,
-                    messageText = text,
-                    isMessageError = true
-                )
-            }
-        }
-    }
-
     private val statsTicker = object : Runnable {
         override fun run() {
             if (!isAdded || view == null) return
-            if (scanningActive) {
+            if (isAuditScanning.get()) {
                 val activeDelta = if (sessionStartMs > 0L) {
                     SystemClock.elapsedRealtime() - sessionStartMs
                 } else 0L
@@ -400,7 +330,7 @@ class MiraInventoryFragment : Fragment() {
                     SimpleStrongAuditView(
                         state = uiState.value,
                         onToggleScan = {
-                            if (scanningActive) stopScanning() else startScanning()
+                            if (isAuditScanning.get()) stopScanning() else startScanning()
                         },
                         onOpenNewSession = { openNewAuditSession() },
                         onReset = { resetSession() },
@@ -447,8 +377,7 @@ class MiraInventoryFragment : Fragment() {
     override fun onResume() {
         super.onResume()
         bindDependencies()
-        setReaderIsolationOverride(true)
-        applyIsolatedReaderConfiguration(isHotDuringScan = scanningActive)
+        ensureStandaloneHardwareReady(applyFullConfig = true)
         mainHandler.removeCallbacks(statsTicker)
         mainHandler.postDelayed(statsTicker, 1000L)
         if (catalogCanonicalItems.isEmpty() && !uiState.value.isLoadingCatalog) {
@@ -459,16 +388,14 @@ class MiraInventoryFragment : Fragment() {
     override fun onPause() {
         super.onPause()
         mainHandler.removeCallbacks(statsTicker)
-        if (scanningActive) stopScanning()
-        setReaderIsolationOverride(false)
+        if (isAuditScanning.get()) stopScanning()
     }
 
     override fun onDestroyView() {
         super.onDestroyView()
         mainHandler.removeCallbacks(statsTicker)
         stopScanning()
-        setReaderIsolationOverride(false)
-        detachListener()
+        shutdownAuditExecutor()
         releaseAudioEngine()
     }
 
@@ -489,9 +416,12 @@ class MiraInventoryFragment : Fragment() {
             return false
         }
 
-        bindDependencies()
-        val mgr = rfidManager
-        if (mgr == null) {
+        if (isAuditScanning.get()) {
+            return true
+        }
+
+        val hw = ensureStandaloneHardwareReady(applyFullConfig = true)
+        if (hw == null) {
             uiState.value = uiState.value.copy(
                 isScanning = false,
                 isConnected = false,
@@ -501,18 +431,8 @@ class MiraInventoryFragment : Fragment() {
             return false
         }
 
-        try {
-            mgr.stopScan()
-        } catch (_: Exception) {}
-
-        detachListener()
-        attachListener(mgr)
         lastReadMsMap.clear()
-
-        setReaderIsolationOverride(true)
-        applyIsolatedReaderConfiguration(isHotDuringScan = false)
-
-        scanningActive = true
+        isAuditScanning.set(true)
         sessionStartMs = SystemClock.elapsedRealtime()
         readsThisSecond = 0
 
@@ -523,117 +443,267 @@ class MiraInventoryFragment : Fragment() {
             isMessageError = false
         )
 
-        return try {
-            mgr.startScan(object : RFIDManager.ReadyCallback {
-                override fun onReady(reader: MiraIRFIDReader?) {
-                    postToMainIfAlive {
-                        if (!scanningActive) return@postToMainIfAlive
-                        if (sessionStartMs == 0L) sessionStartMs = SystemClock.elapsedRealtime()
-                        setReaderIsolationOverride(true)
-                        applyIsolatedReaderConfiguration(isHotDuringScan = false)
-                        uiState.value = uiState.value.copy(
-                            isScanning = true,
-                            isConnected = true,
-                            messageText = null,
-                            isMessageError = false
-                        )
-                    }
-                }
-
-                override fun onError(reason: String?) {
-                    postToMainIfAlive {
-                        scanningActive = false
-                        applyStoppedState()
-                        uiState.value = uiState.value.copy(
-                            isScanning = false,
-                            messageText = reason?.takeIf { it.isNotBlank() } ?: "تعذر بدء القارئ",
-                            isMessageError = true
-                        )
-                    }
-                }
-            })
-            true
-        } catch (e: Exception) {
-            scanningActive = false
-            applyStoppedState()
-            uiState.value = uiState.value.copy(
-                isScanning = false,
-                messageText = e.message ?: "خطأ عند بدء المسح",
-                isMessageError = true
-            )
-            false
+        ensureAuditExecutor().execute {
+            runStandaloneScanEngine(hw)
         }
+        return true
     }
 
     fun stopScanning() {
-        val wasActive = scanningActive || uiState.value.isScanning
-        scanningActive = false
-        try {
-            rfidManager?.stopScan()
-        } catch (_: Exception) {}
+        val wasActive = isAuditScanning.getAndSet(false) || uiState.value.isScanning
+        synchronized(hardwareLock) {
+            if (isHardwareInventoryRunning.getAndSet(false)) {
+                runCatching { standaloneUartReader?.stopInventory() }
+            }
+        }
         if (wasActive) {
-            applyStoppedState()
+            postToMainIfAlive { applyStoppedState() }
         } else {
             uiState.value = uiState.value.copy(isScanning = false, readsPerSecond = 0)
         }
     }
 
-    fun isScanning(): Boolean = scanningActive || uiState.value.isScanning
+    fun isScanning(): Boolean = isAuditScanning.get() || uiState.value.isScanning
 
     fun getScannedCount(): Int = uiState.value.matchedCount + uiState.value.uncataloguedCount
 
-    // ==================== عزل إعدادات قارئ الجرد بالكامل عن بقية التطبيق ====================
+    // ==================== المحرك المستقل للعتاد وإعدادات قارئ الجرد فقط ====================
 
-    private fun resolveChainwayReader(): ChainwayReader? {
-        val mgr = rfidManager ?: return null
-        return (findFieldRecursive(mgr, "activeReader") as? ChainwayReader)
-            ?: (findFieldRecursive(mgr, "reader") as? ChainwayReader)
-            ?: (findFieldRecursive(mgr, "currentReader") as? ChainwayReader)
+    private fun ensureAuditExecutor(): ExecutorService {
+        val current = auditScanExecutor
+        if (current != null && !current.isShutdown && !current.isTerminated) {
+            return current
+        }
+        return Executors.newSingleThreadExecutor { r ->
+            Thread(r, "MiraAudit-IsolatedScanLoop").apply { isDaemon = true }
+        }.also { auditScanExecutor = it }
     }
 
-    private fun resolveHardwareUartReader(): RFIDWithUHFUART? {
-        resolveChainwayReader()?.getRawReader()?.let { return it }
-        BaseTabFragmentActivity.getSharedReader()?.let { return it }
-        val act = activity as? UHFMainActivity
-        return (findFieldRecursive(act, "mReader") as? RFIDWithUHFUART)
-            ?: runCatching { RFIDWithUHFUART.getInstance() }.getOrNull()
-    }
-
-    private fun setReaderIsolationOverride(enabled: Boolean) {
+    private fun shutdownAuditExecutor() {
         runCatching {
-            resolveChainwayReader()?.setExternalConfigOverride(enabled)
+            auditScanExecutor?.shutdownNow()
+            auditScanExecutor = null
         }
     }
 
-    private fun applyIsolatedReaderConfiguration(isHotDuringScan: Boolean) {
-        val st = uiState.value
-        val safeDbm = st.powerDbm.toInt().coerceIn(5, 30)
+    private fun ensureStandaloneHardwareReady(applyFullConfig: Boolean): RFIDWithUHFUART? {
+        val ctx = context?.applicationContext ?: return null
+        synchronized(hardwareLock) {
+            var hw = standaloneUartReader
+                ?: BaseTabFragmentActivity.getSharedReader()
+                ?: (findFieldRecursive(activity as? UHFMainActivity, "mReader") as? RFIDWithUHFUART)
+                ?: runCatching { RFIDWithUHFUART.getInstance() }.getOrNull()
 
-        setReaderIsolationOverride(true)
-
-        val chainway = resolveChainwayReader()
-        if (chainway != null) {
-            runCatching { chainway.setPower(safeDbm) }
-            runCatching {
-                chainway.setScanInterval(if (st.scanMode == AuditScanMode.SINGLE) 50 else 80)
+            if (hw == null) {
+                postToMainIfAlive { uiState.value = uiState.value.copy(isConnected = false) }
+                return null
             }
+
+            val alreadyAlive = runCatching {
+                val ver = hw.getVersion()
+                !ver.isNullOrBlank()
+            }.getOrDefault(false)
+
+            if (!alreadyAlive) {
+                val initOk = runCatching { hw.init(ctx) }.getOrDefault(false)
+                if (!initOk) {
+                    postToMainIfAlive { uiState.value = uiState.value.copy(isConnected = false) }
+                    return null
+                }
+                runCatching { BaseTabFragmentActivity.publishSharedReader(hw) }
+            }
+
+            standaloneUartReader = hw
+
+            if (applyFullConfig) {
+                applyStandaloneSettingsToHardware(hw, restartInventoryIfNeeded = false)
+            }
+
+            postToMainIfAlive { uiState.value = uiState.value.copy(isConnected = true) }
+            return hw
         }
+    }
 
-        val hwReader = resolveHardwareUartReader()
-        if (hwReader != null) {
-            val powerOk = runCatching { hwReader.setPower(safeDbm) }.getOrDefault(false)
-            MiraFileLogger.log(
-                TAG,
-                "⚡ Isolated Audit Power=$safeDbm dBm (applied=$powerOk, hot=$isHotDuringScan, mode=${st.readMode.label}, scan=${st.scanMode.name})"
-            )
+    private fun applyStandaloneSettingsToHardware(
+        hw: RFIDWithUHFUART,
+        restartInventoryIfNeeded: Boolean
+    ) {
+        val st = uiState.value
+        val targetPower = st.powerDbm.toInt().coerceIn(5, 30)
 
-            if (!isHotDuringScan) {
+        synchronized(hardwareLock) {
+            val wasRunning = isHardwareInventoryRunning.get()
+            if (restartInventoryIfNeeded && wasRunning) {
+                runCatching { hw.stopInventory() }
+                isHardwareInventoryRunning.set(false)
+            }
+
+            val powerOk = runCatching { hw.setPower(targetPower) }.getOrDefault(false)
+
+            if (!isHardwareInventoryRunning.get()) {
                 runCatching {
                     when (st.readMode) {
-                        AuditReadMode.EPC -> hwReader.setEPCMode()
-                        AuditReadMode.TID, AuditReadMode.BOTH -> hwReader.setEPCAndTIDMode()
+                        AuditReadMode.EPC -> hw.setEPCMode()
+                        AuditReadMode.TID, AuditReadMode.BOTH -> hw.setEPCAndTIDMode()
                     }
                 }
+            }
+
+            MiraFileLogger.log(
+                TAG,
+                "⚡ Standalone Audit Hardware Config → power=${targetPower}dBm (ok=$powerOk), readMode=${st.readMode.label}, scanMode=${st.scanMode.name}"
+            )
+
+            if (restartInventoryIfNeeded && wasRunning && isAuditScanning.get() && st.scanMode == AuditScanMode.CONTINUOUS) {
+                val restarted = runCatching { hw.startInventoryTag() }.getOrDefault(false)
+                isHardwareInventoryRunning.set(restarted)
+            }
+        }
+    }
+
+    private fun runStandaloneScanEngine(hw: RFIDWithUHFUART) {
+        var lastAppliedScanMode = uiState.value.scanMode
+
+        try {
+            if (lastAppliedScanMode == AuditScanMode.CONTINUOUS) {
+                val started = synchronized(hardwareLock) {
+                    runCatching { hw.stopInventory() }
+                    val ok = runCatching { hw.startInventoryTag() }.getOrDefault(false)
+                    isHardwareInventoryRunning.set(ok)
+                    ok
+                }
+                if (!started) {
+                    isAuditScanning.set(false)
+                    postToMainIfAlive {
+                        applyStoppedState()
+                        uiState.value = uiState.value.copy(
+                            messageText = "تعذر بدء الجرد المستمر على قارئ Chainway C72",
+                            isMessageError = true
+                        )
+                    }
+                    return
+                }
+            }
+
+            while (isAuditScanning.get() && !Thread.currentThread().isInterrupted) {
+                val currentScanMode = uiState.value.scanMode
+
+                if (currentScanMode != lastAppliedScanMode) {
+                    synchronized(hardwareLock) {
+                        if (isHardwareInventoryRunning.getAndSet(false)) {
+                            runCatching { hw.stopInventory() }
+                        }
+                        if (currentScanMode == AuditScanMode.CONTINUOUS && isAuditScanning.get()) {
+                            val ok = runCatching { hw.startInventoryTag() }.getOrDefault(false)
+                            isHardwareInventoryRunning.set(ok)
+                        }
+                    }
+                    lastAppliedScanMode = currentScanMode
+                }
+
+                if (currentScanMode == AuditScanMode.SINGLE) {
+                    val singleTag = synchronized(hardwareLock) {
+                        runCatching { hw.inventorySingleTag() }.getOrNull()
+                    }
+                    if (singleTag != null && !singleTag.epc.isNullOrBlank()) {
+                        dispatchRawTagFromHardware(singleTag)
+                        stopScanning()
+                        break
+                    }
+                    Thread.sleep(40L)
+                } else {
+                    var batchCount = 0
+                    while (isAuditScanning.get() && uiState.value.scanMode == AuditScanMode.CONTINUOUS) {
+                        val tag = runCatching { hw.readTagFromBuffer() }.getOrNull() ?: break
+                        dispatchRawTagFromHardware(tag)
+                        batchCount++
+                        if (batchCount % 50 == 0) {
+                            Thread.sleep(1L)
+                        }
+                    }
+                    Thread.sleep(45L)
+                }
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } catch (e: Exception) {
+            MiraFileLogger.logError(TAG, "Standalone scan loop error", e)
+            isAuditScanning.set(false)
+            postToMainIfAlive {
+                applyStoppedState()
+                uiState.value = uiState.value.copy(
+                    messageText = e.message ?: "خطأ أثناء القراءة",
+                    isMessageError = true
+                )
+            }
+        } finally {
+            synchronized(hardwareLock) {
+                if (isHardwareInventoryRunning.getAndSet(false)) {
+                    runCatching { hw.stopInventory() }
+                }
+            }
+        }
+    }
+
+    private fun parseHardwareRssi(rawRssi: String?): Int {
+        if (rawRssi.isNullOrBlank()) return Int.MIN_VALUE
+        val cleaned = rawRssi
+            .replace("dBm", "", ignoreCase = true)
+            .replace("dB", "", ignoreCase = true)
+            .replace(",", ".")
+            .trim()
+        val parsedDouble = cleaned.toDoubleOrNull() ?: return Int.MIN_VALUE
+        val rounded = Math.round(parsedDouble).toInt()
+        return if (rounded > 0) -rounded else rounded
+    }
+
+    private fun dispatchRawTagFromHardware(tag: UHFTAGInfo) {
+        if (!isAuditScanning.get() || uiState.value.isSessionClosed) return
+
+        val rawEpc = tag.epc?.trim().orEmpty()
+        val rawTid = runCatching { tag.tid?.trim().orEmpty() }.getOrDefault("")
+        val primaryRaw = when (uiState.value.readMode) {
+            AuditReadMode.TID -> rawTid.ifEmpty { rawEpc }
+            AuditReadMode.EPC, AuditReadMode.BOTH -> rawEpc.ifEmpty { rawTid }
+        }
+        if (primaryRaw.isEmpty()) return
+
+        val rssi = parseHardwareRssi(tag.rssi)
+        val normalizedPrimary = normalizeTagIdentifier(primaryRaw)
+        val lookupKeys = buildLookupKeys(rawEpc, rawTid, normalizedPrimary)
+        val matchedCatalog = findCatalogMatch(lookupKeys)
+
+        val canonicalId = matchedCatalog?.epc?.takeIf { it.isNotBlank() }
+            ?: normalizedPrimary.ifEmpty { primaryRaw.uppercase(Locale.US) }
+        if (canonicalId.isEmpty()) return
+
+        val now = SystemClock.elapsedRealtime()
+        val existingRow = rowsMap[canonicalId]
+        val alreadyScannedInSession = existingRow != null && existingRow.status != AuditTagStatus.MISSING
+
+        if (!uiState.value.allowDuplicates && alreadyScannedInSession) {
+            return
+        }
+
+        val prev = lastReadMsMap[canonicalId]
+        val isDuplicateInSession = alreadyScannedInSession && prev != null && (now - prev) < 1200L
+        lastReadMsMap[canonicalId] = now
+
+        val displayCode = if (rawTid.isNotEmpty() && uiState.value.readMode != AuditReadMode.EPC) {
+            "${normalizedPrimary.ifEmpty { rawEpc.uppercase(Locale.US) }} • TID:${rawTid.uppercase(Locale.US)}"
+        } else {
+            normalizedPrimary.ifEmpty { primaryRaw.uppercase(Locale.US) }
+        }
+
+        postToMainIfAlive {
+            if (isAuditScanning.get() && !uiState.value.isSessionClosed) {
+                handleTagRead(
+                    canonicalId = canonicalId,
+                    displayTagCode = displayCode,
+                    matchedCatalog = matchedCatalog,
+                    rssi = rssi,
+                    isRapidDuplicate = isDuplicateInSession
+                )
             }
         }
     }
@@ -715,7 +785,7 @@ class MiraInventoryFragment : Fragment() {
     }
 
     private fun openNewAuditSession() {
-        if (scanningActive) stopScanning()
+        if (isAuditScanning.get()) stopScanning()
         val now = Date()
         val newCode = "AUD-${sessionCodeFormatter.format(now)}"
         val openedStr = fullDateFormatter.format(now)
@@ -862,7 +932,7 @@ class MiraInventoryFragment : Fragment() {
     }
 
     private fun closeAndSaveAuditSession() {
-        if (scanningActive) stopScanning()
+        if (isAuditScanning.get()) stopScanning()
         if (uiState.value.isSubmittingAudit) return
 
         val closedAtStr = fullDateFormatter.format(Date())
@@ -1045,7 +1115,7 @@ class MiraInventoryFragment : Fragment() {
 
     private fun openLocatorForEpc(epc: String) {
         if (!isAdded || epc.isBlank()) return
-        if (scanningActive) stopScanning()
+        if (isAuditScanning.get()) stopScanning()
         val act = activity as? UHFMainActivity ?: return
         val args = Bundle().apply {
             putString("target_epc", epc)
@@ -1063,7 +1133,7 @@ class MiraInventoryFragment : Fragment() {
         }
     }
 
-    // ==================== إعدادات القارئ والصوت والاهتزاز ====================
+    // ==================== إعدادات قارئ الجرد المعزولة والصوت والاهتزاز ====================
 
     private fun loadSavedReaderSettings() {
         val ctx = context ?: return
@@ -1098,7 +1168,9 @@ class MiraInventoryFragment : Fragment() {
         soundEnabled: Boolean = uiState.value.soundEnabled,
         vibrationEnabled: Boolean = uiState.value.vibrationEnabled
     ) {
+        val prevReadMode = uiState.value.readMode
         val safePower = powerDbm.coerceIn(5f, 30f)
+
         uiState.value = uiState.value.copy(
             powerDbm = safePower,
             scanMode = scanMode,
@@ -1107,6 +1179,7 @@ class MiraInventoryFragment : Fragment() {
             soundEnabled = soundEnabled,
             vibrationEnabled = vibrationEnabled
         )
+
         context?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.apply {
             putFloat(KEY_POWER_DBM, safePower)
             putString(KEY_SCAN_MODE, scanMode.name)
@@ -1116,7 +1189,10 @@ class MiraInventoryFragment : Fragment() {
             putBoolean(KEY_VIBRATE, vibrationEnabled)
             apply()
         }
-        applyIsolatedReaderConfiguration(isHotDuringScan = scanningActive)
+
+        val hw = ensureStandaloneHardwareReady(applyFullConfig = false) ?: return
+        val needsRestart = isAuditScanning.get() && (prevReadMode != readMode)
+        applyStandaloneSettingsToHardware(hw, restartInventoryIfNeeded = needsRestart)
     }
 
     private fun initAudioEngine() {
@@ -1240,7 +1316,7 @@ class MiraInventoryFragment : Fragment() {
         }
     }
 
-    // ==================== المطابقة الموحدة للرموز (EPC + TAG/SERIAL/CODE) ====================
+    // ==================== المطابقة الموحدة للرموز (EPC + TID + TAG/SERIAL/CODE) ====================
 
     private fun normalizeTagIdentifier(raw: String): String {
         val trimmed = raw.trim()
@@ -1310,11 +1386,6 @@ class MiraInventoryFragment : Fragment() {
 
     private fun bindDependencies() {
         val ctx = context ?: return
-        val mgr = runCatching { RFIDManager.getInstance(ctx) }.getOrNull()
-        if (mgr != null) {
-            rfidManager = mgr
-            attachListener(mgr)
-        }
         apiClient = runCatching { MiraApiClient.getInstance(ctx) }.getOrNull()
 
         val act = activity as? UHFMainActivity
@@ -1342,19 +1413,8 @@ class MiraInventoryFragment : Fragment() {
 
         uiState.value = uiState.value.copy(
             branchId = bId,
-            branchName = bName,
-            isConnected = rfidManager != null
+            branchName = bName
         )
-    }
-
-    private fun attachListener(mgr: RFIDManager) {
-        runCatching { mgr.removeListener(readerListener) }
-        runCatching { mgr.addListener(readerListener) }
-    }
-
-    private fun detachListener() {
-        val mgr = rfidManager ?: return
-        runCatching { mgr.removeListener(readerListener) }
     }
 
     private fun applyStoppedState() {
@@ -1474,7 +1534,7 @@ class MiraInventoryFragment : Fragment() {
     }
 
     private fun resetSession() {
-        if (scanningActive) stopScanning()
+        if (isAuditScanning.get()) stopScanning()
         elapsedAccumulatedMs = 0L
         sessionStartMs = 0L
         readsThisSecond = 0
@@ -2293,7 +2353,7 @@ private fun SimpleStrongAuditView(
                         fontFamily = CairoFont
                     )
                     Text(
-                        text = "مستقلة عن التكويد • قوة القراءة: ${state.powerDbm.toInt()} dBm",
+                        text = "مستقلة 100% عن أي ملف خارجي • قوة القراءة: ${state.powerDbm.toInt()} dBm",
                         color = TextDim,
                         fontSize = 11.sp,
                         fontFamily = CairoFont
