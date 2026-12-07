@@ -1,9 +1,18 @@
 package com.example.uhf.fragment
 
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.SoundPool
+import android.media.ToneGenerator
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -67,8 +76,26 @@ enum class AuditFilterTab {
     MISSING
 }
 
+enum class AuditScanMode(val labelAr: String) {
+    CONTINUOUS("مستمر (Continuous)"),
+    SINGLE("مفرد (Single)")
+}
+
+enum class AuditReadMode(val label: String) {
+    BOTH("BOTH"),
+    TID("TID"),
+    EPC("EPC")
+}
+
+private enum class AuditSoundEvent {
+    MATCHED,
+    DUPLICATE,
+    UNCATALOGUED
+}
+
 data class JewelryAuditRow(
     val epc: String,
+    val tagCode: String,
     val title: String,
     val karat: String,
     val weight: Double,
@@ -85,8 +112,11 @@ data class JewelryAuditUiState(
     val isScanning: Boolean = false,
     val isLoadingCatalog: Boolean = false,
     val powerDbm: Float = 27f,
+    val scanMode: AuditScanMode = AuditScanMode.CONTINUOUS,
+    val readMode: AuditReadMode = AuditReadMode.BOTH,
     val allowDuplicates: Boolean = true,
     val soundEnabled: Boolean = true,
+    val vibrationEnabled: Boolean = true,
     val activeTab: AuditFilterTab = AuditFilterTab.ALL,
     val searchQuery: String = "",
     val expectedCount: Int = 0,
@@ -104,11 +134,22 @@ data class JewelryAuditUiState(
 
 class MiraInventoryFragment : Fragment() {
 
+    companion object {
+        private const val PREFS_NAME = "mira_audit_reader_prefs"
+        private const val KEY_POWER_DBM = "power_dbm"
+        private const val KEY_SCAN_MODE = "scan_mode"
+        private const val KEY_READ_MODE = "read_mode"
+        private const val KEY_ALLOW_DUP = "allow_duplicates"
+        private const val KEY_SOUND = "sound_enabled"
+        private const val KEY_VIBRATE = "vibration_enabled"
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val timeFormatter = SimpleDateFormat("HH:mm:ss", Locale.US)
     private val fragmentScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    private val catalogByEpc = ConcurrentHashMap<String, InventoryItem>()
+    private val catalogByKey = ConcurrentHashMap<String, InventoryItem>()
+    private val catalogCanonicalItems = LinkedHashMap<String, InventoryItem>()
     private val rowsMap = ConcurrentHashMap<String, JewelryAuditRow>()
     private val lastReadMsMap = ConcurrentHashMap<String, Long>()
 
@@ -123,24 +164,50 @@ class MiraInventoryFragment : Fragment() {
     private var branchesManager: MiraBranchesManager? = null
     private var soundManager: SoundManager? = null
 
+    private var soundPool: SoundPool? = null
+    private val soundPoolIds = HashMap<AuditSoundEvent, Int>()
+    private var toneGenerator: ToneGenerator? = null
+
     private val readerListener = object : MiraIRFIDReader.OnTagReadListener {
         override fun onTagRead(rawEpc: String?, rssi: Int) {
             if (!scanningActive || rawEpc.isNullOrBlank()) return
-            val epc = InventoryItem.normalizeEpc(
-                RFIDCodeUtils.normalizeCodeToEpc(rawEpc, emptyMap())
-            )
-            if (epc.isEmpty()) return
+            val cleanedRaw = rawEpc.trim()
+            val normalizedEpc = runCatching {
+                InventoryItem.normalizeEpc(
+                    RFIDCodeUtils.normalizeCodeToEpc(cleanedRaw, emptyMap())
+                )
+            }.getOrDefault("").ifEmpty {
+                cleanedRaw.replace(Regex("[^0-9A-Fa-f]"), "").uppercase(Locale.US)
+            }
+
+            val lookupKeys = buildLookupKeys(cleanedRaw, normalizedEpc)
+            val matchedCatalog = findCatalogMatch(lookupKeys)
+            val canonicalId = matchedCatalog?.epc?.takeIf { it.isNotBlank() }
+                ?: normalizedEpc.ifEmpty { cleanedRaw.uppercase(Locale.US) }
+            if (canonicalId.isEmpty()) return
 
             val now = SystemClock.elapsedRealtime()
-            val prev = lastReadMsMap[epc]
-            if (!uiState.value.allowDuplicates && prev != null && (now - prev) < 160L) {
+            val prev = lastReadMsMap[canonicalId]
+            if (!uiState.value.allowDuplicates && prev != null && (now - prev) < 220L) {
                 return
             }
-            lastReadMsMap[epc] = now
+            val isDuplicateInSession = rowsMap.containsKey(canonicalId) &&
+                rowsMap[canonicalId]?.status != AuditTagStatus.MISSING &&
+                prev != null && (now - prev) < 1200L
+            lastReadMsMap[canonicalId] = now
 
             mainHandler.post {
                 if (scanningActive) {
-                    handleTagRead(epc, rssi)
+                    handleTagRead(
+                        canonicalId = canonicalId,
+                        displayTagCode = normalizedEpc.ifEmpty { cleanedRaw.uppercase(Locale.US) },
+                        matchedCatalog = matchedCatalog,
+                        rssi = rssi,
+                        isRapidDuplicate = isDuplicateInSession
+                    )
+                    if (uiState.value.scanMode == AuditScanMode.SINGLE) {
+                        stopScanning()
+                    }
                 }
             }
         }
@@ -212,6 +279,8 @@ class MiraInventoryFragment : Fragment() {
         container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View {
+        loadSavedReaderSettings()
+        initAudioEngine()
         bindDependencies()
         return ComposeView(requireContext()).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
@@ -233,14 +302,22 @@ class MiraInventoryFragment : Fragment() {
                             refreshListAndStats()
                         },
                         onPowerChange = { dbm ->
-                            uiState.value = uiState.value.copy(powerDbm = dbm)
-                            pushPowerToReader(dbm.toInt())
+                            updateReaderSettings(powerDbm = dbm)
+                        },
+                        onScanModeChange = { mode ->
+                            updateReaderSettings(scanMode = mode)
+                        },
+                        onReadModeChange = { mode ->
+                            updateReaderSettings(readMode = mode)
                         },
                         onDuplicatesChange = { allow ->
-                            uiState.value = uiState.value.copy(allowDuplicates = allow)
+                            updateReaderSettings(allowDuplicates = allow)
                         },
                         onSoundChange = { enabled ->
-                            uiState.value = uiState.value.copy(soundEnabled = enabled)
+                            updateReaderSettings(soundEnabled = enabled)
+                        },
+                        onVibrationChange = { enabled ->
+                            updateReaderSettings(vibrationEnabled = enabled)
                         },
                         onClearMessage = {
                             uiState.value = uiState.value.copy(messageText = null, isMessageError = false)
@@ -254,9 +331,10 @@ class MiraInventoryFragment : Fragment() {
     override fun onResume() {
         super.onResume()
         bindDependencies()
+        applyReaderConfiguration()
         mainHandler.removeCallbacks(statsTicker)
         mainHandler.postDelayed(statsTicker, 1000L)
-        if (catalogByEpc.isEmpty() && !uiState.value.isLoadingCatalog) {
+        if (catalogCanonicalItems.isEmpty() && !uiState.value.isLoadingCatalog) {
             loadCatalog(force = false)
         }
     }
@@ -272,6 +350,7 @@ class MiraInventoryFragment : Fragment() {
         mainHandler.removeCallbacks(statsTicker)
         stopScanning()
         detachListener()
+        releaseAudioEngine()
     }
 
     override fun onDestroy() {
@@ -301,7 +380,7 @@ class MiraInventoryFragment : Fragment() {
         detachListener()
         attachListener(mgr)
         lastReadMsMap.clear()
-        pushPowerToReader(uiState.value.powerDbm.toInt())
+        applyReaderConfiguration()
 
         scanningActive = true
         sessionStartMs = SystemClock.elapsedRealtime()
@@ -371,6 +450,256 @@ class MiraInventoryFragment : Fragment() {
 
     fun getScannedCount(): Int = uiState.value.matchedCount + uiState.value.uncataloguedCount
 
+    // ==================== إعدادات القارئ والصوت والاهتزاز ====================
+
+    private fun loadSavedReaderSettings() {
+        val ctx = context ?: return
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val power = prefs.getFloat(KEY_POWER_DBM, 27f).coerceIn(5f, 30f)
+        val scanModeName = prefs.getString(KEY_SCAN_MODE, AuditScanMode.CONTINUOUS.name)
+        val readModeName = prefs.getString(KEY_READ_MODE, AuditReadMode.BOTH.name)
+        val allowDup = prefs.getBoolean(KEY_ALLOW_DUP, true)
+        val sound = prefs.getBoolean(KEY_SOUND, true)
+        val vibrate = prefs.getBoolean(KEY_VIBRATE, true)
+
+        val scanMode = runCatching { AuditScanMode.valueOf(scanModeName ?: "") }
+            .getOrDefault(AuditScanMode.CONTINUOUS)
+        val readMode = runCatching { AuditReadMode.valueOf(readModeName ?: "") }
+            .getOrDefault(AuditReadMode.BOTH)
+
+        uiState.value = uiState.value.copy(
+            powerDbm = power,
+            scanMode = scanMode,
+            readMode = readMode,
+            allowDuplicates = allowDup,
+            soundEnabled = sound,
+            vibrationEnabled = vibrate
+        )
+    }
+
+    private fun updateReaderSettings(
+        powerDbm: Float = uiState.value.powerDbm,
+        scanMode: AuditScanMode = uiState.value.scanMode,
+        readMode: AuditReadMode = uiState.value.readMode,
+        allowDuplicates: Boolean = uiState.value.allowDuplicates,
+        soundEnabled: Boolean = uiState.value.soundEnabled,
+        vibrationEnabled: Boolean = uiState.value.vibrationEnabled
+    ) {
+        val safePower = powerDbm.coerceIn(5f, 30f)
+        uiState.value = uiState.value.copy(
+            powerDbm = safePower,
+            scanMode = scanMode,
+            readMode = readMode,
+            allowDuplicates = allowDuplicates,
+            soundEnabled = soundEnabled,
+            vibrationEnabled = vibrationEnabled
+        )
+        context?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.apply {
+            putFloat(KEY_POWER_DBM, safePower)
+            putString(KEY_SCAN_MODE, scanMode.name)
+            putString(KEY_READ_MODE, readMode.name)
+            putBoolean(KEY_ALLOW_DUP, allowDuplicates)
+            putBoolean(KEY_SOUND, soundEnabled)
+            putBoolean(KEY_VIBRATE, vibrationEnabled)
+            apply()
+        }
+        applyReaderConfiguration()
+    }
+
+    private fun applyReaderConfiguration() {
+        val st = uiState.value
+        val safeDbm = st.powerDbm.toInt().coerceIn(5, 30)
+        val mgr = rfidManager ?: return
+
+        runCatching {
+            val setter = mgr.javaClass.methods.firstOrNull {
+                it.name in listOf("setPower", "setAntennaPower", "setPowerDbm") && it.parameterTypes.size == 1
+            }
+            setter?.invoke(mgr, safeDbm)
+        }
+        runCatching {
+            val modeSetter = mgr.javaClass.methods.firstOrNull {
+                it.name in listOf("setReadMode", "setInventoryMode", "setBankMode") && it.parameterTypes.size == 1
+            }
+            modeSetter?.invoke(mgr, st.readMode.name)
+        }
+        runCatching {
+            val act = activity as? UHFMainActivity
+            val readerField = act?.javaClass?.declaredFields?.firstOrNull { it.name == "mReader" }
+            readerField?.isAccessible = true
+            val rawReader = readerField?.get(act)
+            if (rawReader != null) {
+                rawReader.javaClass.methods.firstOrNull {
+                    it.name == "setPower" && it.parameterTypes.size == 1
+                }?.invoke(rawReader, safeDbm)
+            }
+        }
+    }
+
+    private fun initAudioEngine() {
+        val ctx = context ?: return
+        runCatching {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            soundPool = SoundPool.Builder()
+                .setMaxStreams(6)
+                .setAudioAttributes(attrs)
+                .build()
+
+            val resMap = mapOf(
+                AuditSoundEvent.MATCHED to listOf("beep_ok", "scan_success", "beep_success", "success"),
+                AuditSoundEvent.DUPLICATE to listOf("beep_dup", "beep_repeat", "duplicate", "tick"),
+                AuditSoundEvent.UNCATALOGUED to listOf("beep_error", "beep_fail", "error", "alert")
+            )
+            for ((event, candidates) in resMap) {
+                val resId = candidates.firstNotNullOfOrNull { name ->
+                    val id = ctx.resources.getIdentifier(name, "raw", ctx.packageName)
+                    if (id != 0) id else null
+                }
+                if (resId != null) {
+                    soundPoolIds[event] = soundPool?.load(ctx, resId, 1) ?: 0
+                }
+            }
+        }
+        runCatching {
+            toneGenerator = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 95)
+        }
+    }
+
+    private fun releaseAudioEngine() {
+        runCatching {
+            soundPool?.release()
+            soundPool = null
+            soundPoolIds.clear()
+        }
+        runCatching {
+            toneGenerator?.release()
+            toneGenerator = null
+        }
+    }
+
+    private fun triggerFeedback(event: AuditSoundEvent) {
+        val st = uiState.value
+        if (st.soundEnabled) {
+            playProfessionalSound(event)
+        }
+        if (st.vibrationEnabled) {
+            vibrateOnRead(event)
+        }
+    }
+
+    private fun playProfessionalSound(event: AuditSoundEvent) {
+        val sampleId = soundPoolIds[event] ?: 0
+        if (sampleId > 0 && soundPool != null) {
+            runCatching {
+                val rate = when (event) {
+                    AuditSoundEvent.MATCHED -> 1.12f
+                    AuditSoundEvent.DUPLICATE -> 1.35f
+                    AuditSoundEvent.UNCATALOGUED -> 0.85f
+                }
+                soundPool?.play(sampleId, 1.0f, 1.0f, 1, 0, rate)
+                return
+            }
+        }
+
+        // صوت احتياطي قوي واضح شبيه بنغمات قارئ UHF الرسمي عند غياب ملفات raw
+        runCatching {
+            val tg = toneGenerator
+            if (tg != null) {
+                when (event) {
+                    AuditSoundEvent.MATCHED -> {
+                        tg.startTone(ToneGenerator.TONE_PROP_BEEP2, 90)
+                    }
+                    AuditSoundEvent.DUPLICATE -> {
+                        tg.startTone(ToneGenerator.TONE_PROP_BEEP, 45)
+                    }
+                    AuditSoundEvent.UNCATALOGUED -> {
+                        tg.startTone(ToneGenerator.TONE_SUP_ERROR, 180)
+                    }
+                }
+                return
+            }
+        }
+
+        runCatching {
+            val snd = soundManager ?: return
+            val feedbackValue = when (event) {
+                AuditSoundEvent.MATCHED -> SoundManager.FeedbackType.KNOWN_ITEM
+                AuditSoundEvent.DUPLICATE -> SoundManager.FeedbackType.values().firstOrNull {
+                    it.name.contains("DUP", ignoreCase = true) || it.name.contains("REPEAT", ignoreCase = true)
+                } ?: SoundManager.FeedbackType.KNOWN_ITEM
+                AuditSoundEvent.UNCATALOGUED -> SoundManager.FeedbackType.values().firstOrNull {
+                    it.name.contains("UNKNOWN", ignoreCase = true) ||
+                        it.name.contains("ALERT", ignoreCase = true) ||
+                        it.name.contains("ERROR", ignoreCase = true)
+                } ?: SoundManager.FeedbackType.KNOWN_ITEM
+            }
+            snd.playBeep(feedbackValue)
+        }
+    }
+
+    private fun vibrateOnRead(event: AuditSoundEvent) {
+        val ctx = context ?: return
+        runCatching {
+            val pattern = when (event) {
+                AuditSoundEvent.MATCHED -> longArrayOf(0L, 45L)
+                AuditSoundEvent.DUPLICATE -> longArrayOf(0L, 20L)
+                AuditSoundEvent.UNCATALOGUED -> longArrayOf(0L, 70L, 45L, 70L)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator?.vibrate(VibrationEffect.createWaveform(pattern, -1))
+            } else {
+                @Suppress("DEPRECATION")
+                val vib = ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vib?.vibrate(VibrationEffect.createWaveform(pattern, -1))
+                } else {
+                    @Suppress("DEPRECATION")
+                    vib?.vibrate(pattern, -1)
+                }
+            }
+        }
+    }
+
+    // ==================== المطابقة ثنائية/متعددة الرموز (EPC + TAG/SERIAL/CODE) ====================
+
+    private fun buildLookupKeys(vararg rawCodes: String): Set<String> {
+        val keys = LinkedHashSet<String>()
+        for (raw in rawCodes) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) continue
+            val upper = trimmed.uppercase(Locale.US)
+            keys.add(upper)
+
+            val hexOnly = upper.replace(Regex("[^0-9A-F]"), "")
+            if (hexOnly.isNotEmpty()) {
+                keys.add(hexOnly)
+            }
+
+            val normEpc = runCatching {
+                InventoryItem.normalizeEpc(
+                    RFIDCodeUtils.normalizeCodeToEpc(trimmed, emptyMap())
+                ).uppercase(Locale.US)
+            }.getOrDefault("")
+            if (normEpc.isNotEmpty()) {
+                keys.add(normEpc)
+                val normHex = normEpc.replace(Regex("[^0-9A-F]"), "")
+                if (normHex.isNotEmpty()) keys.add(normHex)
+            }
+        }
+        return keys
+    }
+
+    private fun findCatalogMatch(lookupKeys: Set<String>): InventoryItem? {
+        for (k in lookupKeys) {
+            catalogByKey[k]?.let { return it }
+        }
+        return null
+    }
+
     // ==================== العمليات الداخلية ====================
 
     private fun bindDependencies() {
@@ -418,17 +747,6 @@ class MiraInventoryFragment : Fragment() {
         runCatching { mgr.removeListener(readerListener) }
     }
 
-    private fun pushPowerToReader(dbm: Int) {
-        val safeDbm = dbm.coerceIn(5, 30)
-        val mgr = rfidManager ?: return
-        runCatching {
-            val setter = mgr.javaClass.methods.firstOrNull {
-                it.name in listOf("setPower", "setAntennaPower", "setPowerDbm") && it.parameterTypes.size == 1
-            }
-            setter?.invoke(mgr, safeDbm)
-        }
-    }
-
     private fun applyStoppedState() {
         if (sessionStartMs > 0L) {
             elapsedAccumulatedMs += (SystemClock.elapsedRealtime() - sessionStartMs)
@@ -441,66 +759,74 @@ class MiraInventoryFragment : Fragment() {
         )
     }
 
-    private fun handleTagRead(epc: String, rssi: Int) {
+    private fun handleTagRead(
+        canonicalId: String,
+        displayTagCode: String,
+        matchedCatalog: InventoryItem?,
+        rssi: Int,
+        isRapidDuplicate: Boolean
+    ) {
         readsThisSecond++
         val nowStr = timeFormatter.format(Date())
-        val existing = rowsMap[epc]
+        val existing = rowsMap[canonicalId]
 
         if (existing != null) {
-            val becameMatched = existing.status == AuditTagStatus.MISSING
-            rowsMap[epc] = existing.copy(
+            val becameMatched = existing.status == AuditTagStatus.MISSING && matchedCatalog != null
+            val resolvedTitle = matchedCatalog?.title?.ifBlank { existing.title } ?: existing.title
+            val resolvedKarat = matchedCatalog?.karat?.ifBlank { existing.karat } ?: existing.karat
+            val resolvedWeight = if ((matchedCatalog?.weight ?: 0.0) > 0.0) matchedCatalog!!.weight else existing.weight
+            val resolvedTag = if (existing.tagCode.isBlank() || existing.tagCode == existing.epc) {
+                displayTagCode
+            } else {
+                existing.tagCode
+            }
+
+            rowsMap[canonicalId] = existing.copy(
+                tagCode = resolvedTag,
+                title = resolvedTitle,
+                karat = resolvedKarat,
+                weight = resolvedWeight,
                 readCount = existing.readCount + 1,
                 rssi = rssi,
                 lastSeen = nowStr,
                 status = if (becameMatched) AuditTagStatus.MATCHED else existing.status
             )
-            if (becameMatched) playBeep(known = true)
-        } else {
-            val catalogItem = catalogByEpc[epc]
-            if (catalogItem != null) {
-                rowsMap[epc] = JewelryAuditRow(
-                    epc = epc,
-                    title = catalogItem.title.ifBlank { "قطعة مجوهرات" },
-                    karat = catalogItem.karat.ifBlank { "—" },
-                    weight = catalogItem.weight,
-                    readCount = 1,
-                    rssi = rssi,
-                    lastSeen = nowStr,
-                    status = AuditTagStatus.MATCHED
-                )
-                playBeep(known = true)
-            } else {
-                rowsMap[epc] = JewelryAuditRow(
-                    epc = epc,
-                    title = "غير مسجل في السيرفر",
-                    karat = "—",
-                    weight = 0.0,
-                    readCount = 1,
-                    rssi = rssi,
-                    lastSeen = nowStr,
-                    status = AuditTagStatus.UNCATALOGUED
-                )
-                playBeep(known = false)
-            }
-        }
-        refreshListAndStats()
-    }
 
-    private fun playBeep(known: Boolean) {
-        if (!uiState.value.soundEnabled) return
-        runCatching {
-            val snd = soundManager ?: return
-            val feedbackValue = if (known) {
-                SoundManager.FeedbackType.KNOWN_ITEM
-            } else {
-                SoundManager.FeedbackType.values().firstOrNull {
-                    it.name.contains("UNKNOWN", ignoreCase = true) ||
-                        it.name.contains("ALERT", ignoreCase = true) ||
-                        it.name.contains("ERROR", ignoreCase = true)
-                } ?: SoundManager.FeedbackType.KNOWN_ITEM
+            when {
+                becameMatched -> triggerFeedback(AuditSoundEvent.MATCHED)
+                isRapidDuplicate -> triggerFeedback(AuditSoundEvent.DUPLICATE)
+                existing.status == AuditTagStatus.MATCHED -> triggerFeedback(AuditSoundEvent.MATCHED)
+                else -> triggerFeedback(AuditSoundEvent.UNCATALOGUED)
             }
-            snd.playBeep(feedbackValue)
+        } else if (matchedCatalog != null) {
+            rowsMap[canonicalId] = JewelryAuditRow(
+                epc = canonicalId,
+                tagCode = displayTagCode,
+                title = matchedCatalog.title.ifBlank { "قطعة مجوهرات" },
+                karat = matchedCatalog.karat.ifBlank { "—" },
+                weight = matchedCatalog.weight,
+                readCount = 1,
+                rssi = rssi,
+                lastSeen = nowStr,
+                status = AuditTagStatus.MATCHED
+            )
+            triggerFeedback(AuditSoundEvent.MATCHED)
+        } else {
+            rowsMap[canonicalId] = JewelryAuditRow(
+                epc = canonicalId,
+                tagCode = displayTagCode,
+                title = "غير مسجل في السيرفر",
+                karat = "—",
+                weight = 0.0,
+                readCount = 1,
+                rssi = rssi,
+                lastSeen = nowStr,
+                status = AuditTagStatus.UNCATALOGUED
+            )
+            triggerFeedback(AuditSoundEvent.UNCATALOGUED)
         }
+
+        refreshListAndStats()
     }
 
     private fun resetSession() {
@@ -521,9 +847,11 @@ class MiraInventoryFragment : Fragment() {
 
     private fun rebuildMissingRows() {
         rowsMap.clear()
-        for ((epc, item) in catalogByEpc) {
-            rowsMap[epc] = JewelryAuditRow(
-                epc = epc,
+        for ((canonicalId, item) in catalogCanonicalItems) {
+            val secondaryCode = item.barcode?.takeIf { it.isNotBlank() } ?: canonicalId
+            rowsMap[canonicalId] = JewelryAuditRow(
+                epc = canonicalId,
+                tagCode = secondaryCode,
                 title = item.title.ifBlank { "قطعة مجوهرات" },
                 karat = item.karat.ifBlank { "—" },
                 weight = item.weight,
@@ -538,7 +866,7 @@ class MiraInventoryFragment : Fragment() {
     private fun loadCatalog(force: Boolean) {
         val api = apiClient ?: return
         if (uiState.value.isLoadingCatalog) return
-        if (!force && catalogByEpc.isNotEmpty()) {
+        if (!force && catalogCanonicalItems.isNotEmpty()) {
             refreshListAndStats()
             return
         }
@@ -547,7 +875,9 @@ class MiraInventoryFragment : Fragment() {
         uiState.value = uiState.value.copy(isLoadingCatalog = true)
 
         fragmentScope.launch(Dispatchers.IO) {
-            val loaded = LinkedHashMap<String, InventoryItem>()
+            val loadedCanonical = LinkedHashMap<String, InventoryItem>()
+            val loadedLookup = HashMap<String, InventoryItem>()
+
             runCatching {
                 val resp = api.getBranchItemsListWithLongTimeout(branchId)
                 val arr = extractItemsArray(resp?.data)
@@ -565,8 +895,27 @@ class MiraInventoryFragment : Fragment() {
                                 obj.optString(key, "").trim().takeIf { it.isNotEmpty() && it != "null" }
                             }
                             .orEmpty()
-                        val epc = InventoryItem.normalizeEpc(rawEpc)
-                        if (epc.isEmpty()) continue
+
+                        val rawTagCode = listOf(
+                            "tag_code", "tag_id", "rfid_tag", "serial_number",
+                            "serial", "barcode", "gtin", "item_code", "code"
+                        ).firstNotNullOfOrNull { key ->
+                            obj.optString(key, "").trim().takeIf { it.isNotEmpty() && it != "null" }
+                        }.orEmpty()
+
+                        val primarySource = rawEpc.ifEmpty { rawTagCode }
+                        if (primarySource.isEmpty()) continue
+
+                        val normalizedEpc = runCatching {
+                            InventoryItem.normalizeEpc(
+                                RFIDCodeUtils.normalizeCodeToEpc(primarySource, emptyMap())
+                            )
+                        }.getOrDefault("").ifEmpty {
+                            primarySource.replace(Regex("[^0-9A-Fa-f]"), "").uppercase(Locale.US)
+                        }
+
+                        val canonicalId = normalizedEpc.ifEmpty { primarySource.uppercase(Locale.US) }
+                        if (canonicalId.isEmpty()) continue
 
                         val title = listOf("item_title", "title", "name", "item_name")
                             .firstNotNullOfOrNull { key ->
@@ -584,27 +933,37 @@ class MiraInventoryFragment : Fragment() {
                             }
                             ?: 0.0
 
-                        loaded[epc] = InventoryItem(epc, "", "", title, karat).apply {
+                        val item = InventoryItem(canonicalId, "", rawTagCode, title, karat).apply {
                             this.weight = weight
+                        }
+                        loadedCanonical[canonicalId] = item
+
+                        // ربط الرمز الأساسي + رمز التاق/السيريال/الباركود في جدول المطابقة الموحد
+                        for (k in buildLookupKeys(rawEpc, rawTagCode, canonicalId)) {
+                            loadedLookup[k] = item
                         }
                     }
                 }
             }
 
             withContext(Dispatchers.Main) {
-                if (loaded.isNotEmpty()) {
+                if (loadedCanonical.isNotEmpty()) {
                     val scannedSnapshot = rowsMap.values
                         .filter { it.status != AuditTagStatus.MISSING }
                         .associateBy { it.epc }
 
-                    catalogByEpc.clear()
-                    catalogByEpc.putAll(loaded)
+                    catalogCanonicalItems.clear()
+                    catalogCanonicalItems.putAll(loadedCanonical)
+                    catalogByKey.clear()
+                    catalogByKey.putAll(loadedLookup)
                     rebuildMissingRows()
 
-                    for ((epc, oldRow) in scannedSnapshot) {
-                        val cat = catalogByEpc[epc]
-                        rowsMap[epc] = if (cat != null) {
+                    for ((oldKey, oldRow) in scannedSnapshot) {
+                        val cat = findCatalogMatch(buildLookupKeys(oldKey, oldRow.tagCode, oldRow.epc))
+                        val targetId = cat?.epc ?: oldRow.epc
+                        rowsMap[targetId] = if (cat != null) {
                             oldRow.copy(
+                                epc = targetId,
                                 title = cat.title,
                                 karat = cat.karat,
                                 weight = cat.weight,
@@ -663,6 +1022,7 @@ class MiraInventoryFragment : Fragment() {
             val searchOk = q.isEmpty() ||
                 row.title.lowercase(Locale.US).contains(q) ||
                 row.epc.lowercase(Locale.US).contains(q) ||
+                row.tagCode.lowercase(Locale.US).contains(q) ||
                 row.karat.lowercase(Locale.US).contains(q)
 
             if (tabOk && searchOk) {
@@ -681,7 +1041,7 @@ class MiraInventoryFragment : Fragment() {
         )
 
         uiState.value = st.copy(
-            expectedCount = catalogByEpc.size,
+            expectedCount = catalogCanonicalItems.size,
             matchedCount = matched,
             uncataloguedCount = uncat,
             missingCount = missing,
@@ -741,8 +1101,11 @@ private fun SimpleStrongAuditView(
     onTabChange: (AuditFilterTab) -> Unit,
     onSearchChange: (String) -> Unit,
     onPowerChange: (Float) -> Unit,
+    onScanModeChange: (AuditScanMode) -> Unit,
+    onReadModeChange: (AuditReadMode) -> Unit,
     onDuplicatesChange: (Boolean) -> Unit,
     onSoundChange: (Boolean) -> Unit,
+    onVibrationChange: (Boolean) -> Unit,
     onClearMessage: () -> Unit
 ) {
     var showOptionsDialog by remember { mutableStateOf(false) }
@@ -775,7 +1138,7 @@ private fun SimpleStrongAuditView(
                             fontFamily = CairoFont
                         )
                         Text(
-                            text = "${state.branchName} • ${if (state.isScanning) "جاري المسح..." else "جاهز"}",
+                            text = "${state.branchName} • ${if (state.isScanning) "جاري المسح..." else "جاهز"} (${state.readMode.label})",
                             color = if (state.isScanning) AccentEmerald else AccentGold,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
@@ -983,7 +1346,7 @@ private fun SimpleStrongAuditView(
             shape = RoundedCornerShape(12.dp),
             placeholder = {
                 Text(
-                    text = "بحث بالاسم أو العيار أو EPC...",
+                    text = "بحث بالاسم أو العيار أو EPC / TAG...",
                     color = TextDim,
                     fontSize = 12.sp,
                     fontFamily = CairoFont
@@ -1045,6 +1408,16 @@ private fun SimpleStrongAuditView(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            if (row.tagCode.isNotBlank() && row.tagCode != row.epc) {
+                                Text(
+                                    text = "TAG: ${row.tagCode}",
+                                    color = AccentCyan,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                             if (row.lastSeen.isNotBlank()) {
                                 Text(
                                     text = "آخر قراءة: ${row.lastSeen} • ${row.rssi} dBm",
@@ -1089,25 +1462,143 @@ private fun SimpleStrongAuditView(
             onDismissRequest = { showOptionsDialog = false },
             containerColor = CardNavy,
             title = {
-                Text("إعدادات الجرد", color = AccentGold, fontWeight = FontWeight.Bold, fontFamily = CairoFont)
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "إعدادات قارئ الجرد",
+                        color = AccentGold,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 15.sp,
+                        fontFamily = CairoFont
+                    )
+                    Text(
+                        text = "مستقلة عن التكويد • قوة القراءة: ${state.powerDbm.toInt()} dBm",
+                        color = TextDim,
+                        fontSize = 11.sp,
+                        fontFamily = CairoFont
+                    )
+                }
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "قوة / مسافة القراءة: ${state.powerDbm.toInt()} dBm",
+                            color = AccentGold,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = CairoFont
+                        )
+                        Slider(
+                            value = state.powerDbm,
+                            onValueChange = onPowerChange,
+                            valueRange = 5f..30f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = AccentGold,
+                                activeTrackColor = AccentGold
+                            )
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "نمط المسح",
+                            color = TextLight,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = CairoFont
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            AuditScanMode.values().forEach { mode ->
+                                val selected = state.scanMode == mode
+                                OutlinedButton(
+                                    onClick = { onScanModeChange(mode) },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) AccentGold else AccentGold.copy(alpha = 0.25f)
+                                    ),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = if (selected) AccentGold.copy(alpha = 0.18f) else InnerNavy,
+                                        contentColor = if (selected) AccentGold else TextLight
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        text = mode.labelAr,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = CairoFont,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "وضع القراءة",
+                            color = TextLight,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = CairoFont
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            AuditReadMode.values().forEach { mode ->
+                                val selected = state.readMode == mode
+                                OutlinedButton(
+                                    onClick = { onReadModeChange(mode) },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) AccentCyan else AccentGold.copy(alpha = 0.25f)
+                                    ),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = if (selected) AccentCyan.copy(alpha = 0.18f) else InnerNavy,
+                                        contentColor = if (selected) AccentCyan else TextLight
+                                    ),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        text = mode.label,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.ExtraBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("احتساب قراءات التكرار", color = TextLight, fontSize = 12.sp, fontFamily = CairoFont)
+                        Text("السماح بقراءة التكرار", color = TextLight, fontSize = 12.sp, fontFamily = CairoFont)
                         Switch(checked = state.allowDuplicates, onCheckedChange = onDuplicatesChange)
                     }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("صوت التنبيه", color = TextLight, fontSize = 12.sp, fontFamily = CairoFont)
+                        Text("صوت التنبيه عند القراءة", color = TextLight, fontSize = 12.sp, fontFamily = CairoFont)
                         Switch(checked = state.soundEnabled, onCheckedChange = onSoundChange)
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("الاهتزاز عند القراءة", color = TextLight, fontSize = 12.sp, fontFamily = CairoFont)
+                        Switch(checked = state.vibrationEnabled, onCheckedChange = onVibrationChange)
                     }
                 }
             },
