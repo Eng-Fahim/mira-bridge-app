@@ -1617,8 +1617,8 @@ class MiraPosFragment : MiraBaseFragment() {
                 return
             }
 
-            fm.findFragmentByTag("barcode_scanner")?.let { existing ->
-                fm.beginTransaction().remove(existing).commitNowAllowingStateLoss()
+            if (fm.findFragmentByTag("barcode_scanner") != null) {
+                fm.popBackStackImmediate("barcode_scanner", androidx.fragment.app.FragmentManager.POP_BACK_STACK_INCLUSIVE)
             }
 
             pendingBarcodeFromScanner = null
@@ -1634,13 +1634,18 @@ class MiraPosFragment : MiraBaseFragment() {
                 mainHandler.post {
                     try {
                         val hostFm = if (isAdded) parentFragmentManager else null
-                        if (hostFm != null && !hostFm.isStateSaved && isHidden) {
-                            hostFm.beginTransaction()
-                                .show(this@MiraPosFragment)
-                                .commitAllowingStateLoss()
+                        if (hostFm != null && !hostFm.isStateSaved) {
+                            if (hostFm.findFragmentByTag("barcode_scanner") != null) {
+                                hostFm.popBackStack("barcode_scanner", androidx.fragment.app.FragmentManager.POP_BACK_STACK_INCLUSIVE)
+                            }
+                            if (isHidden) {
+                                hostFm.beginTransaction()
+                                    .show(this@MiraPosFragment)
+                                    .commitAllowingStateLoss()
+                            }
                         }
                     } catch (e: Exception) {
-                        Log.w(TAG, "Show POS fragment warning: ${e.message}")
+                        Log.w(TAG, "Close barcode scanner warning: ${e.message}")
                     }
 
                     currentScanMode = ScanMode.NONE
@@ -1649,14 +1654,8 @@ class MiraPosFragment : MiraBaseFragment() {
                 }
             }
 
-            var containerId = android.R.id.content
-            try {
-                val parent = view?.parent
-                if (parent is View && parent.id != View.NO_ID) {
-                    containerId = parent.id
-                }
-            } catch (_: Exception) {
-            }
+            val containerId = (view?.parent as? View)?.id?.takeIf { it != View.NO_ID }
+                ?: R.id.fragment_container
 
             fm.beginTransaction()
                 .hide(this)
@@ -2408,6 +2407,8 @@ class MiraPosFragment : MiraBaseFragment() {
     }
 
     private fun showRefundDialog() {
+      if (refundDialog?.isShowing == true) return
+
         if (!canPerformRefund()) {
             showToast(if (isArabic) "لا صلاحيات لديك لإجراء عملية الإرجاع" else "No refund permission")
             return
@@ -2495,7 +2496,7 @@ class MiraPosFragment : MiraBaseFragment() {
         }
     }
 
-    private fun openRefundBarcodeScanner() {
+        private fun openRefundBarcodeScanner() {
         if (!isFragmentAlive()) return
         if (!hasPosPermission() || !canPerformRefund()) {
             showToast(if (isArabic) "⛔ غير مصرح" else "⛔ Not authorized")
@@ -2509,32 +2510,34 @@ class MiraPosFragment : MiraBaseFragment() {
             return
         }
 
+        val handled = AtomicBoolean(false)
         val scannerFragment = MiraBarcodeScannerFragment()
         scannerFragment.setOnBarcodeScannedListener { rawData, _ ->
             try {
                 if (rawData.isNullOrEmpty()) return@setOnBarcodeScannedListener
+                if (!handled.compareAndSet(false, true)) return@setOnBarcodeScannedListener
                 val parsed = parseGs1OrQr(rawData)
                 val data = parsed[0]
                 if (data.isEmpty()) return@setOnBarcodeScannedListener
 
-                if (refundDialog != null && refundDialog?.isShowing == false) {
-                    refundDialog?.show()
-                    isRefundDialogHiddenForScan = false
+                mainHandler.post {
+                    val hostFm = if (isAdded) parentFragmentManager else null
+                    if (hostFm != null && !hostFm.isStateSaved) {
+                        hostFm.popBackStack("refund_barcode_scanner", androidx.fragment.app.FragmentManager.POP_BACK_STACK_INCLUSIVE)
+                    }
+                    if (refundDialog != null && refundDialog?.isShowing == false) {
+                        refundDialog?.show()
+                        isRefundDialogHiddenForScan = false
+                    }
+                    refundDialog?.setQueryFromScan(data)
                 }
-                refundDialog?.setQueryFromScan(data)
             } catch (e: Exception) {
                 Log.e(TAG, "Refund barcode callback error", e)
             }
         }
 
-        var containerId = android.R.id.content
-        try {
-            val parent = view?.parent
-            if (parent is View && parent.id != View.NO_ID) {
-                containerId = parent.id
-            }
-        } catch (_: Exception) {
-        }
+        val containerId = (view?.parent as? View)?.id?.takeIf { it != View.NO_ID }
+            ?: R.id.fragment_container
 
         fm.beginTransaction()
             .hide(this)
@@ -2542,6 +2545,7 @@ class MiraPosFragment : MiraBaseFragment() {
             .addToBackStack("refund_barcode_scanner")
             .commit()
     }
+
 
     private fun checkAutoOpenRefundIntent() {
         val args = arguments ?: return
@@ -2603,6 +2607,8 @@ class MiraPosFragment : MiraBaseFragment() {
     }
 
     private fun openPendingSalesSheet() {
+      if (parentFragmentManager.findFragmentByTag("PendingSalesSheet") != null) return
+
         try {
             if (!isFragmentAlive()) return
             PendingSalesBottomSheet().show(parentFragmentManager, "PendingSalesSheet")
