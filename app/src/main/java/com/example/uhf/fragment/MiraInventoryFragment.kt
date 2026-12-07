@@ -26,16 +26,59 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.FactCheck
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Print
+import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -131,6 +174,7 @@ data class JewelryAuditUiState(
     val entityName: String = "ميرا تكنولوجي للحلول الذكية المتكاملة • MIRA ID™",
     val branchName: String = "الفرع الرئيسي - صنعاء",
     val branchId: Int = 0,
+    val catalogSourceLabel: String = "بانتظار السيرفر",
     val sessionCode: String = "",
     val sessionOpenedAt: String = "",
     val isSessionClosed: Boolean = false,
@@ -208,16 +252,10 @@ class MiraInventoryFragment : Fragment() {
             if (uiState.value.isSessionClosed) return
 
             val cleanedRaw = rawEpc.trim()
-            val normalizedEpc = runCatching {
-                InventoryItem.normalizeEpc(
-                    RFIDCodeUtils.normalizeCodeToEpc(cleanedRaw, emptyMap())
-                )
-            }.getOrDefault("").ifEmpty {
-                cleanedRaw.replace(Regex("[^0-9A-Fa-f]"), "").uppercase(Locale.US)
-            }
-
+            val normalizedEpc = normalizeTagIdentifier(cleanedRaw)
             val lookupKeys = buildLookupKeys(cleanedRaw, normalizedEpc)
             val matchedCatalog = findCatalogMatch(lookupKeys)
+
             val canonicalId = matchedCatalog?.epc?.takeIf { it.isNotBlank() }
                 ?: normalizedEpc.ifEmpty { cleanedRaw.uppercase(Locale.US) }
             if (canonicalId.isEmpty()) return
@@ -232,7 +270,7 @@ class MiraInventoryFragment : Fragment() {
                 prev != null && (now - prev) < 1200L
             lastReadMsMap[canonicalId] = now
 
-            mainHandler.post {
+            postToMainIfAlive {
                 if (scanningActive && !uiState.value.isSessionClosed) {
                     handleTagRead(
                         canonicalId = canonicalId,
@@ -249,7 +287,7 @@ class MiraInventoryFragment : Fragment() {
         }
 
         override fun onScanStarted() {
-            mainHandler.post {
+            postToMainIfAlive {
                 scanningActive = true
                 if (sessionStartMs == 0L) sessionStartMs = SystemClock.elapsedRealtime()
                 uiState.value = uiState.value.copy(
@@ -262,19 +300,19 @@ class MiraInventoryFragment : Fragment() {
         }
 
         override fun onScanStopped() {
-            mainHandler.post {
+            postToMainIfAlive {
                 applyStoppedState()
             }
         }
 
         override fun onConnectionChanged(connected: Boolean) {
-            mainHandler.post {
+            postToMainIfAlive {
                 uiState.value = uiState.value.copy(isConnected = connected)
             }
         }
 
         override fun onError(error: String?) {
-            mainHandler.post {
+            postToMainIfAlive {
                 scanningActive = false
                 applyStoppedState()
                 val text = error?.takeIf { it.isNotBlank() } ?: "تعذر تشغيل القارئ"
@@ -289,6 +327,7 @@ class MiraInventoryFragment : Fragment() {
 
     private val statsTicker = object : Runnable {
         override fun run() {
+            if (!isAdded || view == null) return
             if (scanningActive) {
                 val activeDelta = if (sessionStartMs > 0L) {
                     SystemClock.elapsedRealtime() - sessionStartMs
@@ -307,6 +346,13 @@ class MiraInventoryFragment : Fragment() {
                 }
             }
             mainHandler.postDelayed(this, 1000L)
+        }
+    }
+
+    private fun postToMainIfAlive(block: () -> Unit) {
+        mainHandler.post {
+            if (!isAdded || activity?.isFinishing == true || view == null) return@post
+            block()
         }
     }
 
@@ -398,6 +444,7 @@ class MiraInventoryFragment : Fragment() {
 
     override fun onDestroy() {
         super.onDestroy()
+        mainHandler.removeCallbacksAndMessages(null)
         fragmentScope.cancel()
     }
 
@@ -447,8 +494,8 @@ class MiraInventoryFragment : Fragment() {
         return try {
             mgr.startScan(object : RFIDManager.ReadyCallback {
                 override fun onReady(reader: MiraIRFIDReader?) {
-                    mainHandler.post {
-                        if (!scanningActive) return@post
+                    postToMainIfAlive {
+                        if (!scanningActive) return@postToMainIfAlive
                         if (sessionStartMs == 0L) sessionStartMs = SystemClock.elapsedRealtime()
                         uiState.value = uiState.value.copy(
                             isScanning = true,
@@ -460,7 +507,7 @@ class MiraInventoryFragment : Fragment() {
                 }
 
                 override fun onError(reason: String?) {
-                    mainHandler.post {
+                    postToMainIfAlive {
                         scanningActive = false
                         applyStoppedState()
                         uiState.value = uiState.value.copy(
@@ -518,19 +565,21 @@ class MiraInventoryFragment : Fragment() {
     private fun openNewAuditSession() {
         if (scanningActive) stopScanning()
         val now = Date()
+        val newCode = "AUD-${sessionCodeFormatter.format(now)}"
+        val openedStr = fullDateFormatter.format(now)
         elapsedAccumulatedMs = 0L
         sessionStartMs = 0L
         readsThisSecond = 0
         lastReadMsMap.clear()
         rebuildMissingRows()
         uiState.value = uiState.value.copy(
-            sessionCode = "AUD-${sessionCodeFormatter.format(now)}",
-            sessionOpenedAt = fullDateFormatter.format(now),
+            sessionCode = newCode,
+            sessionOpenedAt = openedStr,
             isSessionClosed = false,
             closedAt = null,
             elapsedSeconds = 0L,
             readsPerSecond = 0,
-            messageText = "تم فتح جلسة جرد جديدة (${"AUD-${sessionCodeFormatter.format(now)}"})",
+            messageText = "تم فتح جلسة جرد جديدة ($newCode)",
             isMessageError = false
         )
         refreshListAndStats()
@@ -591,6 +640,7 @@ class MiraInventoryFragment : Fragment() {
         val matchedArr = JSONArray()
         val uncataloguedArr = JSONArray()
         val missingArr = JSONArray()
+        val allItemsArr = JSONArray()
 
         for (row in rowsMap.values) {
             val obj = JSONObject().apply {
@@ -604,6 +654,7 @@ class MiraInventoryFragment : Fragment() {
                 put("last_seen", row.lastSeen)
                 put("status", row.status.name)
             }
+            allItemsArr.put(obj)
             when (row.status) {
                 AuditTagStatus.MATCHED -> matchedArr.put(obj)
                 AuditTagStatus.UNCATALOGUED -> uncataloguedArr.put(obj)
@@ -632,6 +683,7 @@ class MiraInventoryFragment : Fragment() {
             put("branch_id", st.branchId)
             put("branch_name", st.branchName)
             put("summary", summary)
+            put("items", allItemsArr)
             put("matched_items", matchedArr)
             put("uncatalogued_items", uncataloguedArr)
             put("missing_items", missingArr)
@@ -656,36 +708,27 @@ class MiraInventoryFragment : Fragment() {
 
         fragmentScope.launch(Dispatchers.IO) {
             var serverSent = false
+            var serverMsg: String? = null
             val api = apiClient
             if (api != null) {
                 runCatching {
-                    val submitMethod = api.javaClass.methods.firstOrNull { m ->
-                        m.name in listOf(
-                            "submitBranchAudit",
-                            "submitAuditReport",
-                            "saveInventoryAudit",
-                            "postAuditSession"
-                        ) && m.parameterTypes.size in 1..2
-                    }
-                    if (submitMethod != null) {
-                        val res = if (submitMethod.parameterTypes.size == 2) {
-                            submitMethod.invoke(api, uiState.value.branchId, payload)
-                        } else {
-                            submitMethod.invoke(api, payload)
-                        }
-                        serverSent = res != null
+                    val resp = api.submitInventoryAuditReport(payload)
+                    if (resp != null) {
+                        serverSent = resp.isSuccess
+                        serverMsg = resp.message?.takeIf { it.isNotBlank() } ?: resp.error
                     }
                 }
             }
 
             withContext(Dispatchers.Main) {
+                if (!isAdded || view == null) return@withContext
                 val code = uiState.value.sessionCode
                 uiState.value = uiState.value.copy(
                     isSubmittingAudit = false,
                     messageText = if (serverSent) {
-                        "تم إغلاق وحفظ الجلسة ($code) وإرسالها للسيرفر ($closedAtStr)"
+                        serverMsg ?: "تم إغلاق وحفظ الجلسة ($code) وإرسالها للسيرفر ($closedAtStr)"
                     } else {
-                        "تم إغلاق وحفظ الجلسة ($code) في السجل المحلي ($closedAtStr)"
+                        "تم إغلاق وحفظ الجلسة ($code) محلياً ($closedAtStr)"
                     },
                     isMessageError = false
                 )
@@ -745,8 +788,12 @@ class MiraInventoryFragment : Fragment() {
     }
 
     private fun printOfficialAuditReport() {
-        val ctx = context ?: return
-        val printManager = ctx.getSystemService(Context.PRINT_SERVICE) as? PrintManager
+        val act = activity
+        if (!isAdded || act == null || act.isFinishing) {
+            shareAuditSummary()
+            return
+        }
+        val printManager = act.getSystemService(Context.PRINT_SERVICE) as? PrintManager
         if (printManager == null) {
             shareAuditSummary()
             return
@@ -803,7 +850,7 @@ class MiraInventoryFragment : Fragment() {
     }
 
     private fun shareAuditSummary() {
-        val ctx = context ?: return
+        if (!isAdded) return
         val text = buildFormattedAuditReportText()
         runCatching {
             val intent = Intent(Intent.ACTION_SEND).apply {
@@ -821,6 +868,7 @@ class MiraInventoryFragment : Fragment() {
     }
 
     private fun openLocatorForEpc(epc: String) {
+        if (!isAdded || epc.isBlank()) return
         if (scanningActive) stopScanning()
         val act = activity as? UHFMainActivity ?: return
         val args = Bundle().apply {
@@ -1046,7 +1094,20 @@ class MiraInventoryFragment : Fragment() {
         }
     }
 
-    // ==================== المطابقة ثنائية/متعددة الرموز (EPC + TAG/SERIAL/CODE) ====================
+    // ==================== المطابقة الموحدة للرموز (EPC + TAG/SERIAL/CODE) ====================
+
+    private fun normalizeTagIdentifier(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val mapped = runCatching {
+            RFIDCodeUtils.normalizeCodeToEpc(trimmed, emptyMap())
+        }.getOrDefault(trimmed)
+        val strippedPrefix = mapped.removePrefix("EAN13:").removePrefix("ean13:").trim()
+        val normalized = runCatching {
+            InventoryItem.normalizeEpc(strippedPrefix)
+        }.getOrDefault(strippedPrefix.uppercase(Locale.US))
+        return normalized.ifEmpty { trimmed.uppercase(Locale.US) }
+    }
 
     private fun buildLookupKeys(vararg rawCodes: String): Set<String> {
         val keys = LinkedHashSet<String>()
@@ -1056,19 +1117,20 @@ class MiraInventoryFragment : Fragment() {
             val upper = trimmed.uppercase(Locale.US)
             keys.add(upper)
 
-            val hexOnly = upper.replace(Regex("[^0-9A-F]"), "")
+            val noPrefix = upper.removePrefix("EAN13:").trim()
+            if (noPrefix.isNotEmpty()) keys.add(noPrefix)
+
+            val hexOnly = noPrefix.replace(Regex("[^0-9A-F]"), "")
             if (hexOnly.isNotEmpty()) {
                 keys.add(hexOnly)
+                val trimmedLeadingZeros = hexOnly.trimStart('0')
+                if (trimmedLeadingZeros.isNotEmpty()) keys.add(trimmedLeadingZeros)
             }
 
-            val normEpc = runCatching {
-                InventoryItem.normalizeEpc(
-                    RFIDCodeUtils.normalizeCodeToEpc(trimmed, emptyMap())
-                ).uppercase(Locale.US)
-            }.getOrDefault("")
-            if (normEpc.isNotEmpty()) {
-                keys.add(normEpc)
-                val normHex = normEpc.replace(Regex("[^0-9A-F]"), "")
+            val norm = normalizeTagIdentifier(trimmed)
+            if (norm.isNotEmpty()) {
+                keys.add(norm)
+                val normHex = norm.replace(Regex("[^0-9A-F]"), "")
                 if (normHex.isNotEmpty()) keys.add(normHex)
             }
         }
@@ -1084,6 +1146,21 @@ class MiraInventoryFragment : Fragment() {
 
     // ==================== العمليات الداخلية ====================
 
+    private fun findFieldRecursive(target: Any?, fieldName: String): Any? {
+        var cls: Class<*>? = target?.javaClass
+        while (cls != null && cls != Any::class.java) {
+            val field = runCatching { cls.getDeclaredField(fieldName) }.getOrNull()
+            if (field != null) {
+                return runCatching {
+                    field.isAccessible = true
+                    field.get(target)
+                }.getOrNull()
+            }
+            cls = cls.superclass
+        }
+        return null
+    }
+
     private fun bindDependencies() {
         val ctx = context ?: return
         val mgr = runCatching { RFIDManager.getInstance(ctx) }.getOrNull()
@@ -1095,19 +1172,18 @@ class MiraInventoryFragment : Fragment() {
 
         val act = activity as? UHFMainActivity
         if (act != null) {
-            runCatching {
-                val field = act.javaClass.getDeclaredField("branchesManager")
-                field.isAccessible = true
-                branchesManager = field.get(act) as? MiraBranchesManager
+            (findFieldRecursive(act, "branchesManager") as? MiraBranchesManager)?.let {
+                branchesManager = it
             }
-            runCatching {
-                val field = act.javaClass.getDeclaredField("soundManager")
-                field.isAccessible = true
-                soundManager = field.get(act) as? SoundManager
+            (findFieldRecursive(act, "soundManager") as? SoundManager)?.let {
+                soundManager = it
             }
         }
+        if (branchesManager == null) {
+            branchesManager = runCatching { MiraBranchesManager.getInstance(ctx) }.getOrNull()
+        }
 
-        val bId = branchesManager?.activeBranchId ?: uiState.value.branchId
+        val bId = runCatching { branchesManager?.activeBranchId }.getOrNull() ?: uiState.value.branchId
         val bName = runCatching { branchesManager?.activeBranchName }.getOrNull()
             ?.takeIf { !it.isNullOrBlank() }
             ?: if (bId > 0) "الفرع #$bId" else "الفرع الرئيسي - صنعاء"
@@ -1234,7 +1310,7 @@ class MiraInventoryFragment : Fragment() {
         for ((canonicalId, item) in catalogCanonicalItems) {
             rowsMap[canonicalId] = JewelryAuditRow(
                 epc = canonicalId,
-                tagCode = canonicalId,
+                tagCode = item.serial.ifBlank { canonicalId },
                 title = item.title.ifBlank { "قطعة مجوهرات" },
                 karat = item.karat.ifBlank { "—" },
                 weight = item.weight,
@@ -1260,75 +1336,100 @@ class MiraInventoryFragment : Fragment() {
         fragmentScope.launch(Dispatchers.IO) {
             val loadedCanonical = LinkedHashMap<String, InventoryItem>()
             val loadedLookup = HashMap<String, InventoryItem>()
+            var sourceUsed = "السيرفر"
+
+            fun parseJsonArrayIntoCatalog(arr: JSONArray?) {
+                if (arr == null) return
+                for (i in 0 until arr.length()) {
+                    val rawElem = arr.opt(i)
+                    val obj = when (rawElem) {
+                        is JSONObject -> rawElem.optJSONObject("item")
+                            ?: rawElem.optJSONObject("jewelry_item")
+                            ?: rawElem
+                        else -> null
+                    } ?: continue
+
+                    val status = obj.optString("vault_status", obj.optString("status", "in_stock"))
+                        .lowercase(Locale.US)
+                    if (status in setOf("sold", "returned", "deleted", "transferred", "melted", "scrap")) {
+                        continue
+                    }
+
+                    val rawEpc = listOf("rfid_epc", "epc", "tag_epc", "uid", "rfid")
+                        .firstNotNullOfOrNull { key ->
+                            obj.optString(key, "").trim().takeIf { it.isNotEmpty() && !it.equals("null", true) }
+                        }
+                        .orEmpty()
+
+                    val rawTagCode = listOf(
+                        "tag_code", "tag_id", "rfid_tag", "serial_number",
+                        "serial", "barcode", "gtin", "item_code", "code"
+                    ).firstNotNullOfOrNull { key ->
+                        obj.optString(key, "").trim().takeIf { it.isNotEmpty() && !it.equals("null", true) }
+                    }.orEmpty()
+
+                    val primarySource = rawEpc.ifEmpty { rawTagCode }
+                    if (primarySource.isEmpty()) continue
+
+                    val canonicalId = normalizeTagIdentifier(primarySource)
+                    if (canonicalId.isEmpty()) continue
+
+                    val title = listOf("item_title", "title", "name", "item_name")
+                        .firstNotNullOfOrNull { key ->
+                            obj.optString(key, "").trim().takeIf { it.isNotEmpty() && !it.equals("null", true) }
+                        }
+                        ?: "قطعة مجوهرات"
+                    val karat = listOf("gold_karat", "karat", "purity_code", "purity")
+                        .firstNotNullOfOrNull { key ->
+                            obj.optString(key, "").trim().takeIf { it.isNotEmpty() && !it.equals("null", true) }
+                        }
+                        ?: "—"
+                    val weight = listOf("net_weight_grams", "gross_weight_grams", "weight_grams", "weight")
+                        .firstNotNullOfOrNull { key ->
+                            obj.optDouble(key, 0.0).takeIf { !it.isNaN() && it > 0.0 }
+                        }
+                        ?: 0.0
+
+                    val item = InventoryItem(canonicalId, "", rawTagCode, title, karat).apply {
+                        this.weight = weight
+                    }
+                    loadedCanonical[canonicalId] = item
+
+                    for (k in buildLookupKeys(rawEpc, rawTagCode, canonicalId)) {
+                        loadedLookup[k] = item
+                    }
+                }
+            }
 
             runCatching {
-                val resp = api.getBranchItemsListWithLongTimeout(branchId)
-                val arr = extractItemsArray(resp?.data)
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        val status = obj.optString("vault_status", obj.optString("status", "in_stock"))
-                            .lowercase(Locale.US)
-                        if (status in setOf("sold", "returned", "deleted", "transferred", "melted", "scrap")) {
-                            continue
-                        }
+                val expectedResp = api.getInventoryExpectedCatalog(branchId, null)
+                val expectedArr = extractItemsArray(expectedResp?.data)
+                if (expectedArr != null && expectedArr.length() > 0) {
+                    parseJsonArrayIntoCatalog(expectedArr)
+                    sourceUsed = "expected-catalog"
+                }
 
-                        val rawEpc = listOf("rfid_epc", "epc", "tag_epc", "uid", "rfid")
-                            .firstNotNullOfOrNull { key ->
-                                obj.optString(key, "").trim().takeIf { it.isNotEmpty() && it != "null" }
-                            }
-                            .orEmpty()
+                if (loadedCanonical.isEmpty()) {
+                    val branchResp = api.getBranchItemsListWithLongTimeout(branchId)
+                    val branchArr = extractItemsArray(branchResp?.data)
+                    if (branchArr != null && branchArr.length() > 0) {
+                        parseJsonArrayIntoCatalog(branchArr)
+                        sourceUsed = "branch/items"
+                    }
+                }
 
-                        val rawTagCode = listOf(
-                            "tag_code", "tag_id", "rfid_tag", "serial_number",
-                            "serial", "barcode", "gtin", "item_code", "code"
-                        ).firstNotNullOfOrNull { key ->
-                            obj.optString(key, "").trim().takeIf { it.isNotEmpty() && it != "null" }
-                        }.orEmpty()
-
-                        val primarySource = rawEpc.ifEmpty { rawTagCode }
-                        if (primarySource.isEmpty()) continue
-
-                        val normalizedEpc = runCatching {
-                            InventoryItem.normalizeEpc(
-                                RFIDCodeUtils.normalizeCodeToEpc(primarySource, emptyMap())
-                            )
-                        }.getOrDefault("").ifEmpty {
-                            primarySource.replace(Regex("[^0-9A-Fa-f]"), "").uppercase(Locale.US)
-                        }
-
-                        val canonicalId = normalizedEpc.ifEmpty { primarySource.uppercase(Locale.US) }
-                        if (canonicalId.isEmpty()) continue
-
-                        val title = listOf("item_title", "title", "name", "item_name")
-                            .firstNotNullOfOrNull { key ->
-                                obj.optString(key, "").trim().takeIf { it.isNotEmpty() && it != "null" }
-                            }
-                            ?: "قطعة مجوهرات"
-                        val karat = listOf("gold_karat", "karat", "purity_code", "purity")
-                            .firstNotNullOfOrNull { key ->
-                                obj.optString(key, "").trim().takeIf { it.isNotEmpty() && it != "null" }
-                            }
-                            ?: "—"
-                        val weight = listOf("net_weight_grams", "gross_weight_grams", "weight_grams", "weight")
-                            .firstNotNullOfOrNull { key ->
-                                obj.optDouble(key, 0.0).takeIf { !it.isNaN() && it > 0.0 }
-                            }
-                            ?: 0.0
-
-                        val item = InventoryItem(canonicalId, "", rawTagCode, title, karat).apply {
-                            this.weight = weight
-                        }
-                        loadedCanonical[canonicalId] = item
-
-                        for (k in buildLookupKeys(rawEpc, rawTagCode, canonicalId)) {
-                            loadedLookup[k] = item
-                        }
+                if (loadedCanonical.isEmpty()) {
+                    val myBranchResp = api.getMyBranchInventoryItems(null)
+                    val myBranchArr = extractItemsArray(myBranchResp?.data)
+                    if (myBranchArr != null && myBranchArr.length() > 0) {
+                        parseJsonArrayIntoCatalog(myBranchArr)
+                        sourceUsed = "my-branch/items"
                     }
                 }
             }
 
             withContext(Dispatchers.Main) {
+                if (!isAdded || view == null) return@withContext
                 if (loadedCanonical.isNotEmpty()) {
                     val scannedSnapshot = rowsMap.values
                         .filter { it.status != AuditTagStatus.MISSING }
@@ -1356,7 +1457,14 @@ class MiraInventoryFragment : Fragment() {
                         }
                     }
                 }
-                uiState.value = uiState.value.copy(isLoadingCatalog = false)
+                uiState.value = uiState.value.copy(
+                    isLoadingCatalog = false,
+                    catalogSourceLabel = if (loadedCanonical.isNotEmpty()) {
+                        "$sourceUsed (${loadedCanonical.size})"
+                    } else {
+                        "0 قطعة"
+                    }
+                )
                 refreshListAndStats()
             }
         }
@@ -1532,7 +1640,7 @@ private fun SimpleStrongAuditView(
                             fontFamily = CairoFont
                         )
                         Text(
-                            text = "${state.branchName} • ${state.sessionCode} • ${if (state.isSessionClosed) "مغلقة" else if (state.isScanning) "جاري المسح..." else "مفتوحة"}",
+                            text = "${state.branchName} • ${state.sessionCode} • ${state.catalogSourceLabel}",
                             color = if (state.isSessionClosed) AccentAmber else if (state.isScanning) AccentEmerald else AccentGold,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
@@ -2052,7 +2160,7 @@ private fun SimpleStrongAuditView(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            AuditScanMode.values().forEach { mode ->
+                            AuditScanMode.entries.forEach { mode ->
                                 val selected = state.scanMode == mode
                                 OutlinedButton(
                                     onClick = { onScanModeChange(mode) },
@@ -2091,7 +2199,7 @@ private fun SimpleStrongAuditView(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            AuditReadMode.values().forEach { mode ->
+                            AuditReadMode.entries.forEach { mode ->
                                 val selected = state.readMode == mode
                                 OutlinedButton(
                                     onClick = { onReadModeChange(mode) },
