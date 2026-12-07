@@ -454,11 +454,11 @@ class MiraPosFragment : MiraBaseFragment() {
         }
     }
 
-    override fun onDestroyView() {
+        override fun onDestroyView() {
         super.onDestroyView()
         try {
             stopRFIDScan()
-
+            dismissRefundDialogSafely()
             backPressedCallback?.let {
                 it.isEnabled = false
                 it.remove()
@@ -2406,8 +2406,25 @@ class MiraPosFragment : MiraBaseFragment() {
         }
     }
 
+        private fun dismissRefundDialogSafely() {
+        try {
+            refundDialog?.let { dlg ->
+                if (dlg.isShowing) {
+                    dlg.dismiss()
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "dismissRefundDialogSafely warning: ${e.message}")
+        } finally {
+            refundDialog = null
+            isRefundDialogHiddenForScan = false
+        }
+    }
+
     private fun showRefundDialog() {
-      if (refundDialog?.isShowing == true) return
+        if (!isFragmentAlive()) return
+        if (refundDialog?.isShowing == true) return
+        if (parentFragmentManager.findFragmentByTag("refund_barcode_scanner") != null) return
 
         if (!canPerformRefund()) {
             showToast(if (isArabic) "لا صلاحيات لديك لإجراء عملية الإرجاع" else "No refund permission")
@@ -2415,6 +2432,7 @@ class MiraPosFragment : MiraBaseFragment() {
         }
 
         try {
+            dismissRefundDialogSafely()
             isRefundDialogHiddenForScan = false
             refundDialog = RefundDialog(requireContext(), object : RefundDialog.RefundCallback {
                 override fun onRefundSuccess(result: JSONObject?) {
@@ -2427,7 +2445,10 @@ class MiraPosFragment : MiraBaseFragment() {
                     openRefundBarcodeScanner()
                 }
 
-                override fun onDialogClosed() {}
+                override fun onDialogClosed() {
+                    isRefundDialogHiddenForScan = false
+                    refundDialog = null
+                }
             }).apply {
                 setOnHardwareKeyListener { _, k, e -> myOnKeyDwon(k, e) }
                 show()
@@ -2436,6 +2457,7 @@ class MiraPosFragment : MiraBaseFragment() {
             Log.e(TAG, "showRefundDialog error", e)
         }
     }
+
 
     private fun handleRefundSuccessV2(result: JSONObject?) {
         if (result == null) return
@@ -2829,11 +2851,26 @@ class MiraPosFragment : MiraBaseFragment() {
                             isScaleConnected = isScaleConnectedState,
                             pendingSalesCount = pendingSalesCountState,
                             canRefund = canPerformRefundState,
-                            onScaleClick = { scaleManager?.showSettingsDialog() },
-                            onPendingSalesClick = { openPendingSalesSheet() },
-                            onLastReceiptClick = { showLastReceiptDialog() },
-                            onRefundClick = { showRefundDialog() },
-                            onCloseClick = { handleCustomBack() }
+                            onScaleClick = {
+                                if (!canTriggerHeaderAction()) return@PosTopHeaderBar
+                                scaleManager?.showSettingsDialog()
+                            },
+                            onPendingSalesClick = {
+                                if (!canTriggerHeaderAction()) return@PosTopHeaderBar
+                                openPendingSalesSheet()
+                            },
+                            onLastReceiptClick = {
+                                if (!canTriggerHeaderAction()) return@PosTopHeaderBar
+                                showLastReceiptDialog()
+                            },
+                            onRefundClick = {
+                                if (!canTriggerHeaderAction()) return@PosTopHeaderBar
+                                showRefundDialog()
+                            },
+                            onCloseClick = {
+                                if (!canTriggerHeaderAction()) return@PosTopHeaderBar
+                                handleCustomBack()
+                            }
                         )
 
                         PosSummaryBar(
