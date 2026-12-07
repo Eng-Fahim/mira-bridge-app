@@ -344,7 +344,7 @@ class MiraInventoryDashboardFragment : Fragment() {
                 act.loadFragment(MiraInventoryFragment(), "Inventory")
             } else if (isAdded) {
                 parentFragmentManager.beginTransaction()
-                    .replace(android.R.id.content, MiraInventoryFrgament(), "Inventory")
+                    .replace(android.R.id.content, MiraInventoryFragment(), "Inventory")
                     .addToBackStack("Inventory")
                     .commit()
             }
