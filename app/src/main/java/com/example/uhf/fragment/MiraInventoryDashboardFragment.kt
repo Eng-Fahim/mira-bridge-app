@@ -341,15 +341,15 @@ class MiraInventoryDashboardFragment : Fragment() {
         try {
             val act = activity
             if (act is UHFMainActivity) {
-                act.loadFragment(MiraInventoryFrgment(), "Inventory")
+                act.loadFragment(MiraInventoryFragment(), "Inventory")
             } else if (isAdded) {
                 parentFragmentManager.beginTransaction()
-                    .replace(android.R.id.content, MiraInventoryFrgment(), "Inventory")
+                    .replace(android.R.id.content, MiraInventoryFrgament(), "Inventory")
                     .addToBackStack("Inventory")
                     .commit()
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Error opening MiraInventoryFrgment", e)
+            Log.e(TAG, "Error opening MiraInventoryFragment", e)
             context?.let {
                 Toast.makeText(
                     it,
