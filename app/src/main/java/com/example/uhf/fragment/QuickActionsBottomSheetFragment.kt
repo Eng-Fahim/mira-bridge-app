@@ -64,6 +64,8 @@ import com.example.uhf.manager.PermissionManager
 import com.example.uhf.navigation.FragmentFactory
 import com.example.uhf.navigation.NavigationManager
 import com.example.uhf.tools.MiraLanguageHelper
+import com.example.uhf.MiraRfid.RFIDManager
+
 import com.example.uhf.ui.theme.MiraJewelryTheme
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
