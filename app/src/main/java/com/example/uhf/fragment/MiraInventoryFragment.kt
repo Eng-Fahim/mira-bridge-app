@@ -1,6 +1,5 @@
 package com.example.uhf.fragment
 
-import android.content.Context
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -52,44 +51,40 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
-enum class CleanAuditStatus {
+enum class AuditTagStatus {
     MATCHED,
     UNCATALOGUED,
     MISSING
 }
 
-enum class CleanAuditTab {
+enum class AuditFilterTab {
     ALL,
     MATCHED,
     UNCATALOGUED,
     MISSING
 }
 
-data class CleanJewelryRow(
+data class JewelryAuditRow(
     val epc: String,
     val title: String,
     val karat: String,
     val weight: Double,
-    val price: Double,
     val readCount: Int,
     val rssi: Int,
     val lastSeen: String,
-    val status: CleanAuditStatus
+    val status: AuditTagStatus
 )
 
-data class CleanAuditUiState(
-    val isArabic: Boolean = true,
-    val branchName: String = "Main Branch - Sanaa",
+data class JewelryAuditUiState(
+    val branchName: String = "الفرع الرئيسي - صنعاء",
     val branchId: Int = 0,
-    val isReaderConnected: Boolean = false,
+    val isConnected: Boolean = false,
     val isScanning: Boolean = false,
     val isLoadingCatalog: Boolean = false,
     val powerDbm: Float = 27f,
     val allowDuplicates: Boolean = true,
     val soundEnabled: Boolean = true,
-    val vibrateEnabled: Boolean = true,
-    val readMode: String = "EPC",
-    val activeTab: CleanAuditTab = CleanAuditTab.ALL,
+    val activeTab: AuditFilterTab = AuditFilterTab.ALL,
     val searchQuery: String = "",
     val expectedCount: Int = 0,
     val matchedCount: Int = 0,
@@ -99,108 +94,109 @@ data class CleanAuditUiState(
     val scannedWeightGrams: Double = 0.0,
     val readsPerSecond: Int = 0,
     val elapsedSeconds: Long = 0L,
-    val statusBanner: String? = null,
-    val isErrorBanner: Boolean = false,
-    val items: List<CleanJewelryRow> = emptyList()
+    val messageText: String? = null,
+    val isMessageError: Boolean = false,
+    val rows: List<JewelryAuditRow> = emptyList()
 )
 
 class MiraInventoryFragment : Fragment() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val timeFormatter = SimpleDateFormat("HH:mm:ss", Locale.US)
 
-    private val fullCatalog = ConcurrentHashMap<String, InventoryItem>()
-    private val rowsByEpc = ConcurrentHashMap<String, CleanJewelryRow>()
-    private val recentDebounceMs = ConcurrentHashMap<String, Long>()
+    private val catalogByEpc = ConcurrentHashMap<String, InventoryItem>()
+    private val rowsMap = ConcurrentHashMap<String, JewelryAuditRow>()
+    private val lastReadMsMap = ConcurrentHashMap<String, Long>()
 
-    private val _state = mutableStateOf(CleanAuditUiState())
-    private var scanStartElapsedMs: Long = 0L
-    private var accumulatedMs: Long = 0L
-    private var secondReadsCounter: Int = 0
-    private var isScanningFlag: Boolean = false
+    private val uiState = mutableStateOf(JewelryAuditUiState())
+    private var scanningActive = false
+    private var sessionStartMs = 0L
+    private var elapsedAccumulatedMs = 0L
+    private var readsThisSecond = 0
 
     private var rfidManager: RFIDManager? = null
     private var apiClient: MiraApiClient? = null
     private var branchesManager: MiraBranchesManager? = null
     private var soundManager: SoundManager? = null
 
-    private val tagListener = object : MiraIRFIDReader.OnTagReadListener {
+    private val readerListener = object : MiraIRFIDReader.OnTagReadListener {
         override fun onTagRead(rawEpc: String?, rssi: Int) {
-            if (!isScanningFlag || rawEpc.isNullOrBlank()) return
-            val normalized = InventoryItem.normalizeEpc(
+            if (!scanningActive || rawEpc.isNullOrBlank()) return
+            val epc = InventoryItem.normalizeEpc(
                 RFIDCodeUtils.normalizeCodeToEpc(rawEpc, emptyMap())
             )
-            if (normalized.isEmpty()) return
+            if (epc.isEmpty()) return
 
-            val nowMs = SystemClock.elapsedRealtime()
-            val prevMs = recentDebounceMs[normalized]
-            if (!_state.value.allowDuplicates && prevMs != null && (nowMs - prevMs) < 180L) {
+            val now = SystemClock.elapsedRealtime()
+            val prev = lastReadMsMap[epc]
+            if (!uiState.value.allowDuplicates && prev != null && (now - prev) < 160L) {
                 return
             }
-            recentDebounceMs[normalized] = nowMs
+            lastReadMsMap[epc] = now
 
             mainHandler.post {
-                if (!isScanningFlag) return@post
-                onTagAccepted(normalized, rssi)
+                if (scanningActive) {
+                    handleTagRead(epc, rssi)
+                }
             }
         }
 
         override fun onScanStarted() {
             mainHandler.post {
-                isScanningFlag = true
-                scanStartElapsedMs = SystemClock.elapsedRealtime()
-                _state.value = _state.value.copy(
+                scanningActive = true
+                if (sessionStartMs == 0L) sessionStartMs = SystemClock.elapsedRealtime()
+                uiState.value = uiState.value.copy(
                     isScanning = true,
-                    statusBanner = null,
-                    isErrorBanner = false
+                    isConnected = true,
+                    messageText = null,
+                    isMessageError = false
                 )
             }
         }
 
         override fun onScanStopped() {
             mainHandler.post {
-                finalizeScanStopUi()
+                applyStoppedState()
             }
         }
 
         override fun onConnectionChanged(connected: Boolean) {
             mainHandler.post {
-                _state.value = _state.value.copy(isReaderConnected = connected)
+                uiState.value = uiState.value.copy(isConnected = connected)
             }
         }
 
         override fun onError(error: String?) {
             mainHandler.post {
-                isScanningFlag = false
-                finalizeScanStopUi()
-                val msg = if (!error.isNullOrBlank()) error
-                else if (_state.value.isArabic) "تعذر تشغيل القارئ" else "Reader error"
-                _state.value = _state.value.copy(
+                scanningActive = false
+                applyStoppedState()
+                val text = error?.takeIf { it.isNotBlank() } ?: "تعذر تشغيل القارئ"
+                uiState.value = uiState.value.copy(
                     isScanning = false,
-                    statusBanner = msg,
-                    isErrorBanner = true
+                    messageText = text,
+                    isMessageError = true
                 )
             }
         }
     }
 
-    private val tickerRunnable = object : Runnable {
+    private val statsTicker = object : Runnable {
         override fun run() {
-            if (isScanningFlag) {
-                val runningMs = if (scanStartElapsedMs > 0L) {
-                    SystemClock.elapsedRealtime() - scanStartElapsedMs
+            if (scanningActive) {
+                val activeDelta = if (sessionStartMs > 0L) {
+                    SystemClock.elapsedRealtime() - sessionStartMs
                 } else 0L
-                val totalSec = (accumulatedMs + runningMs) / 1000L
-                val rps = secondReadsCounter
-                secondReadsCounter = 0
-                _state.value = _state.value.copy(
+                val totalSec = (elapsedAccumulatedMs + activeDelta) / 1000L
+                val rps = readsThisSecond
+                readsThisSecond = 0
+                uiState.value = uiState.value.copy(
                     readsPerSecond = rps,
                     elapsedSeconds = totalSec
                 )
             } else {
-                secondReadsCounter = 0
-                if (_state.value.readsPerSecond != 0) {
-                    _state.value = _state.value.copy(readsPerSecond = 0)
+                readsThisSecond = 0
+                if (uiState.value.readsPerSecond != 0) {
+                    uiState.value = uiState.value.copy(readsPerSecond = 0)
                 }
             }
             mainHandler.postDelayed(this, 1000L)
@@ -212,41 +208,38 @@ class MiraInventoryFragment : Fragment() {
         container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View {
-        bindHostDependencies()
+        bindDependencies()
         return ComposeView(requireContext()).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
-                MiraCleanJewelryAuditTheme {
-                    CleanJewelryAuditScreen(
-                        state = _state.value,
+                MiraAuditTheme {
+                    SimpleStrongAuditView(
+                        state = uiState.value,
                         onToggleScan = {
-                            if (isScanningFlag) stopScanning() else startScanning()
+                            if (scanningActive) stopScanning() else startScanning()
                         },
-                        onResetSession = { resetAuditSession() },
-                        onReloadCatalog = { fetchBranchCatalog(force = true) },
-                        onTabSelected = { tab ->
-                            _state.value = _state.value.copy(activeTab = tab)
-                            rebuildSnapshot()
+                        onReset = { resetSession() },
+                        onRefreshCatalog = { loadCatalog(force = true) },
+                        onTabChange = { tab ->
+                            uiState.value = uiState.value.copy(activeTab = tab)
+                            refreshListAndStats()
                         },
-                        onSearchChanged = { q ->
-                            _state.value = _state.value.copy(searchQuery = q)
-                            rebuildSnapshot()
+                        onSearchChange = { query ->
+                            uiState.value = uiState.value.copy(searchQuery = query)
+                            refreshListAndStats()
                         },
-                        onPowerChanged = { dbm ->
-                            _state.value = _state.value.copy(powerDbm = dbm)
-                            applyPowerSafe(dbm.toInt())
+                        onPowerChange = { dbm ->
+                            uiState.value = uiState.value.copy(powerDbm = dbm)
+                            pushPowerToReader(dbm.toInt())
                         },
-                        onToggleDuplicates = { allow ->
-                            _state.value = _state.value.copy(allowDuplicates = allow)
+                        onDuplicatesChange = { allow ->
+                            uiState.value = uiState.value.copy(allowDuplicates = allow)
                         },
-                        onToggleSound = { enabled ->
-                            _state.value = _state.value.copy(soundEnabled = enabled)
+                        onSoundChange = { enabled ->
+                            uiState.value = uiState.value.copy(soundEnabled = enabled)
                         },
-                        onSelectReadMode = { mode ->
-                            _state.value = _state.value.copy(readMode = mode)
-                        },
-                        onDismissBanner = {
-                            _state.value = _state.value.copy(statusBanner = null, isErrorBanner = false)
+                        onClearMessage = {
+                            uiState.value = uiState.value.copy(messageText = null, isMessageError = false)
                         }
                     )
                 }
@@ -256,330 +249,313 @@ class MiraInventoryFragment : Fragment() {
 
     override fun onResume() {
         super.onResume()
-        bindHostDependencies()
-        mainHandler.removeCallbacks(tickerRunnable)
-        mainHandler.postDelayed(tickerRunnable, 1000L)
-        if (fullCatalog.isEmpty() && !_state.value.isLoadingCatalog) {
-            fetchBranchCatalog(force = false)
+        bindDependencies()
+        mainHandler.removeCallbacks(statsTicker)
+        mainHandler.postDelayed(statsTicker, 1000L)
+        if (catalogByEpc.isEmpty() && !uiState.value.isLoadingCatalog) {
+            loadCatalog(force = false)
         }
     }
 
     override fun onPause() {
         super.onPause()
-        mainHandler.removeCallbacks(tickerRunnable)
-        if (isScanningFlag) {
-            stopScanning()
-        }
+        mainHandler.removeCallbacks(statsTicker)
+        if (scanningActive) stopScanning()
     }
 
     override fun onDestroyView() {
         super.onDestroyView()
-        mainHandler.removeCallbacks(tickerRunnable)
+        mainHandler.removeCallbacks(statsTicker)
         stopScanning()
-        detachListenerSafe()
+        detachListener()
     }
 
-    // ==================== دوال الربط مع UHFMainActivity ====================
+    // ==================== واجهة الاستدعاء من UHFMainActivity ====================
 
     fun startScanning(): Boolean {
-        bindHostDependencies()
+        bindDependencies()
         val mgr = rfidManager
         if (mgr == null) {
-            _state.value = _state.value.copy(
+            uiState.value = uiState.value.copy(
                 isScanning = false,
-                isReaderConnected = false,
-                statusBanner = if (_state.value.isArabic)
-                    "القارئ غير متصل — تحقق من جهاز Chainway C72"
-                else "Reader not connected — check Chainway C72",
-                isErrorBanner = true
+                isConnected = false,
+                messageText = "القارئ غير متصل — تحقق من جهاز Chainway C72",
+                isMessageError = true
             )
             return false
         }
 
-        // إيقاف أي جلسة سابقة وتنظيف الحالات قبل البدء لضمان إعادة تشغيل نظيفة 100%
+        // إيقاف أي جلسة سابقة وتنظيف الحالات قبل البدء
         try {
             mgr.stopScan()
         } catch (_: Exception) {}
 
-        detachListenerSafe()
-        attachListenerSafe(mgr)
-        recentDebounceMs.clear()
-        applyPowerSafe(_state.value.powerDbm.toInt())
+        detachListener()
+        attachListener(mgr)
+        lastReadMsMap.clear()
+        pushPowerToReader(uiState.value.powerDbm.toInt())
 
-        isScanningFlag = true
-        scanStartElapsedMs = SystemClock.elapsedRealtime()
-        secondReadsCounter = 0
+        scanningActive = true
+        sessionStartMs = SystemClock.elapsedRealtime()
+        readsThisSecond = 0
 
-        _state.value = _state.value.copy(
+        uiState.value = uiState.value.copy(
             isScanning = true,
-            isReaderConnected = true,
-            statusBanner = null,
-            isErrorBanner = false
+            isConnected = true,
+            messageText = null,
+            isMessageError = false
         )
 
         return try {
             mgr.startScan(object : RFIDManager.ReadyCallback {
                 override fun onReady(reader: MiraIRFIDReader?) {
                     mainHandler.post {
-                        isScanningFlag = true
-                        if (scanStartElapsedMs == 0L) {
-                            scanStartElapsedMs = SystemClock.elapsedRealtime()
-                        }
-                        _state.value = _state.value.copy(
+                        if (!scanningActive) return@post
+                        if (sessionStartMs == 0L) sessionStartMs = SystemClock.elapsedRealtime()
+                        uiState.value = uiState.value.copy(
                             isScanning = true,
-                            isReaderConnected = true,
-                            statusBanner = null,
-                            isErrorBanner = false
+                            isConnected = true,
+                            messageText = null,
+                            isMessageError = false
                         )
                     }
                 }
 
                 override fun onError(reason: String?) {
                     mainHandler.post {
-                        isScanningFlag = false
-                        finalizeScanStopUi()
-                        val msg = reason?.takeIf { it.isNotBlank() }
-                            ?: if (_state.value.isArabic)
-                                "تعذر بدء القارئ — أعد المحاولة"
-                            else "Failed to start reader — retry"
-                        _state.value = _state.value.copy(
+                        scanningActive = false
+                        applyStoppedState()
+                        uiState.value = uiState.value.copy(
                             isScanning = false,
-                            statusBanner = msg,
-                            isErrorBanner = true
+                            messageText = reason?.takeIf { it.isNotBlank() } ?: "تعذر بدء القارئ",
+                            isMessageError = true
                         )
                     }
                 }
             })
             true
         } catch (e: Exception) {
-            isScanningFlag = false
-            finalizeScanStopUi()
-            _state.value = _state.value.copy(
+            scanningActive = false
+            applyStoppedState()
+            uiState.value = uiState.value.copy(
                 isScanning = false,
-                statusBanner = e.message ?: if (_state.value.isArabic) "خطأ عند بدء الجرد" else "Scan start error",
-                isErrorBanner = true
+                messageText = e.message ?: "خطأ عند بدء المسح",
+                isMessageError = true
             )
             false
         }
     }
 
     fun stopScanning() {
-        val wasScanning = isScanningFlag || _state.value.isScanning
-        isScanningFlag = false
-
+        val wasActive = scanningActive || uiState.value.isScanning
+        scanningActive = false
         try {
             rfidManager?.stopScan()
         } catch (_: Exception) {}
-
-        if (wasScanning) {
-            finalizeScanStopUi()
+        if (wasActive) {
+            applyStoppedState()
         } else {
-            _state.value = _state.value.copy(isScanning = false, readsPerSecond = 0)
+            uiState.value = uiState.value.copy(isScanning = false, readsPerSecond = 0)
         }
     }
 
-    fun isScanning(): Boolean = isScanningFlag || _state.value.isScanning
+    fun isScanning(): Boolean = scanningActive || uiState.value.isScanning
 
-    fun getScannedCount(): Int = _state.value.matchedCount + _state.value.uncataloguedCount
+    fun getScannedCount(): Int = uiState.value.matchedCount + uiState.value.uncataloguedCount
 
-    // ==================== المنطق الداخلي للجرد والكتالوج ====================
+    // ==================== العمليات الداخلية ====================
 
-    private fun bindHostDependencies() {
-        val host = activity as? UHFMainActivity ?: return
-        val mgr = runCatching { host.rfidManager }.getOrNull()
-        val api = runCatching { host.apiClient }.getOrNull()
-        val br = runCatching { host.branchesManager }.getOrNull()
-        val snd = runCatching { host.soundManager }.getOrNull()
-
-        if (mgr != null) {
-            rfidManager = mgr
-            attachListenerSafe(mgr)
+    private fun bindDependencies() {
+        val act = activity as? UHFMainActivity ?: return
+        runCatching { act.rfidManager }?.getOrNull()?.let {
+            rfidManager = it
+            attachListener(it)
         }
-        if (api != null) apiClient = api
-        if (br != null) branchesManager = br
-        if (snd != null) soundManager = snd
+        runCatching { act.apiClient }?.getOrNull()?.let { apiClient = it }
+        runCatching { act.branchesManager }?.getOrNull()?.let { branchesManager = it }
+        runCatching { act.soundManager }?.getOrNull()?.let { soundManager = it }
 
-        val bId = br?.activeBranchId ?: _state.value.branchId
-        val bName = runCatching { br?.activeBranchName }.getOrNull()
+        val bId = branchesManager?.activeBranchId ?: uiState.value.branchId
+        val bName = runCatching { branchesManager?.activeBranchName }.getOrNull()
             ?.takeIf { !it.isNullOrBlank() }
-            ?: if (bId > 0) "Branch #$bId" else "Main Branch - Sanaa"
+            ?: if (bId > 0) "الفرع #$bId" else "الفرع الرئيسي - صنعاء"
 
-        _state.value = _state.value.copy(
+        uiState.value = uiState.value.copy(
             branchId = bId,
             branchName = bName,
-            isReaderConnected = rfidManager != null
+            isConnected = rfidManager != null
         )
     }
 
-    private fun attachListenerSafe(mgr: RFIDManager) {
-        runCatching { mgr.removeListener(tagListener) }
-        runCatching { mgr.addListener(tagListener) }
+    private fun attachListener(mgr: RFIDManager) {
+        runCatching { mgr.removeListener(readerListener) }
+        runCatching { mgr.addListener(readerListener) }
     }
 
-    private fun detachListenerSafe() {
+    private fun detachListener() {
         val mgr = rfidManager ?: return
-        runCatching { mgr.removeListener(tagListener) }
+        runCatching { mgr.removeListener(readerListener) }
     }
 
-    private fun applyPowerSafe(dbm: Int) {
-        val clamped = dbm.coerceIn(5, 30)
+    private fun pushPowerToReader(dbm: Int) {
+        val safeDbm = dbm.coerceIn(5, 30)
         val mgr = rfidManager ?: return
         runCatching {
-            val method = mgr.javaClass.methods.firstOrNull {
+            val setter = mgr.javaClass.methods.firstOrNull {
                 it.name in listOf("setPower", "setAntennaPower", "setPowerDbm") && it.parameterTypes.size == 1
             }
-            method?.invoke(mgr, clamped)
+            setter?.invoke(mgr, safeDbm)
         }
     }
 
-    private fun finalizeScanStopUi() {
-        if (scanStartElapsedMs > 0L) {
-            accumulatedMs += (SystemClock.elapsedRealtime() - scanStartElapsedMs)
-            scanStartElapsedMs = 0L
+    private fun applyStoppedState() {
+        if (sessionStartMs > 0L) {
+            elapsedAccumulatedMs += (SystemClock.elapsedRealtime() - sessionStartMs)
+            sessionStartMs = 0L
         }
-        val totalSec = accumulatedMs / 1000L
-        _state.value = _state.value.copy(
+        uiState.value = uiState.value.copy(
             isScanning = false,
             readsPerSecond = 0,
-            elapsedSeconds = totalSec
+            elapsedSeconds = elapsedAccumulatedMs / 1000L
         )
     }
 
-    private fun onTagAccepted(epc: String, rssi: Int) {
-        secondReadsCounter++
-        val nowTime = timeFmt.format(Date())
-        val prev = rowsByEpc[epc]
+    private fun handleTagRead(epc: String, rssi: Int) {
+        readsThisSecond++
+        val nowStr = timeFormatter.format(Date())
+        val existing = rowsMap[epc]
 
-        if (prev != null) {
-            val wasMissing = prev.status == CleanAuditStatus.MISSING
-            val nextStatus = if (wasMissing) CleanAuditStatus.MATCHED else prev.status
-            rowsByEpc[epc] = prev.copy(
-                readCount = prev.readCount + 1,
+        if (existing != null) {
+            val becameMatched = existing.status == AuditTagStatus.MISSING
+            rowsMap[epc] = existing.copy(
+                readCount = existing.readCount + 1,
                 rssi = rssi,
-                lastSeen = nowTime,
-                status = nextStatus
+                lastSeen = nowStr,
+                status = if (becameMatched) AuditTagStatus.MATCHED else existing.status
             )
-            if (wasMissing) playFeedbackBeep(isKnown = true)
+            if (becameMatched) playBeep(known = true)
         } else {
-            val catItem = fullCatalog[epc]
-            if (catItem != null) {
-                rowsByEpc[epc] = CleanJewelryRow(
+            val catalogItem = catalogByEpc[epc]
+            if (catalogItem != null) {
+                rowsMap[epc] = JewelryAuditRow(
                     epc = epc,
-                    title = catItem.title.ifBlank { "قطعة مجوهرات" },
-                    karat = catItem.karat.ifBlank { "—" },
-                    weight = catItem.weight,
-                    price = catItem.price,
+                    title = catalogItem.title.ifBlank { "قطعة مجوهرات" },
+                    karat = catalogItem.karat.ifBlank { "—" },
+                    weight = catalogItem.weight,
                     readCount = 1,
                     rssi = rssi,
-                    lastSeen = nowTime,
-                    status = CleanAuditStatus.MATCHED
+                    lastSeen = nowStr,
+                    status = AuditTagStatus.MATCHED
                 )
-                playFeedbackBeep(isKnown = true)
+                playBeep(known = true)
             } else {
-                rowsByEpc[epc] = CleanJewelryRow(
+                rowsMap[epc] = JewelryAuditRow(
                     epc = epc,
-                    title = if (_state.value.isArabic) "غير مسجل في السيرفر" else "Not in Server",
+                    title = "غير مسجل في السيرفر",
                     karat = "—",
                     weight = 0.0,
-                    price = 0.0,
                     readCount = 1,
                     rssi = rssi,
-                    lastSeen = nowTime,
-                    status = CleanAuditStatus.UNCATALOGUED
+                    lastSeen = nowStr,
+                    status = AuditTagStatus.UNCATALOGUED
                 )
-                playFeedbackBeep(isKnown = false)
+                playBeep(known = false)
             }
         }
-        rebuildSnapshot()
+        refreshListAndStats()
     }
 
-    private fun playFeedbackBeep(isKnown: Boolean) {
-        if (!_state.value.soundEnabled) return
+    private fun playBeep(known: Boolean) {
+        if (!uiState.value.soundEnabled) return
         runCatching {
-            val fb = if (isKnown) SoundManager.FeedbackType.KNOWN_ITEM else SoundManager.FeedbackType.NEW_ITEM
-            soundManager?.playBeep(fb)
+            val type = if (known) SoundManager.FeedbackType.KNOWN_ITEM else SoundManager.FeedbackType.NEW_ITEM
+            soundManager?.playBeep(type)
         }
     }
 
-    private fun resetAuditSession() {
-        if (isScanningFlag) stopScanning()
-        accumulatedMs = 0L
-        scanStartElapsedMs = 0L
-        secondReadsCounter = 0
-        recentDebounceMs.clear()
-        seedRowsFromCatalog()
-        _state.value = _state.value.copy(
+    private fun resetSession() {
+        if (scanningActive) stopScanning()
+        elapsedAccumulatedMs = 0L
+        sessionStartMs = 0L
+        readsThisSecond = 0
+        lastReadMsMap.clear()
+        rebuildMissingRows()
+        uiState.value = uiState.value.copy(
             elapsedSeconds = 0L,
             readsPerSecond = 0,
-            statusBanner = if (_state.value.isArabic) "تم تصفير الجلسة لبدء جرد جديد" else "Session reset for fresh audit",
-            isErrorBanner = false
+            messageText = "تم تصفير الجلسة بنجاح",
+            isMessageError = false
         )
-        rebuildSnapshot()
+        refreshListAndStats()
     }
 
-    private fun seedRowsFromCatalog() {
-        rowsByEpc.clear()
-        for ((epc, item) in fullCatalog) {
-            rowsByEpc[epc] = CleanJewelryRow(
+    private fun rebuildMissingRows() {
+        rowsMap.clear()
+        for ((epc, item) in catalogByEpc) {
+            rowsMap[epc] = JewelryAuditRow(
                 epc = epc,
                 title = item.title.ifBlank { "قطعة مجوهرات" },
                 karat = item.karat.ifBlank { "—" },
                 weight = item.weight,
-                price = item.price,
                 readCount = 0,
                 rssi = -100,
                 lastSeen = "",
-                status = CleanAuditStatus.MISSING
+                status = AuditTagStatus.MISSING
             )
         }
     }
 
-    private fun fetchBranchCatalog(force: Boolean) {
+    private fun loadCatalog(force: Boolean) {
         val api = apiClient ?: return
-        if (_state.value.isLoadingCatalog) return
-        if (!force && fullCatalog.isNotEmpty()) {
-            rebuildSnapshot()
+        if (uiState.value.isLoadingCatalog) return
+        if (!force && catalogByEpc.isNotEmpty()) {
+            refreshListAndStats()
             return
         }
 
-        val branchId = _state.value.branchId
-        _state.value = _state.value.copy(isLoadingCatalog = true)
+        val branchId = uiState.value.branchId
+        uiState.value = uiState.value.copy(isLoadingCatalog = true)
 
         kotlinx.coroutines.MainScope().launch(Dispatchers.IO) {
             val loaded = LinkedHashMap<String, InventoryItem>()
             runCatching {
                 val resp = api.getBranchItemsListWithLongTimeout(branchId)
-                val root = resp?.data
-                val arr = extractArray(root)
+                val arr = extractItemsArray(resp?.data)
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
                         val obj = arr.optJSONObject(i) ?: continue
-                        val st = obj.optString("vault_status", obj.optString("status", "in_stock"))
+                        val status = obj.optString("vault_status", obj.optString("status", "in_stock"))
                             .lowercase(Locale.US)
-                        if (st in setOf("sold", "returned", "deleted", "transferred", "melted", "scrap")) continue
+                        if (status in setOf("sold", "returned", "deleted", "transferred", "melted", "scrap")) {
+                            continue
+                        }
 
                         val rawEpc = listOf("rfid_epc", "epc", "tag_epc", "uid", "rfid")
-                            .firstNotNullOfOrNull { k -> obj.optString(k, "").trim().takeIf { it.isNotEmpty() && it != "null" } }
+                            .firstNotNullOfOrNull { key ->
+                                obj.optString(key, "").trim().takeIf { it.isNotEmpty() && it != "null" }
+                            }
                             .orEmpty()
-                        val normEpc = InventoryItem.normalizeEpc(rawEpc)
-                        if (normEpc.isEmpty()) continue
+                        val epc = InventoryItem.normalizeEpc(rawEpc)
+                        if (epc.isEmpty()) continue
 
                         val title = listOf("item_title", "title", "name", "item_name")
-                            .firstNotNullOfOrNull { k -> obj.optString(k, "").trim().takeIf { it.isNotEmpty() && it != "null" } }
+                            .firstNotNullOfOrNull { key ->
+                                obj.optString(key, "").trim().takeIf { it.isNotEmpty() && it != "null" }
+                            }
                             ?: "قطعة مجوهرات"
                         val karat = listOf("gold_karat", "karat", "purity_code", "purity")
-                            .firstNotNullOfOrNull { k -> obj.optString(k, "").trim().takeIf { it.isNotEmpty() && it != "null" } }
+                            .firstNotNullOfOrNull { key ->
+                                obj.optString(key, "").trim().takeIf { it.isNotEmpty() && it != "null" }
+                            }
                             ?: "—"
                         val weight = listOf("net_weight_grams", "gross_weight_grams", "weight_grams", "weight")
-                            .firstNotNullOfOrNull { k -> obj.optDouble(k, 0.0).takeIf { !it.isNaN() && it > 0.0 } }
-                            ?: 0.0
-                        val price = listOf("retail_price_usd", "selling_price", "price_usd", "price")
-                            .firstNotNullOfOrNull { k -> obj.optDouble(k, 0.0).takeIf { !it.isNaN() && it > 0.0 } }
+                            .firstNotNullOfOrNull { key ->
+                                obj.optDouble(key, 0.0).takeIf { !it.isNaN() && it > 0.0 }
+                            }
                             ?: 0.0
 
-                        loaded[normEpc] = InventoryItem(normEpc, "", "", title, karat).apply {
+                        loaded[epc] = InventoryItem(epc, "", "", title, karat).apply {
                             this.weight = weight
-                            this.price = price
                         }
                     }
                 }
@@ -587,170 +563,171 @@ class MiraInventoryFragment : Fragment() {
 
             withContext(Dispatchers.Main) {
                 if (loaded.isNotEmpty()) {
-                    fullCatalog.clear()
-                    fullCatalog.putAll(loaded)
-                    val scannedKeep = rowsByEpc.values.filter { it.status != CleanAuditStatus.MISSING }.associateBy { it.epc }
-                    seedRowsFromCatalog()
-                    for ((epc, scanned) in scannedKeep) {
-                        val cat = fullCatalog[epc]
-                        rowsByEpc[epc] = if (cat != null) {
-                            scanned.copy(
+                    val scannedSnapshot = rowsMap.values
+                        .filter { it.status != AuditTagStatus.MISSING }
+                        .associateBy { it.epc }
+
+                    catalogByEpc.clear()
+                    catalogByEpc.putAll(loaded)
+                    rebuildMissingRows()
+
+                    for ((epc, oldRow) in scannedSnapshot) {
+                        val cat = catalogByEpc[epc]
+                        rowsMap[epc] = if (cat != null) {
+                            oldRow.copy(
                                 title = cat.title,
                                 karat = cat.karat,
                                 weight = cat.weight,
-                                price = cat.price,
-                                status = CleanAuditStatus.MATCHED
+                                status = AuditTagStatus.MATCHED
                             )
                         } else {
-                            scanned.copy(status = CleanAuditStatus.UNCATALOGUED)
+                            oldRow.copy(status = AuditTagStatus.UNCATALOGUED)
                         }
                     }
                 }
-                _state.value = _state.value.copy(isLoadingCatalog = false)
-                rebuildSnapshot()
+                uiState.value = uiState.value.copy(isLoadingCatalog = false)
+                refreshListAndStats()
             }
         }
     }
 
-    private fun extractArray(root: JSONObject?): JSONArray? {
+    private fun extractItemsArray(root: JSONObject?): JSONArray? {
         if (root == null) return null
         for (k in listOf("items", "jewelry_items", "catalog", "expected_items", "data", "records")) {
             root.optJSONArray(k)?.let { return it }
         }
-        val sub = root.optJSONObject("data") ?: return null
+        val nested = root.optJSONObject("data") ?: return null
         for (k in listOf("items", "jewelry_items", "catalog", "expected_items", "records")) {
-            sub.optJSONArray(k)?.let { return it }
+            nested.optJSONArray(k)?.let { return it }
         }
         return null
     }
 
-    private fun rebuildSnapshot() {
-        val st = _state.value
+    private fun refreshListAndStats() {
+        val st = uiState.value
         val q = st.searchQuery.trim().lowercase(Locale.US)
         var matched = 0
         var uncat = 0
         var missing = 0
         var totalReads = 0
-        var scannedWeight = 0.0
+        var totalWeight = 0.0
 
-        val filtered = ArrayList<CleanJewelryRow>()
-        for (row in rowsByEpc.values) {
+        val filtered = ArrayList<JewelryAuditRow>()
+        for (row in rowsMap.values) {
             totalReads += row.readCount
             when (row.status) {
-                CleanAuditStatus.MATCHED -> {
+                AuditTagStatus.MATCHED -> {
                     matched++
-                    scannedWeight += row.weight
+                    totalWeight += row.weight
                 }
-                CleanAuditStatus.UNCATALOGUED -> uncat++
-                CleanAuditStatus.MISSING -> missing++
+                AuditTagStatus.UNCATALOGUED -> uncat++
+                AuditTagStatus.MISSING -> missing++
             }
 
-            val tabMatch = when (st.activeTab) {
-                CleanAuditTab.ALL -> row.status != CleanAuditStatus.MISSING
-                CleanAuditTab.MATCHED -> row.status == CleanAuditStatus.MATCHED
-                CleanAuditTab.UNCATALOGUED -> row.status == CleanAuditStatus.UNCATALOGUED
-                CleanAuditTab.MISSING -> row.status == CleanAuditStatus.MISSING
+            val tabOk = when (st.activeTab) {
+                AuditFilterTab.ALL -> row.status != AuditTagStatus.MISSING
+                AuditFilterTab.MATCHED -> row.status == AuditTagStatus.MATCHED
+                AuditFilterTab.UNCATALOGUED -> row.status == AuditTagStatus.UNCATALOGUED
+                AuditFilterTab.MISSING -> row.status == AuditTagStatus.MISSING
             }
-            val searchMatch = q.isEmpty() ||
+            val searchOk = q.isEmpty() ||
                 row.title.lowercase(Locale.US).contains(q) ||
                 row.epc.lowercase(Locale.US).contains(q) ||
                 row.karat.lowercase(Locale.US).contains(q)
 
-            if (tabMatch && searchMatch) {
+            if (tabOk && searchOk) {
                 filtered.add(row)
             }
         }
 
         filtered.sortWith(
-            compareBy<CleanJewelryRow> {
+            compareBy<JewelryAuditRow> {
                 when (it.status) {
-                    CleanAuditStatus.UNCATALOGUED -> 0
-                    CleanAuditStatus.MATCHED -> 1
-                    CleanAuditStatus.MISSING -> 2
+                    AuditTagStatus.UNCATALOGUED -> 0
+                    AuditTagStatus.MATCHED -> 1
+                    AuditTagStatus.MISSING -> 2
                 }
             }.thenByDescending { it.lastSeen }
         )
 
-        _state.value = st.copy(
-            expectedCount = fullCatalog.size,
+        uiState.value = st.copy(
+            expectedCount = catalogByEpc.size,
             matchedCount = matched,
             uncataloguedCount = uncat,
             missingCount = missing,
             totalTagReads = totalReads,
-            scannedWeightGrams = scannedWeight,
-            items = filtered
+            scannedWeightGrams = totalWeight,
+            rows = filtered
         )
     }
 }
 
-// ==================== الهوية البصرية وواجهة الشاشة ====================
+// ==================== الواجهة والهوية البصرية ====================
 
-private val MiraNavyBg = Color(0xFF0A101D)
-private val MiraCardBg = Color(0xFF10192B)
-private val MiraCardInner = Color(0xFF162238)
-private val MiraGold = Color(0xFFF5B942)
-private val MiraEmerald = Color(0xFF10B981)
-private val MiraAmber = Color(0xFFF59E0B)
-private val MiraRose = Color(0xFFF43F5E)
-private val MiraCyan = Color(0xFF22D3EE)
-private val MiraTextPrimary = Color(0xFFF8FAFC)
-private val MiraTextMuted = Color(0xFF94A3B8)
+private val BgNavy = Color(0xFF0A101D)
+private val CardNavy = Color(0xFF10192B)
+private val InnerNavy = Color(0xFF162238)
+private val AccentGold = Color(0xFFF5B942)
+private val AccentEmerald = Color(0xFF10B981)
+private val AccentAmber = Color(0xFFF59E0B)
+private val AccentRose = Color(0xFFF43F5E)
+private val AccentCyan = Color(0xFF22D3EE)
+private val TextLight = Color(0xFFF8FAFC)
+private val TextDim = Color(0xFF94A3B8)
 
-private val CairoFontFamily = FontFamily(
+private val CairoFont = FontFamily(
     Font(R.font.cairo_regular, FontWeight.Normal),
     Font(R.font.cairo_bold, FontWeight.Bold)
 )
 
 @Composable
-private fun MiraCleanJewelryAuditTheme(content: @Composable () -> Unit) {
+private fun MiraAuditTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = darkColorScheme(
-            primary = MiraGold,
-            secondary = MiraEmerald,
-            background = MiraNavyBg,
-            surface = MiraCardBg,
-            onPrimary = MiraNavyBg,
-            onBackground = MiraTextPrimary,
-            onSurface = MiraTextPrimary
+            primary = AccentGold,
+            secondary = AccentEmerald,
+            background = BgNavy,
+            surface = CardNavy,
+            onPrimary = BgNavy,
+            onBackground = TextLight,
+            onSurface = TextLight
         ),
         typography = Typography(
-            bodyLarge = LocalTextStyle.current.copy(fontFamily = CairoFontFamily),
-            bodyMedium = LocalTextStyle.current.copy(fontFamily = CairoFontFamily),
-            titleMedium = LocalTextStyle.current.copy(fontFamily = CairoFontFamily),
-            labelLarge = LocalTextStyle.current.copy(fontFamily = CairoFontFamily)
+            bodyLarge = LocalTextStyle.current.copy(fontFamily = CairoFont),
+            bodyMedium = LocalTextStyle.current.copy(fontFamily = CairoFont),
+            titleMedium = LocalTextStyle.current.copy(fontFamily = CairoFont),
+            labelLarge = LocalTextStyle.current.copy(fontFamily = CairoFont)
         ),
         content = content
     )
 }
 
 @Composable
-private fun CleanJewelryAuditScreen(
-    state: CleanAuditUiState,
+private fun SimpleStrongAuditView(
+    state: JewelryAuditUiState,
     onToggleScan: () -> Unit,
-    onResetSession: () -> Unit,
-    onReloadCatalog: () -> Unit,
-    onTabSelected: (CleanAuditTab) -> Unit,
-    onSearchChanged: (String) -> Unit,
-    onPowerChanged: (Float) -> Unit,
-    onToggleDuplicates: (Boolean) -> Unit,
-    onToggleSound: (Boolean) -> Unit,
-    onSelectReadMode: (String) -> Unit,
-    onDismissBanner: () -> Unit
+    onReset: () -> Unit,
+    onRefreshCatalog: () -> Unit,
+    onTabChange: (AuditFilterTab) -> Unit,
+    onSearchChange: (String) -> Unit,
+    onPowerChange: (Float) -> Unit,
+    onDuplicatesChange: (Boolean) -> Unit,
+    onSoundChange: (Boolean) -> Unit,
+    onClearMessage: () -> Unit
 ) {
-    var showSettingsSheet by remember { mutableStateOf(false) }
+    var showOptionsDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MiraNavyBg)
+            .background(BgNavy)
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // الترويسة العلوية وهوية الفرع وحالة الاتصال
         Surface(
-            color = MiraCardBg,
+            color = CardNavy,
             shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, MiraGold.copy(alpha = 0.35f)),
+            border = BorderStroke(1.dp, AccentGold.copy(alpha = 0.35f)),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -761,26 +738,26 @@ private fun CleanJewelryAuditScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (state.isArabic) "جرد الذهب الذكي • MIRA ID™" else "Smart Gold Audit • MIRA ID™",
-                            color = MiraTextPrimary,
+                            text = "جرد الذهب الذكي • MIRA ID™",
+                            color = TextLight,
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 15.sp,
-                            fontFamily = CairoFontFamily
+                            fontFamily = CairoFont
                         )
                         Text(
-                            text = "${state.branchName} • ${if (state.isScanning) "نشط" else "جاهز"}",
-                            color = if (state.isScanning) MiraEmerald else MiraGold,
+                            text = "${state.branchName} • ${if (state.isScanning) "جاري المسح..." else "جاهز"}",
+                            color = if (state.isScanning) AccentEmerald else AccentGold,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            fontFamily = CairoFontFamily
+                            fontFamily = CairoFont
                         )
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Surface(
-                            color = if (state.isReaderConnected) MiraEmerald.copy(alpha = 0.16f) else MiraRose.copy(alpha = 0.16f),
+                            color = if (state.isConnected) AccentEmerald.copy(alpha = 0.16f) else AccentRose.copy(alpha = 0.16f),
                             shape = RoundedCornerShape(20.dp),
-                            border = BorderStroke(1.dp, if (state.isReaderConnected) MiraEmerald else MiraRose)
+                            border = BorderStroke(1.dp, if (state.isConnected) AccentEmerald else AccentRose)
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -791,61 +768,49 @@ private fun CleanJewelryAuditScreen(
                                     modifier = Modifier
                                         .size(7.dp)
                                         .clip(CircleShape)
-                                        .background(if (state.isReaderConnected) MiraEmerald else MiraRose)
+                                        .background(if (state.isConnected) AccentEmerald else AccentRose)
                                 )
                                 Text(
-                                    text = if (state.isReaderConnected) "متصل" else "غير متصل",
-                                    color = if (state.isReaderConnected) MiraEmerald else MiraRose,
+                                    text = if (state.isConnected) "متصل" else "غير متصل",
+                                    color = if (state.isConnected) AccentEmerald else AccentRose,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
-                                    fontFamily = CairoFontFamily
+                                    fontFamily = CairoFont
                                 )
                             }
                         }
 
-                        IconButton(onClick = onReloadCatalog, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null, tint = MiraCyan)
+                        IconButton(onClick = onRefreshCatalog, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, tint = AccentCyan)
                         }
-                        IconButton(onClick = { showSettingsSheet = true }, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Rounded.Tune, contentDescription = null, tint = MiraGold)
+                        IconButton(onClick = { showOptionsDialog = true }, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.Rounded.Tune, contentDescription = null, tint = AccentGold)
                         }
                     }
                 }
 
-                // شريط القدرة dBm وأوضاع القراءة
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "dbm ${state.powerDbm.toInt()}",
-                        color = MiraGold,
+                        text = "${state.powerDbm.toInt()} dBm",
+                        color = AccentGold,
                         fontWeight = FontWeight.ExtraBold,
                         fontSize = 12.sp
                     )
                     Slider(
                         value = state.powerDbm,
-                        onValueChange = onPowerChanged,
+                        onValueChange = onPowerChange,
                         valueRange = 5f..30f,
                         colors = SliderDefaults.colors(
-                            thumbColor = MiraGold,
-                            activeTrackColor = MiraGold
+                            thumbColor = AccentGold,
+                            activeTrackColor = AccentGold
                         ),
                         modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        listOf("EPC", "EPC+TID").forEach { mode ->
-                            FilterChip(
-                                selected = state.readMode == mode,
-                                onClick = { onSelectReadMode(mode) },
-                                label = { Text(mode, fontSize = 10.sp, fontWeight = FontWeight.Bold) }
-                            )
-                        }
-                    }
                 }
 
-                // أزرار التحكم الرئيسية: بدء/إيقاف - تصفير - إعدادات
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -854,7 +819,7 @@ private fun CleanJewelryAuditScreen(
                         onClick = onToggleScan,
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (state.isScanning) MiraRose else MiraEmerald,
+                            containerColor = if (state.isScanning) AccentRose else AccentEmerald,
                             contentColor = Color.White
                         ),
                         modifier = Modifier.weight(1.4f).height(44.dp)
@@ -866,68 +831,56 @@ private fun CleanJewelryAuditScreen(
                         )
                         Spacer(Modifier.width(4.dp))
                         Text(
-                            text = if (state.isScanning) "إيقاف" else "مسح",
+                            text = if (state.isScanning) "إيقاف" else "بدء المسح",
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 13.sp,
-                            fontFamily = CairoFontFamily
+                            fontFamily = CairoFont
                         )
                     }
 
                     OutlinedButton(
-                        onClick = onResetSession,
+                        onClick = onReset,
                         shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, MiraGold.copy(alpha = 0.6f)),
+                        border = BorderStroke(1.dp, AccentGold.copy(alpha = 0.6f)),
                         modifier = Modifier.weight(1f).height(44.dp)
                     ) {
-                        Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = MiraGold, modifier = Modifier.size(17.dp))
+                        Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = AccentGold, modifier = Modifier.size(17.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("تصفير", color = MiraGold, fontWeight = FontWeight.Bold, fontSize = 12.sp, fontFamily = CairoFontFamily)
-                    }
-
-                    OutlinedButton(
-                        onClick = { showSettingsSheet = true },
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, MiraCyan.copy(alpha = 0.6f)),
-                        modifier = Modifier.weight(1f).height(44.dp)
-                    ) {
-                        Icon(Icons.Rounded.Settings, contentDescription = null, tint = MiraCyan, modifier = Modifier.size(17.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("إعداد", color = MiraCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp, fontFamily = CairoFontFamily)
+                        Text("تصفير", color = AccentGold, fontWeight = FontWeight.Bold, fontSize = 12.sp, fontFamily = CairoFont)
                     }
                 }
 
-                // شريط المؤشرات المباشرة (السرعة، الوقت، الوزن، المطابق، الإجمالي)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .background(MiraCardInner)
+                        .background(InnerNavy)
                         .padding(horizontal = 10.dp, vertical = 7.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "${state.elapsedSeconds}s • ${state.readsPerSecond} tags/s",
-                        color = MiraCyan,
+                        color = AccentCyan,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
                         text = "الوزن: ${String.format(Locale.US, "%.2f", state.scannedWeightGrams)}g",
-                        color = MiraGold,
+                        color = AccentGold,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        fontFamily = CairoFontFamily
+                        fontFamily = CairoFont
                     )
                     Text(
                         text = "${state.matchedCount}/${state.expectedCount} MATCH",
-                        color = MiraEmerald,
+                        color = AccentEmerald,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.ExtraBold
                     )
                     Text(
                         text = "${state.totalTagReads} TAG",
-                        color = MiraTextPrimary,
+                        color = TextLight,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.ExtraBold
                     )
@@ -935,12 +888,11 @@ private fun CleanJewelryAuditScreen(
             }
         }
 
-        // رسالة الحالة أو التنبيه إن وُجدت
-        state.statusBanner?.let { banner ->
+        state.messageText?.let { msg ->
             Surface(
-                color = if (state.isErrorBanner) MiraRose.copy(alpha = 0.16f) else MiraEmerald.copy(alpha = 0.16f),
+                color = if (state.isMessageError) AccentRose.copy(alpha = 0.16f) else AccentEmerald.copy(alpha = 0.16f),
                 shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, if (state.isErrorBanner) MiraRose else MiraEmerald),
+                border = BorderStroke(1.dp, if (state.isMessageError) AccentRose else AccentEmerald),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -949,95 +901,93 @@ private fun CleanJewelryAuditScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = banner,
-                        color = if (state.isErrorBanner) MiraRose else MiraEmerald,
+                        text = msg,
+                        color = if (state.isMessageError) AccentRose else AccentEmerald,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
-                        fontFamily = CairoFontFamily,
+                        fontFamily = CairoFont,
                         modifier = Modifier.weight(1f)
                     )
-                    IconButton(onClick = onDismissBanner, modifier = Modifier.size(24.dp)) {
-                        Icon(Icons.Rounded.Close, contentDescription = null, tint = MiraTextMuted)
+                    IconButton(onClick = onClearMessage, modifier = Modifier.size(24.dp)) {
+                        Icon(Icons.Rounded.Close, contentDescription = null, tint = TextDim)
                     }
                 }
             }
         }
 
-        // تبويبات الفلترة وحقل البحث
         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             item {
                 FilterChip(
-                    selected = state.activeTab == CleanAuditTab.ALL,
-                    onClick = { onTabSelected(CleanAuditTab.ALL) },
-                    label = { Text("الممسوح (${state.matchedCount + state.uncataloguedCount})", fontSize = 11.sp, fontFamily = CairoFontFamily) }
+                    selected = state.activeTab == AuditFilterTab.ALL,
+                    onClick = { onTabChange(AuditFilterTab.ALL) },
+                    label = { Text("الممسوح (${state.matchedCount + state.uncataloguedCount})", fontSize = 11.sp, fontFamily = CairoFont) }
                 )
             }
             item {
                 FilterChip(
-                    selected = state.activeTab == CleanAuditTab.MATCHED,
-                    onClick = { onTabSelected(CleanAuditTab.MATCHED) },
-                    label = { Text("مطابق (${state.matchedCount})", fontSize = 11.sp, fontFamily = CairoFontFamily) }
+                    selected = state.activeTab == AuditFilterTab.MATCHED,
+                    onClick = { onTabChange(AuditFilterTab.MATCHED) },
+                    label = { Text("مطابق (${state.matchedCount})", fontSize = 11.sp, fontFamily = CairoFont) }
                 )
             }
             item {
                 FilterChip(
-                    selected = state.activeTab == CleanAuditTab.UNCATALOGUED,
-                    onClick = { onTabSelected(CleanAuditTab.UNCATALOGUED) },
-                    label = { Text("غير مسجل (${state.uncataloguedCount})", fontSize = 11.sp, fontFamily = CairoFontFamily) }
+                    selected = state.activeTab == AuditFilterTab.UNCATALOGUED,
+                    onClick = { onTabChange(AuditFilterTab.UNCATALOGUED) },
+                    label = { Text("غير مسجل (${state.uncataloguedCount})", fontSize = 11.sp, fontFamily = CairoFont) }
                 )
             }
             item {
                 FilterChip(
-                    selected = state.activeTab == CleanAuditTab.MISSING,
-                    onClick = { onTabSelected(CleanAuditTab.MISSING) },
-                    label = { Text("مفقود (${state.missingCount})", fontSize = 11.sp, fontFamily = CairoFontFamily) }
+                    selected = state.activeTab == AuditFilterTab.MISSING,
+                    onClick = { onTabChange(AuditFilterTab.MISSING) },
+                    label = { Text("مفقود (${state.missingCount})", fontSize = 11.sp, fontFamily = CairoFont) }
                 )
             }
         }
 
         OutlinedTextField(
             value = state.searchQuery,
-            onValueChange = onSearchChanged,
+            onValueChange = onSearchChange,
             singleLine = true,
             shape = RoundedCornerShape(12.dp),
             placeholder = {
                 Text(
-                    text = "بحث باسم القطعة أو العيار أو EPC...",
-                    color = MiraTextMuted,
+                    text = "بحث بالاسم أو العيار أو EPC...",
+                    color = TextDim,
                     fontSize = 12.sp,
-                    fontFamily = CairoFontFamily
+                    fontFamily = CairoFont
                 )
             },
-            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = MiraGold) },
+            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = AccentGold) },
             colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = MiraGold,
-                unfocusedBorderColor = MiraCardInner,
-                focusedTextColor = MiraTextPrimary,
-                unfocusedTextColor = MiraTextPrimary
+                focusedBorderColor = AccentGold,
+                unfocusedBorderColor = InnerNavy,
+                focusedTextColor = TextLight,
+                unfocusedTextColor = TextLight
             ),
             modifier = Modifier.fillMaxWidth()
         )
 
-        // قائمة القطع الممسوحة والمطابقة
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(bottom = 16.dp)
         ) {
-            items(state.items, key = { it.epc }) { row ->
+            items(state.rows, key = { it.epc }) { row ->
                 val accent = when (row.status) {
-                    CleanAuditStatus.MATCHED -> MiraEmerald
-                    CleanAuditStatus.UNCATALOGUED -> MiraAmber
-                    CleanAuditStatus.MISSING -> MiraRose
+                    AuditTagStatus.MATCHED -> AccentEmerald
+                    AuditTagStatus.UNCATALOGUED -> AccentAmber
+                    AuditTagStatus.MISSING -> AccentRose
                 }
-                val badgeText = when (row.status) {
-                    CleanAuditStatus.MATCHED -> "مطابق ✓"
-                    CleanAuditStatus.UNCATALOGUED -> "غير مسجل في السيرفر"
-                    CleanAuditStatus.MISSING -> "مفقود"
+                val badge = when (row.status) {
+                    AuditTagStatus.MATCHED -> "مطابق ✓"
+                    AuditTagStatus.UNCATALOGUED -> "غير مسجل في السيرفر"
+                    AuditTagStatus.MISSING -> "مفقود"
                 }
 
                 Surface(
-                    color = MiraCardBg,
+                    color = CardNavy,
                     shape = RoundedCornerShape(14.dp),
                     border = BorderStroke(1.2.dp, accent.copy(alpha = 0.75f)),
                     modifier = Modifier.fillMaxWidth()
@@ -1050,10 +1000,10 @@ private fun CleanJewelryAuditScreen(
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
                                 text = row.title,
-                                color = MiraTextPrimary,
+                                color = TextLight,
                                 fontWeight = FontWeight.ExtraBold,
                                 fontSize = 13.sp,
-                                fontFamily = CairoFontFamily,
+                                fontFamily = CairoFont,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -1068,9 +1018,9 @@ private fun CleanJewelryAuditScreen(
                             if (row.lastSeen.isNotBlank()) {
                                 Text(
                                     text = "آخر قراءة: ${row.lastSeen} • ${row.rssi} dBm",
-                                    color = MiraTextMuted,
+                                    color = TextDim,
                                     fontSize = 10.sp,
-                                    fontFamily = CairoFontFamily
+                                    fontFamily = CairoFont
                                 )
                             }
                         }
@@ -1083,17 +1033,17 @@ private fun CleanJewelryAuditScreen(
                                 shape = RoundedCornerShape(8.dp)
                             ) {
                                 Text(
-                                    text = badgeText,
+                                    text = badge,
                                     color = accent,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.ExtraBold,
-                                    fontFamily = CairoFontFamily,
+                                    fontFamily = CairoFont,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                 )
                             }
                             Text(
                                 text = "x${row.readCount}",
-                                color = MiraGold,
+                                color = AccentGold,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
@@ -1104,12 +1054,12 @@ private fun CleanJewelryAuditScreen(
         }
     }
 
-    if (showSettingsSheet) {
+    if (showOptionsDialog) {
         AlertDialog(
-            onDismissRequest = { showSettingsSheet = false },
-            containerColor = MiraCardBg,
+            onDismissRequest = { showOptionsDialog = false },
+            containerColor = CardNavy,
             title = {
-                Text("إعدادات الجرد السريع", color = MiraGold, fontWeight = FontWeight.Bold, fontFamily = CairoFontFamily)
+                Text("إعدادات الجرد", color = AccentGold, fontWeight = FontWeight.Bold, fontFamily = CairoFont)
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1118,25 +1068,25 @@ private fun CleanJewelryAuditScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("احتساب قراءات التكرار", color = MiraTextPrimary, fontSize = 12.sp, fontFamily = CairoFontFamily)
-                        Switch(checked = state.allowDuplicates, onCheckedChange = onToggleDuplicates)
+                        Text("احتساب قراءات التكرار", color = TextLight, fontSize = 12.sp, fontFamily = CairoFont)
+                        Switch(checked = state.allowDuplicates, onCheckedChange = onDuplicatesChange)
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("صوت التنبيه", color = MiraTextPrimary, fontSize = 12.sp, fontFamily = CairoFontFamily)
-                        Switch(checked = state.soundEnabled, onCheckedChange = onToggleSound)
+                        Text("صوت التنبيه", color = TextLight, fontSize = 12.sp, fontFamily = CairoFont)
+                        Switch(checked = state.soundEnabled, onCheckedChange = onSoundChange)
                     }
                 }
             },
             confirmButton = {
                 Button(
-                    onClick = { showSettingsSheet = false },
-                    colors = ButtonDefaults.buttonColors(containerColor = MiraGold, contentColor = MiraNavyBg)
+                    onClick = { showOptionsDialog = false },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentGold, contentColor = BgNavy)
                 ) {
-                    Text("تم", fontWeight = FontWeight.Bold, fontFamily = CairoFontFamily)
+                    Text("تم", fontWeight = FontWeight.Bold, fontFamily = CairoFont)
                 }
             }
         )
