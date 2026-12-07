@@ -1,5 +1,7 @@
 package com.example.uhf.fragment
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
@@ -24,8 +26,11 @@ import android.print.PrintManager
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,14 +44,20 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FactCheck
+import androidx.compose.material.icons.rounded.NewReleases
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.Radar
@@ -55,12 +66,17 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -71,6 +87,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,7 +96,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -87,6 +107,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.fragment.app.Fragment
 import com.example.uhf.R
 import com.example.uhf.activity.BaseTabFragmentActivity
@@ -126,11 +147,15 @@ enum class AuditTagStatus {
     MISSING
 }
 
-enum class AuditFilterTab {
+enum class AuditMainTab {
+    SCANNED,
+    REMAINING
+}
+
+enum class AuditScanStatusFilter {
     ALL,
     MATCHED,
-    UNCATALOGUED,
-    MISSING
+    UNCATALOGUED
 }
 
 enum class AuditScanMode(val labelAr: String) {
@@ -215,12 +240,14 @@ data class JewelryAuditUiState(
     val allowDuplicates: Boolean = true,
     val soundEnabled: Boolean = true,
     val vibrationEnabled: Boolean = true,
-    val activeTab: AuditFilterTab = AuditFilterTab.ALL,
+    val activeMainTab: AuditMainTab = AuditMainTab.SCANNED,
+    val scanStatusFilter: AuditScanStatusFilter = AuditScanStatusFilter.ALL,
     val searchQuery: String = "",
     val expectedCount: Int = 0,
     val matchedCount: Int = 0,
     val uncataloguedCount: Int = 0,
     val missingCount: Int = 0,
+    val matchPct: Int = 0,
     val totalTagReads: Int = 0,
     val scannedWeightGrams: Double = 0.0,
     val expectedWeightGrams: Double = 0.0,
@@ -228,7 +255,9 @@ data class JewelryAuditUiState(
     val elapsedSeconds: Long = 0L,
     val messageText: String? = null,
     val isMessageError: Boolean = false,
-    val rows: List<JewelryAuditRow> = emptyList()
+    val latestScannedRow: JewelryAuditRow? = null,
+    val rows: List<JewelryAuditRow> = emptyList(),
+    val remainingRows: List<JewelryAuditRow> = emptyList()
 )
 
 class MiraInventoryFragment : Fragment() {
@@ -243,8 +272,8 @@ class MiraInventoryFragment : Fragment() {
         private const val KEY_SOUND = "audit_sound_enabled"
         private const val KEY_VIBRATE = "audit_vibration_enabled"
         private const val KEY_SAVED_SESSIONS = "saved_audit_sessions_v1"
-        private const val UI_REFRESH_INTERVAL_MS = 60L
-        private const val AUDIO_THROTTLE_MS = 180L
+        private const val UI_LIST_REFRESH_MS = 90L
+        private const val AUDIO_MIN_GAP_MS = 65L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -258,7 +287,6 @@ class MiraInventoryFragment : Fragment() {
     private val rowsMap = ConcurrentHashMap<String, JewelryAuditRow>()
     private val diagnosticsMap = ConcurrentHashMap<String, TagReadDiagnostic>()
     private val seenInSessionSet = ConcurrentHashMap.newKeySet<String>()
-    private val lastAudioMsMap = ConcurrentHashMap<String, Long>()
 
     private val uiState = mutableStateOf(JewelryAuditUiState())
 
@@ -267,7 +295,7 @@ class MiraInventoryFragment : Fragment() {
     // ═══════════════════════════════════════════════════════════════════════
     private val isAuditScanning = AtomicBoolean(false)
     private val isHardwareInventoryRunning = AtomicBoolean(false)
-    private val uiRefreshPending = AtomicBoolean(false)
+    private val listRefreshPending = AtomicBoolean(false)
     private val hardwareLock = Any()
 
     @Volatile
@@ -277,7 +305,9 @@ class MiraInventoryFragment : Fragment() {
     private var sessionStartMs = 0L
     private var elapsedAccumulatedMs = 0L
     private var readsThisSecond = 0
-    private var lastUiRefreshMs = 0L
+    private var lastListRefreshMs = 0L
+    private var lastAudioTriggerMs = 0L
+    private var latestRowSnapshot: JewelryAuditRow? = null
 
     private var apiClient: MiraApiClient? = null
     private var branchesManager: MiraBranchesManager? = null
@@ -287,10 +317,10 @@ class MiraInventoryFragment : Fragment() {
     private val soundPoolIds = HashMap<AuditSoundEvent, Int>()
     private var toneGenerator: ToneGenerator? = null
 
-    private val throttledUiRunnable = Runnable {
-        uiRefreshPending.set(false)
+    private val throttledListRunnable = Runnable {
+        listRefreshPending.set(false)
         if (!isAdded || activity?.isFinishing == true || view == null) return@Runnable
-        lastUiRefreshMs = SystemClock.elapsedRealtime()
+        lastListRefreshMs = SystemClock.elapsedRealtime()
         refreshListAndStats()
     }
 
@@ -325,23 +355,23 @@ class MiraInventoryFragment : Fragment() {
         }
     }
 
-    private fun scheduleUiRefresh(immediate: Boolean = false) {
+    private fun scheduleListRefresh(immediate: Boolean = false) {
         if (immediate || !isAuditScanning.get()) {
-            mainHandler.removeCallbacks(throttledUiRunnable)
-            uiRefreshPending.set(false)
-            lastUiRefreshMs = SystemClock.elapsedRealtime()
+            mainHandler.removeCallbacks(throttledListRunnable)
+            listRefreshPending.set(false)
+            lastListRefreshMs = SystemClock.elapsedRealtime()
             refreshListAndStats()
             return
         }
         val now = SystemClock.elapsedRealtime()
-        val elapsedSinceLast = now - lastUiRefreshMs
-        if (elapsedSinceLast >= UI_REFRESH_INTERVAL_MS) {
-            mainHandler.removeCallbacks(throttledUiRunnable)
-            uiRefreshPending.set(false)
-            lastUiRefreshMs = now
+        val elapsed = now - lastListRefreshMs
+        if (elapsed >= UI_LIST_REFRESH_MS) {
+            mainHandler.removeCallbacks(throttledListRunnable)
+            listRefreshPending.set(false)
+            lastListRefreshMs = now
             refreshListAndStats()
-        } else if (uiRefreshPending.compareAndSet(false, true)) {
-            mainHandler.postDelayed(throttledUiRunnable, UI_REFRESH_INTERVAL_MS - elapsedSinceLast)
+        } else if (listRefreshPending.compareAndSet(false, true)) {
+            mainHandler.postDelayed(throttledListRunnable, UI_LIST_REFRESH_MS - elapsed)
         }
     }
 
@@ -359,7 +389,7 @@ class MiraInventoryFragment : Fragment() {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
                 MiraJewelryTheme {
-                    SimpleStrongAuditView(
+                    JewelrySmartAuditScreen(
                         state = uiState.value,
                         onToggleScan = {
                             if (isAuditScanning.get()) stopScanning() else startScanning()
@@ -371,13 +401,17 @@ class MiraInventoryFragment : Fragment() {
                         onPrintReport = { printOfficialAuditReport() },
                         onShareReport = { shareAuditSummary() },
                         onLocateItem = { epc -> openLocatorForEpc(epc) },
-                        onTabChange = { tab ->
-                            uiState.value = uiState.value.copy(activeTab = tab)
-                            scheduleUiRefresh(immediate = true)
+                        onMainTabChange = { tab ->
+                            uiState.value = uiState.value.copy(activeMainTab = tab)
+                            scheduleListRefresh(immediate = true)
+                        },
+                        onScanStatusFilterChange = { filter ->
+                            uiState.value = uiState.value.copy(scanStatusFilter = filter)
+                            scheduleListRefresh(immediate = true)
                         },
                         onSearchChange = { query ->
                             uiState.value = uiState.value.copy(searchQuery = query)
-                            scheduleUiRefresh(immediate = true)
+                            scheduleListRefresh(immediate = true)
                         },
                         onPowerChange = { dbm ->
                             updateReaderSettings(powerDbm = dbm)
@@ -420,16 +454,16 @@ class MiraInventoryFragment : Fragment() {
     override fun onPause() {
         super.onPause()
         mainHandler.removeCallbacks(statsTicker)
-        mainHandler.removeCallbacks(throttledUiRunnable)
-        uiRefreshPending.set(false)
+        mainHandler.removeCallbacks(throttledListRunnable)
+        listRefreshPending.set(false)
         if (isAuditScanning.get()) stopScanning()
     }
 
     override fun onDestroyView() {
         super.onDestroyView()
         mainHandler.removeCallbacks(statsTicker)
-        mainHandler.removeCallbacks(throttledUiRunnable)
-        uiRefreshPending.set(false)
+        mainHandler.removeCallbacks(throttledListRunnable)
+        listRefreshPending.set(false)
         stopScanning()
         shutdownAuditExecutor()
         releaseAudioEngine()
@@ -468,7 +502,7 @@ class MiraInventoryFragment : Fragment() {
         }
 
         seenInSessionSet.clear()
-        lastAudioMsMap.clear()
+        lastAudioTriggerMs = 0L
         isAuditScanning.set(true)
         sessionStartMs = SystemClock.elapsedRealtime()
         readsThisSecond = 0
@@ -488,8 +522,8 @@ class MiraInventoryFragment : Fragment() {
 
     fun stopScanning() {
         val wasActive = isAuditScanning.getAndSet(false) || uiState.value.isScanning
-        mainHandler.removeCallbacks(throttledUiRunnable)
-        uiRefreshPending.set(false)
+        mainHandler.removeCallbacks(throttledListRunnable)
+        listRefreshPending.set(false)
         synchronized(hardwareLock) {
             if (isHardwareInventoryRunning.getAndSet(false)) {
                 runCatching { standaloneUartReader?.stopInventory() }
@@ -590,7 +624,7 @@ class MiraInventoryFragment : Fragment() {
                 val gen2 = hw.getGen2()
                 if (gen2 != null) {
                     gen2.querySession = 0
-                    gen2.queryTarget = if (st.allowDuplicates) 0 else gen2.queryTarget
+                    gen2.queryTarget = 0
                     gen2.startQ = 4
                     gen2.minQ = 0
                     gen2.maxQ = 15
@@ -813,11 +847,15 @@ class MiraInventoryFragment : Fragment() {
                             seenInSessionSet.add(epc)
                         }
                     }
+                    latestRowSnapshot = rowsMap.values
+                        .filter { it.status != AuditTagStatus.MISSING }
+                        .maxByOrNull { it.lastSeenMs }
                     uiState.value = uiState.value.copy(
                         sessionCode = requestedCode,
                         sessionOpenedAt = obj.optString("opened_at", ""),
                         isSessionClosed = obj.optString("status") == "CLOSED",
                         closedAt = obj.optString("closed_at", "").takeIf { it.isNotBlank() },
+                        latestScannedRow = latestRowSnapshot,
                         messageText = "تم تحميل الجلسة ($requestedCode)",
                         isMessageError = false
                     )
@@ -846,8 +884,9 @@ class MiraInventoryFragment : Fragment() {
         elapsedAccumulatedMs = 0L
         sessionStartMs = 0L
         readsThisSecond = 0
+        lastAudioTriggerMs = 0L
+        latestRowSnapshot = null
         seenInSessionSet.clear()
-        lastAudioMsMap.clear()
         diagnosticsMap.clear()
         rebuildMissingRows()
         uiState.value = uiState.value.copy(
@@ -857,6 +896,7 @@ class MiraInventoryFragment : Fragment() {
             closedAt = null,
             elapsedSeconds = 0L,
             readsPerSecond = 0,
+            latestScannedRow = null,
             messageText = "تم فتح جلسة جرد جديدة ($newCode)",
             isMessageError = false
         )
@@ -1168,6 +1208,18 @@ class MiraInventoryFragment : Fragment() {
         }
     }
 
+    private fun copyTextToClipboard(label: String, value: String) {
+        val ctx = context ?: return
+        runCatching {
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText(label, value))
+            uiState.value = uiState.value.copy(
+                messageText = "تم نسخ الرمز: $value",
+                isMessageError = false
+            )
+        }
+    }
+
     private fun openLocatorForEpc(epc: String) {
         if (!isAdded || epc.isBlank()) return
         if (isAuditScanning.get()) stopScanning()
@@ -1225,7 +1277,6 @@ class MiraInventoryFragment : Fragment() {
     ) {
         val prevPower = uiState.value.powerDbm.toInt()
         val prevReadMode = uiState.value.readMode
-        val prevAllowDup = uiState.value.allowDuplicates
         val safePower = powerDbm.coerceIn(5f, 30f)
 
         uiState.value = uiState.value.copy(
@@ -1248,9 +1299,7 @@ class MiraInventoryFragment : Fragment() {
         }
 
         val hw = ensureStandaloneHardwareReady(applyFullConfig = false) ?: return
-        val hardwareParamChanged = (prevPower != safePower.toInt()) ||
-            (prevReadMode != readMode) ||
-            (prevAllowDup != allowDuplicates)
+        val hardwareParamChanged = (prevPower != safePower.toInt()) || (prevReadMode != readMode)
         val needsRestart = isAuditScanning.get() && hardwareParamChanged
         applyStandaloneSettingsToHardware(hw, restartInventoryIfNeeded = needsRestart)
     }
@@ -1263,7 +1312,7 @@ class MiraInventoryFragment : Fragment() {
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build()
             soundPool = SoundPool.Builder()
-                .setMaxStreams(6)
+                .setMaxStreams(8)
                 .setAudioAttributes(attrs)
                 .build()
 
@@ -1299,13 +1348,12 @@ class MiraInventoryFragment : Fragment() {
         }
     }
 
-    private fun triggerFeedback(canonicalId: String, event: AuditSoundEvent) {
+    private fun triggerFeedback(event: AuditSoundEvent) {
         val now = SystemClock.elapsedRealtime()
-        val last = lastAudioMsMap[canonicalId] ?: 0L
-        if (event == AuditSoundEvent.DUPLICATE && (now - last) < AUDIO_THROTTLE_MS) {
+        if ((now - lastAudioTriggerMs) < AUDIO_MIN_GAP_MS) {
             return
         }
-        lastAudioMsMap[canonicalId] = now
+        lastAudioTriggerMs = now
 
         val st = uiState.value
         if (st.soundEnabled) {
@@ -1321,8 +1369,8 @@ class MiraInventoryFragment : Fragment() {
         if (sampleId > 0 && soundPool != null) {
             runCatching {
                 val rate = when (event) {
-                    AuditSoundEvent.MATCHED -> 1.12f
-                    AuditSoundEvent.DUPLICATE -> 1.35f
+                    AuditSoundEvent.MATCHED -> 1.15f
+                    AuditSoundEvent.DUPLICATE -> 1.32f
                     AuditSoundEvent.UNCATALOGUED -> 0.85f
                 }
                 soundPool?.play(sampleId, 1.0f, 1.0f, 1, 0, rate)
@@ -1334,9 +1382,9 @@ class MiraInventoryFragment : Fragment() {
             val tg = toneGenerator
             if (tg != null) {
                 when (event) {
-                    AuditSoundEvent.MATCHED -> tg.startTone(ToneGenerator.TONE_PROP_BEEP2, 70)
-                    AuditSoundEvent.DUPLICATE -> tg.startTone(ToneGenerator.TONE_PROP_BEEP, 35)
-                    AuditSoundEvent.UNCATALOGUED -> tg.startTone(ToneGenerator.TONE_SUP_ERROR, 150)
+                    AuditSoundEvent.MATCHED -> tg.startTone(ToneGenerator.TONE_PROP_BEEP2, 55)
+                    AuditSoundEvent.DUPLICATE -> tg.startTone(ToneGenerator.TONE_PROP_BEEP, 30)
+                    AuditSoundEvent.UNCATALOGUED -> tg.startTone(ToneGenerator.TONE_SUP_ERROR, 130)
                 }
                 return
             }
@@ -1363,9 +1411,9 @@ class MiraInventoryFragment : Fragment() {
         val ctx = context ?: return
         runCatching {
             val pattern = when (event) {
-                AuditSoundEvent.MATCHED -> longArrayOf(0L, 40L)
-                AuditSoundEvent.DUPLICATE -> longArrayOf(0L, 18L)
-                AuditSoundEvent.UNCATALOGUED -> longArrayOf(0L, 65L, 40L, 65L)
+                AuditSoundEvent.MATCHED -> longArrayOf(0L, 35L)
+                AuditSoundEvent.DUPLICATE -> longArrayOf(0L, 15L)
+                AuditSoundEvent.UNCATALOGUED -> longArrayOf(0L, 60L, 35L, 60L)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val vm = ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
@@ -1509,7 +1557,7 @@ class MiraInventoryFragment : Fragment() {
         val currentTxPower = uiState.value.powerDbm.toInt()
         val existing = rowsMap[canonicalId]
 
-        if (existing != null) {
+        val activeRow: JewelryAuditRow = if (existing != null) {
             val wasMissing = existing.status == AuditTagStatus.MISSING
             val becameMatched = wasMissing && matchedCatalog != null
             val resolvedTitle = matchedCatalog?.title?.ifBlank { existing.title } ?: existing.title
@@ -1539,11 +1587,12 @@ class MiraInventoryFragment : Fragment() {
             diagnosticsMap[canonicalId] = updatedRow.toDiagnostic()
 
             when {
-                becameMatched -> triggerFeedback(canonicalId, AuditSoundEvent.MATCHED)
-                isRepeatRead && uiState.value.allowDuplicates -> triggerFeedback(canonicalId, AuditSoundEvent.DUPLICATE)
-                existing.status == AuditTagStatus.MATCHED -> triggerFeedback(canonicalId, AuditSoundEvent.MATCHED)
-                else -> triggerFeedback(canonicalId, AuditSoundEvent.UNCATALOGUED)
+                becameMatched -> triggerFeedback(AuditSoundEvent.MATCHED)
+                isRepeatRead && uiState.value.allowDuplicates -> triggerFeedback(AuditSoundEvent.DUPLICATE)
+                existing.status == AuditTagStatus.MATCHED -> triggerFeedback(AuditSoundEvent.MATCHED)
+                else -> triggerFeedback(AuditSoundEvent.UNCATALOGUED)
             }
+            updatedRow
         } else if (matchedCatalog != null) {
             val newRow = JewelryAuditRow(
                 epc = canonicalId,
@@ -1561,7 +1610,8 @@ class MiraInventoryFragment : Fragment() {
             )
             rowsMap[canonicalId] = newRow
             diagnosticsMap[canonicalId] = newRow.toDiagnostic()
-            triggerFeedback(canonicalId, AuditSoundEvent.MATCHED)
+            triggerFeedback(AuditSoundEvent.MATCHED)
+            newRow
         } else {
             val newRow = JewelryAuditRow(
                 epc = canonicalId,
@@ -1579,10 +1629,13 @@ class MiraInventoryFragment : Fragment() {
             )
             rowsMap[canonicalId] = newRow
             diagnosticsMap[canonicalId] = newRow.toDiagnostic()
-            triggerFeedback(canonicalId, AuditSoundEvent.UNCATALOGUED)
+            triggerFeedback(AuditSoundEvent.UNCATALOGUED)
+            newRow
         }
 
-        scheduleUiRefresh(immediate = false)
+        latestRowSnapshot = activeRow
+        uiState.value = uiState.value.copy(latestScannedRow = activeRow)
+        scheduleListRefresh(immediate = false)
     }
 
     private fun resetSession() {
@@ -1590,8 +1643,9 @@ class MiraInventoryFragment : Fragment() {
         elapsedAccumulatedMs = 0L
         sessionStartMs = 0L
         readsThisSecond = 0
+        lastAudioTriggerMs = 0L
+        latestRowSnapshot = null
         seenInSessionSet.clear()
-        lastAudioMsMap.clear()
         diagnosticsMap.clear()
         rebuildMissingRows()
         uiState.value = uiState.value.copy(
@@ -1599,6 +1653,7 @@ class MiraInventoryFragment : Fragment() {
             closedAt = null,
             elapsedSeconds = 0L,
             readsPerSecond = 0,
+            latestScannedRow = null,
             messageText = "تم تصفير قراءات الجلسة الحالية بنجاح",
             isMessageError = false
         )
@@ -1802,7 +1857,9 @@ class MiraInventoryFragment : Fragment() {
             expectedWeight += item.weight
         }
 
-        val filtered = ArrayList<JewelryAuditRow>()
+        val scannedFiltered = ArrayList<JewelryAuditRow>()
+        val remainingFiltered = ArrayList<JewelryAuditRow>()
+
         for (row in rowsMap.values) {
             totalReads += row.readCount
             when (row.status) {
@@ -1814,24 +1871,27 @@ class MiraInventoryFragment : Fragment() {
                 AuditTagStatus.MISSING -> missing++
             }
 
-            val tabOk = when (st.activeTab) {
-                AuditFilterTab.ALL -> row.status != AuditTagStatus.MISSING
-                AuditFilterTab.MATCHED -> row.status == AuditTagStatus.MATCHED
-                AuditFilterTab.UNCATALOGUED -> row.status == AuditTagStatus.UNCATALOGUED
-                AuditFilterTab.MISSING -> row.status == AuditTagStatus.MISSING
-            }
             val searchOk = q.isEmpty() ||
                 row.title.lowercase(Locale.US).contains(q) ||
                 row.epc.lowercase(Locale.US).contains(q) ||
                 row.tagCode.lowercase(Locale.US).contains(q) ||
                 row.karat.lowercase(Locale.US).contains(q)
 
-            if (tabOk && searchOk) {
-                filtered.add(row)
+            if (row.status == AuditTagStatus.MISSING) {
+                if (searchOk) remainingFiltered.add(row)
+            } else {
+                val statusOk = when (st.scanStatusFilter) {
+                    AuditScanStatusFilter.ALL -> true
+                    AuditScanStatusFilter.MATCHED -> row.status == AuditTagStatus.MATCHED
+                    AuditScanStatusFilter.UNCATALOGUED -> row.status == AuditTagStatus.UNCATALOGUED
+                }
+                if (statusOk && searchOk) {
+                    scannedFiltered.add(row)
+                }
             }
         }
 
-        filtered.sortWith(
+        scannedFiltered.sortWith(
             compareBy<JewelryAuditRow> {
                 when (it.status) {
                     AuditTagStatus.UNCATALOGUED -> 0
@@ -1840,21 +1900,28 @@ class MiraInventoryFragment : Fragment() {
                 }
             }.thenByDescending { it.lastSeenMs }
         )
+        remainingFiltered.sortBy { it.title }
+
+        val denom = (matched + missing).coerceAtLeast(1)
+        val pct = ((matched * 100) / denom).coerceIn(0, 100)
 
         uiState.value = st.copy(
             expectedCount = catalogCanonicalItems.size,
             matchedCount = matched,
             uncataloguedCount = uncat,
             missingCount = missing,
+            matchPct = pct,
             totalTagReads = totalReads,
             scannedWeightGrams = scannedWeight,
             expectedWeightGrams = expectedWeight,
-            rows = filtered
+            latestScannedRow = latestRowSnapshot,
+            rows = scannedFiltered,
+            remainingRows = remainingFiltered
         )
     }
 }
 
-// ==================== الواجهة والهوية البصرية (متوافقة مع ثيم التطبيق) ====================
+// ==================== الواجهة والهوية البصرية (مطابقة لأسلوب SmartAuditScreen) ====================
 
 private val AccentEmerald = Color(0xFF10B981)
 private val AccentAmber = Color(0xFFF59E0B)
@@ -1867,7 +1934,7 @@ private val CairoFont = FontFamily(
 )
 
 @Composable
-private fun SimpleStrongAuditView(
+private fun JewelrySmartAuditScreen(
     state: JewelryAuditUiState,
     onToggleScan: () -> Unit,
     onOpenNewSession: () -> Unit,
@@ -1877,7 +1944,8 @@ private fun SimpleStrongAuditView(
     onPrintReport: () -> Unit,
     onShareReport: () -> Unit,
     onLocateItem: (String) -> Unit,
-    onTabChange: (AuditFilterTab) -> Unit,
+    onMainTabChange: (AuditMainTab) -> Unit,
+    onScanStatusFilterChange: (AuditScanStatusFilter) -> Unit,
     onSearchChange: (String) -> Unit,
     onPowerChange: (Float) -> Unit,
     onScanModeChange: (AuditScanMode) -> Unit,
@@ -1895,321 +1963,589 @@ private fun SimpleStrongAuditView(
     val TextLight = themeColors.textPrimary
     val TextDim = themeColors.textSecondary
 
+    val context = LocalContext.current
+    val listState = rememberLazyListState()
+    val showStickyHud by remember { derivedStateOf { listState.firstVisibleItemIndex > 0 } }
+
     var showOptionsDialog by remember { mutableStateOf(false) }
     var showCloseAuditDialog by remember { mutableStateOf(false) }
+    var expandedEpc by remember { mutableStateOf<String?>(null) }
 
-    Column(
+    val uniqueScannedCount = state.matchedCount + state.uncataloguedCount
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(BgNavy)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Surface(
-            color = CardNavy,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, AccentGold.copy(alpha = 0.35f)),
-            modifier = Modifier.fillMaxWidth()
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 12.dp),
+            contentPadding = PaddingValues(top = 10.dp, bottom = 84.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+            item(key = "audit_header_card") {
+                Surface(
+                    color = CardNavy,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, AccentGold.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "جرد الذهب الذكي • MIRA ID™",
-                            color = TextLight,
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 15.sp,
-                            fontFamily = CairoFont
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "جرد الذهب الذكي • MIRA ID™",
+                                    color = TextLight,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 15.sp,
+                                    fontFamily = CairoFont
+                                )
+                                Text(
+                                    text = "${state.branchName} • ${state.sessionCode} • ${state.catalogSourceLabel}",
+                                    color = if (state.isSessionClosed) AccentAmber else if (state.isScanning) AccentEmerald else AccentGold,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = CairoFont,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Surface(
+                                    color = if (state.isConnected) AccentEmerald.copy(alpha = 0.16f) else AccentRose.copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(20.dp),
+                                    border = BorderStroke(1.dp, if (state.isConnected) AccentEmerald else AccentRose)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(if (state.isConnected) AccentEmerald else AccentRose)
+                                        )
+                                        Text(
+                                            text = if (state.isConnected) "متصل" else "غير متصل",
+                                            color = if (state.isConnected) AccentEmerald else AccentRose,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = CairoFont
+                                        )
+                                    }
+                                }
+
+                                IconButton(onClick = onRefreshCatalog, modifier = Modifier.size(34.dp)) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = null, tint = AccentCyan)
+                                }
+                                IconButton(onClick = { showOptionsDialog = true }, modifier = Modifier.size(34.dp)) {
+                                    Icon(Icons.Rounded.Tune, contentDescription = null, tint = AccentGold)
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val modeShort = if (state.scanMode == AuditScanMode.CONTINUOUS) "مستمر" else "مفرد"
+                            val dupLabel = if (state.allowDuplicates) "تكرار: مفعل" else "تكرار: متوقف"
+                            Text(
+                                text = "${state.powerDbm.toInt()} dBm • ${state.readMode.label} ($modeShort) • $dupLabel",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (state.isScanning) AccentEmerald else AccentCyan
+                            )
+                            Text(
+                                text = "${state.elapsedSeconds}s • ${state.readsPerSecond} tags/s",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = AccentGold
+                            )
+                        }
+
+                        // مؤشر المطابقة الدائري + شبكة الإحصائيات الرباعية
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Box(modifier = Modifier.size(64.dp), contentAlignment = Alignment.Center) {
+                                Canvas(modifier = Modifier.matchParentSize()) {
+                                    drawArc(
+                                        color = InnerNavy,
+                                        startAngle = 0f,
+                                        sweepAngle = 360f,
+                                        useCenter = false,
+                                        style = Stroke(7.dp.toPx(), cap = StrokeCap.Round)
+                                    )
+                                    drawArc(
+                                        color = AccentEmerald,
+                                        startAngle = -90f,
+                                        sweepAngle = (state.matchPct / 100f) * 360f,
+                                        useCenter = false,
+                                        style = Stroke(7.dp.toPx(), cap = StrokeCap.Round)
+                                    )
+                                }
+                                Text(
+                                    text = "${state.matchPct}%",
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 13.sp,
+                                    color = AccentGold
+                                )
+                            }
+
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    AuditMiniStat(
+                                        label = "الممسوح",
+                                        value = "$uniqueScannedCount (${state.totalTagReads})",
+                                        color = AccentCyan,
+                                        innerNavy = InnerNavy,
+                                        textDim = TextDim,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    AuditMiniStat(
+                                        label = "المطابق",
+                                        value = "${state.matchedCount}/${state.expectedCount}",
+                                        color = AccentEmerald,
+                                        innerNavy = InnerNavy,
+                                        textDim = TextDim,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    AuditMiniStat(
+                                        label = "المتبقية",
+                                        value = state.missingCount.toString(),
+                                        color = AccentRose,
+                                        innerNavy = InnerNavy,
+                                        textDim = TextDim,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    AuditMiniStat(
+                                        label = "الوزن",
+                                        value = "${String.format(Locale.US, "%.2f", state.scannedWeightGrams)}g",
+                                        color = AccentGold,
+                                        innerNavy = InnerNavy,
+                                        textDim = TextDim,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = onToggleScan,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (state.isScanning) AccentRose else AccentEmerald,
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier.weight(1.25f).height(44.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (state.isScanning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = if (state.isScanning) "إيقاف" else "بدء المسح",
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 12.sp,
+                                    fontFamily = CairoFont
+                                )
+                            }
+
+                            Button(
+                                onClick = { showCloseAuditDialog = true },
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AccentGold,
+                                    contentColor = BgNavy
+                                ),
+                                modifier = Modifier.weight(1.15f).height(44.dp)
+                            ) {
+                                Icon(Icons.Rounded.FactCheck, contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("إغلاق وتقرير", fontWeight = FontWeight.ExtraBold, fontSize = 11.sp, fontFamily = CairoFont)
+                            }
+
+                            OutlinedButton(
+                                onClick = onOpenNewSession,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.6f)),
+                                modifier = Modifier.height(44.dp)
+                            ) {
+                                Icon(Icons.Rounded.Add, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
+
+            item(key = "audit_message_and_tabs") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    state.messageText?.let { msg ->
+                        Surface(
+                            color = if (state.isMessageError) AccentRose.copy(alpha = 0.16f) else AccentEmerald.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, if (state.isMessageError) AccentRose else AccentEmerald),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = msg,
+                                    color = if (state.isMessageError) AccentRose else AccentEmerald,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = CairoFont,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(onClick = onClearMessage, modifier = Modifier.size(24.dp)) {
+                                    Icon(Icons.Rounded.Close, contentDescription = null, tint = TextDim)
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = state.activeMainTab == AuditMainTab.SCANNED,
+                            onClick = { onMainTabChange(AuditMainTab.SCANNED) },
+                            label = {
+                                Text(
+                                    text = "الممسوحة ($uniqueScannedCount)",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = CairoFont
+                                )
+                            },
+                            modifier = Modifier.weight(1f)
                         )
-                        Text(
-                            text = "${state.branchName} • ${state.sessionCode} • ${state.catalogSourceLabel}",
-                            color = if (state.isSessionClosed) AccentAmber else if (state.isScanning) AccentEmerald else AccentGold,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = CairoFont,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                        FilterChip(
+                            selected = state.activeMainTab == AuditMainTab.REMAINING,
+                            onClick = { onMainTabChange(AuditMainTab.REMAINING) },
+                            label = {
+                                Text(
+                                    text = "المتبقية (${state.remainingRows.size})",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = CairoFont
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AccentRose.copy(alpha = 0.20f),
+                                selectedLabelColor = AccentRose
+                            ),
+                            modifier = Modifier.weight(1f)
                         )
                     }
 
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = state.searchQuery,
+                        onValueChange = onSearchChange,
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        placeholder = {
+                            Text(
+                                text = "بحث بالاسم أو العيار أو EPC / TAG...",
+                                color = TextDim,
+                                fontSize = 12.sp,
+                                fontFamily = CairoFont
+                            )
+                        },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = AccentGold) },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AccentGold,
+                            unfocusedBorderColor = InnerNavy,
+                            focusedTextColor = TextLight,
+                            unfocusedTextColor = TextLight
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+
+            if (state.activeMainTab == AuditMainTab.REMAINING) {
+                if (state.remainingRows.isEmpty()) {
+                    item(key = "remaining_empty") {
                         Surface(
-                            color = if (state.isConnected) AccentEmerald.copy(alpha = 0.16f) else AccentRose.copy(alpha = 0.16f),
-                            shape = RoundedCornerShape(20.dp),
-                            border = BorderStroke(1.dp, if (state.isConnected) AccentEmerald else AccentRose)
+                            color = AccentEmerald.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, AccentEmerald.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            Column(
+                                modifier = Modifier.padding(20.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(if (state.isConnected) AccentEmerald else AccentRose)
-                                )
                                 Text(
-                                    text = if (state.isConnected) "متصل" else "غير متصل",
-                                    color = if (state.isConnected) AccentEmerald else AccentRose,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
+                                    text = "اكتمل المسح — لا توجد قطع متبقية",
+                                    color = AccentEmerald,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 13.sp,
                                     fontFamily = CairoFont
                                 )
                             }
                         }
+                    }
+                }
 
-                        IconButton(onClick = onRefreshCatalog, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null, tint = AccentCyan)
+                items(state.remainingRows, key = { "rem_${it.epc}" }) { rem ->
+                    Surface(
+                        color = CardNavy,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, AccentRose.copy(alpha = 0.55f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(
+                                    text = rem.title,
+                                    color = TextLight,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 13.sp,
+                                    fontFamily = CairoFont,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "عيار ${rem.karat} • ${String.format(Locale.US, "%.2fg", rem.weight)}",
+                                    color = AccentGold,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = CairoFont
+                                )
+                                Text(
+                                    text = "EPC: ${rem.epc}",
+                                    color = TextDim,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = { copyTextToClipboard(context, rem.epc, onShowToast = {}) },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = AccentGold, modifier = Modifier.size(16.dp))
+                                }
+                                FilledTonalButton(
+                                    onClick = { onLocateItem(rem.epc) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Radar, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("رادار", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = CairoFont)
+                                }
+                            }
                         }
-                        IconButton(onClick = { showOptionsDialog = true }, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Rounded.Tune, contentDescription = null, tint = AccentGold)
-                        }
                     }
                 }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "${state.powerDbm.toInt()} dBm",
-                        color = AccentGold,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontSize = 12.sp
-                    )
-                    Slider(
-                        value = state.powerDbm,
-                        onValueChange = onPowerChange,
-                        valueRange = 5f..30f,
-                        colors = SliderDefaults.colors(
-                            thumbColor = AccentGold,
-                            activeTrackColor = AccentGold
-                        ),
-                        modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = onToggleScan,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (state.isScanning) AccentRose else AccentEmerald,
-                            contentColor = Color.White
-                        ),
-                        modifier = Modifier.weight(1.25f).height(44.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (state.isScanning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            text = if (state.isScanning) "إيقاف" else "بدء المسح",
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 12.sp,
-                            fontFamily = CairoFont
-                        )
-                    }
-
-                    Button(
-                        onClick = { showCloseAuditDialog = true },
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = AccentGold,
-                            contentColor = BgNavy
-                        ),
-                        modifier = Modifier.weight(1.15f).height(44.dp)
-                    ) {
-                        Icon(Icons.Rounded.FactCheck, contentDescription = null, modifier = Modifier.size(17.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("إغلاق وتقرير", fontWeight = FontWeight.ExtraBold, fontSize = 11.sp, fontFamily = CairoFont)
-                    }
-
-                    OutlinedButton(
-                        onClick = onOpenNewSession,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.6f)),
-                        modifier = Modifier.height(44.dp)
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(18.dp))
-                    }
-                }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(InnerNavy)
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "${state.elapsedSeconds}s • ${state.readsPerSecond} tags/s",
-                        color = AccentCyan,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "الوزن: ${String.format(Locale.US, "%.2f", state.scannedWeightGrams)}g",
-                        color = AccentGold,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontFamily = CairoFont
-                    )
-                    Text(
-                        text = "${state.matchedCount}/${state.expectedCount} MATCH",
-                        color = AccentEmerald,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
-                    Text(
-                        text = "${state.totalTagReads} READ",
-                        color = TextLight,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
-                }
-            }
-        }
-
-        state.messageText?.let { msg ->
-            Surface(
-                color = if (state.isMessageError) AccentRose.copy(alpha = 0.16f) else AccentEmerald.copy(alpha = 0.16f),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, if (state.isMessageError) AccentRose else AccentEmerald),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = msg,
-                        color = if (state.isMessageError) AccentRose else AccentEmerald,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = CairoFont,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(onClick = onClearMessage, modifier = Modifier.size(24.dp)) {
-                        Icon(Icons.Rounded.Close, contentDescription = null, tint = TextDim)
-                    }
-                }
-            }
-        }
-
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            item {
-                FilterChip(
-                    selected = state.activeTab == AuditFilterTab.ALL,
-                    onClick = { onTabChange(AuditFilterTab.ALL) },
-                    label = { Text("الممسوح (${state.matchedCount + state.uncataloguedCount})", fontSize = 11.sp, fontFamily = CairoFont) }
-                )
-            }
-            item {
-                FilterChip(
-                    selected = state.activeTab == AuditFilterTab.MATCHED,
-                    onClick = { onTabChange(AuditFilterTab.MATCHED) },
-                    label = { Text("مطابق (${state.matchedCount})", fontSize = 11.sp, fontFamily = CairoFont) }
-                )
-            }
-            item {
-                FilterChip(
-                    selected = state.activeTab == AuditFilterTab.UNCATALOGUED,
-                    onClick = { onTabChange(AuditFilterTab.UNCATALOGUED) },
-                    label = { Text("غير مسجل (${state.uncataloguedCount})", fontSize = 11.sp, fontFamily = CairoFont) }
-                )
-            }
-            item {
-                FilterChip(
-                    selected = state.activeTab == AuditFilterTab.MISSING,
-                    onClick = { onTabChange(AuditFilterTab.MISSING) },
-                    label = { Text("مفقود (${state.missingCount})", fontSize = 11.sp, fontFamily = CairoFont) }
-                )
-            }
-        }
-
-        OutlinedTextField(
-            value = state.searchQuery,
-            onValueChange = onSearchChange,
-            singleLine = true,
-            shape = RoundedCornerShape(12.dp),
-            placeholder = {
-                Text(
-                    text = "بحث بالاسم أو العيار أو EPC / TAG...",
-                    color = TextDim,
-                    fontSize = 12.sp,
-                    fontFamily = CairoFont
-                )
-            },
-            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = AccentGold) },
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = AccentGold,
-                unfocusedBorderColor = InnerNavy,
-                focusedTextColor = TextLight,
-                unfocusedTextColor = TextLight
-            ),
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            contentPadding = PaddingValues(bottom = 16.dp)
-        ) {
-            items(state.rows, key = { it.epc }) { row ->
-                val accent = when (row.status) {
-                    AuditTagStatus.MATCHED -> AccentEmerald
-                    AuditTagStatus.UNCATALOGUED -> AccentAmber
-                    AuditTagStatus.MISSING -> AccentRose
-                }
-                val badge = when (row.status) {
-                    AuditTagStatus.MATCHED -> "مطابق ✓"
-                    AuditTagStatus.UNCATALOGUED -> "غير مسجل في السيرفر"
-                    AuditTagStatus.MISSING -> "مفقود"
-                }
-
-                Surface(
-                    color = CardNavy,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.2.dp, accent.copy(alpha = 0.75f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
+            } else {
+                item(key = "scan_status_pills") {
                     Row(
-                        modifier = Modifier.padding(12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = row.title,
-                                color = TextLight,
-                                fontWeight = FontWeight.ExtraBold,
-                                fontSize = 13.sp,
-                                fontFamily = CairoFont,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                        listOf(
+                            AuditScanStatusFilter.ALL to "الكل ($uniqueScannedCount)",
+                            AuditScanStatusFilter.MATCHED to "مطابق (${state.matchedCount})",
+                            AuditScanStatusFilter.UNCATALOGUED to "غير مسجل (${state.uncataloguedCount})"
+                        ).forEach { (flt, lbl) ->
+                            FilterChip(
+                                selected = state.scanStatusFilter == flt,
+                                onClick = { onScanStatusFilterChange(flt) },
+                                label = { Text(lbl, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = CairoFont) },
+                                modifier = Modifier.weight(1f)
                             )
-                            Text(
-                                text = "${row.karat} • ${String.format(Locale.US, "%.2fg", row.weight)} • EPC: ${row.epc}",
-                                color = accent,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                        }
+                    }
+                }
+
+                // بطاقة «آخر قطعة ممسوحة الآن» الفورية
+                state.latestScannedRow?.let { hero ->
+                    if (state.searchQuery.isBlank()) {
+                        item(key = "live_hero_ticker") {
+                            val heroAccent = if (hero.status == AuditTagStatus.MATCHED) AccentEmerald else AccentAmber
+                            val heroBadge = if (hero.status == AuditTagStatus.MATCHED) "مطابق ✓" else "غير مسجل"
+                            Surface(
+                                color = InnerNavy,
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.5.dp, heroAccent),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (hero.status == AuditTagStatus.MATCHED) Icons.Rounded.Verified else Icons.Rounded.NewReleases,
+                                        contentDescription = null,
+                                        tint = heroAccent,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "آخر قطعة ممسوحة الآن • عيار ${hero.karat} • ${String.format(Locale.US, "%.2fg", hero.weight)}",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = CairoFont,
+                                            color = heroAccent
+                                        )
+                                        Text(
+                                            text = hero.title,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontFamily = CairoFont,
+                                            color = TextLight,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Surface(
+                                        color = heroAccent.copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "$heroBadge • x${hero.readCount}",
+                                            color = heroAccent,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontFamily = CairoFont,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                items(state.rows, key = { it.epc }) { row ->
+                    val accent = when (row.status) {
+                        AuditTagStatus.MATCHED -> AccentEmerald
+                        AuditTagStatus.UNCATALOGUED -> AccentAmber
+                        AuditTagStatus.MISSING -> AccentRose
+                    }
+                    val badge = when (row.status) {
+                        AuditTagStatus.MATCHED -> "مطابق ✓"
+                        AuditTagStatus.UNCATALOGUED -> "غير مسجل"
+                        AuditTagStatus.MISSING -> "مفقود"
+                    }
+                    val rssiVal = if (row.rssi == Int.MIN_VALUE) -60 else row.rssi
+                    val strength = ((rssiVal + 85).coerceIn(0, 50)) / 50f
+                    val isExpanded = expandedEpc == row.epc
+
+                    Surface(
+                        color = CardNavy,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.2.dp, accent.copy(alpha = 0.75f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { expandedEpc = if (isExpanded) null else row.epc }
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = row.title,
+                                    color = TextLight,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    fontSize = 13.sp,
+                                    fontFamily = CairoFont,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Surface(
+                                    color = accent.copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text(
+                                        text = badge,
+                                        color = accent,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontFamily = CairoFont,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "x${row.readCount}",
+                                    color = AccentGold,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                                Icon(
+                                    imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = null,
+                                    tint = TextDim,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "عيار ${row.karat} • ${String.format(Locale.US, "%.2fg", row.weight)} • ${row.epc}",
+                                    color = accent,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                LinearProgressIndicator(
+                                    progress = { strength },
+                                    color = accent,
+                                    trackColor = InnerNavy,
+                                    modifier = Modifier.width(54.dp).height(4.dp).clip(RoundedCornerShape(3.dp))
+                                )
+                            }
+
                             if (row.lastSeen.isNotBlank()) {
                                 val rssiDisplay = if (row.rssi == Int.MIN_VALUE) "N/A" else "${row.rssi} dBm"
                                 Text(
@@ -2219,42 +2555,79 @@ private fun SimpleStrongAuditView(
                                     fontFamily = CairoFont
                                 )
                             }
-                        }
 
-                        Spacer(Modifier.width(8.dp))
-
-                        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Surface(
-                                color = accent.copy(alpha = 0.16f),
-                                shape = RoundedCornerShape(8.dp)
-                            ) {
-                                Text(
-                                    text = badge,
-                                    color = accent,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontFamily = CairoFont,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
-                            }
-                            Text(
-                                text = "x${row.readCount}",
-                                color = AccentGold,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.ExtraBold
-                            )
-                            if (row.status == AuditTagStatus.MISSING) {
-                                TextButton(
-                                    onClick = { onLocateItem(row.epc) },
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                    modifier = Modifier.height(26.dp)
-                                ) {
-                                    Icon(Icons.Rounded.Radar, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(14.dp))
-                                    Spacer(Modifier.width(3.dp))
-                                    Text("تتبع", color = AccentCyan, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = CairoFont)
+                            AnimatedVisibility(visible = isExpanded) {
+                                Column(modifier = Modifier.padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    HorizontalDivider(color = InnerNavy)
+                                    Text(
+                                        text = "رمز الشريحة: ${row.tagCode}",
+                                        color = TextDim,
+                                        fontSize = 11.sp,
+                                        fontFamily = CairoFont
+                                    )
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // شريط علوي عائم (Sticky HUD) عند التمرير للأسفل
+        AnimatedVisibility(
+            visible = showStickyHud,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            Surface(
+                color = CardNavy,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, AccentGold.copy(alpha = 0.6f)),
+                shadowElevation = 6.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "${state.matchPct}%",
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 13.sp,
+                            color = AccentEmerald
+                        )
+                        Text(
+                            text = "$uniqueScannedCount/${state.expectedCount}",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            color = AccentGold
+                        )
+                    }
+                    Button(
+                        onClick = onToggleScan,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (state.isScanning) AccentRose else AccentEmerald,
+                            contentColor = Color.White
+                        ),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (state.isScanning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (state.isScanning) "إيقاف" else "بدء المسح",
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 11.sp,
+                            fontFamily = CairoFont
+                        )
                     }
                 }
             }
@@ -2394,28 +2767,27 @@ private fun SimpleStrongAuditView(
     }
 
     if (showOptionsDialog) {
-        AlertDialog(
-            onDismissRequest = { showOptionsDialog = false },
-            containerColor = CardNavy,
-            title = {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Dialog(onDismissRequest = { showOptionsDialog = false }) {
+            Surface(
+                color = CardNavy,
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, AccentGold.copy(alpha = 0.5f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .padding(16.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                     Text(
-                        text = "إعدادات قارئ الجرد",
+                        text = "إعدادات قارئ الجرد (مستقلة)",
                         color = AccentGold,
                         fontWeight = FontWeight.ExtraBold,
                         fontSize = 15.sp,
                         fontFamily = CairoFont
                     )
-                    Text(
-                        text = "مستقلة 100% عن أي ملف خارجي • قوة القراءة: ${state.powerDbm.toInt()} dBm",
-                        color = TextDim,
-                        fontSize = 11.sp,
-                        fontFamily = CairoFont
-                    )
-                }
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
                             text = "قوة / مسافة القراءة: ${state.powerDbm.toInt()} dBm",
@@ -2449,27 +2821,19 @@ private fun SimpleStrongAuditView(
                         ) {
                             AuditScanMode.entries.forEach { mode ->
                                 val selected = state.scanMode == mode
-                                OutlinedButton(
+                                FilterChip(
+                                    selected = selected,
                                     onClick = { onScanModeChange(mode) },
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (selected) AccentGold else AccentGold.copy(alpha = 0.25f)
-                                    ),
-                                    colors = ButtonDefaults.outlinedButtonColors(
-                                        containerColor = if (selected) AccentGold.copy(alpha = 0.18f) else InnerNavy,
-                                        contentColor = if (selected) AccentGold else TextLight
-                                    ),
+                                    label = {
+                                        Text(
+                                            text = mode.labelAr,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = CairoFont
+                                        )
+                                    },
                                     modifier = Modifier.weight(1f)
-                                ) {
-                                    Text(
-                                        text = mode.labelAr,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = CairoFont,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
+                                )
                             }
                         }
                     }
@@ -2488,24 +2852,18 @@ private fun SimpleStrongAuditView(
                         ) {
                             AuditReadMode.entries.forEach { mode ->
                                 val selected = state.readMode == mode
-                                OutlinedButton(
+                                FilterChip(
+                                    selected = selected,
                                     onClick = { onReadModeChange(mode) },
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (selected) AccentCyan else AccentGold.copy(alpha = 0.25f)
-                                    ),
-                                    colors = ButtonDefaults.outlinedButtonColors(
-                                        containerColor = if (selected) AccentCyan.copy(alpha = 0.18f) else InnerNavy,
-                                        contentColor = if (selected) AccentCyan else TextLight
-                                    ),
+                                    label = {
+                                        Text(
+                                            text = mode.label,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.ExtraBold
+                                        )
+                                    },
                                     modifier = Modifier.weight(1f)
-                                ) {
-                                    Text(
-                                        text = mode.label,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.ExtraBold
-                                    )
-                                }
+                                )
                             }
                         }
                     }
@@ -2536,16 +2894,45 @@ private fun SimpleStrongAuditView(
                         Text("الاهتزاز عند القراءة", color = TextLight, fontSize = 12.sp, fontFamily = CairoFont)
                         Switch(checked = state.vibrationEnabled, onCheckedChange = onVibrationChange)
                     }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = { showOptionsDialog = false },
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentGold, contentColor = BgNavy)
-                ) {
-                    Text("تم", fontWeight = FontWeight.Bold, fontFamily = CairoFont)
+
+                    Button(
+                        onClick = { showOptionsDialog = false },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentGold, contentColor = BgNavy),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("حفظ وإغلاق", fontWeight = FontWeight.Bold, fontFamily = CairoFont)
+                    }
                 }
             }
-        )
+        }
+    }
+}
+
+@Composable
+private fun AuditMiniStat(
+    label: String,
+    value: String,
+    color: Color,
+    innerNavy: Color,
+    textDim: Color,
+    modifier: Modifier
+) {
+    Surface(modifier = modifier, color = innerNavy, shape = RoundedCornerShape(10.dp)) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(label, fontSize = 10.sp, color = textDim, fontFamily = CairoFont)
+            Text(value, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, color = color)
+        }
+    }
+}
+
+private fun copyTextToClipboard(context: Context, text: String, onShowToast: (String) -> Unit) {
+    runCatching {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("EPC", text))
+        onShowToast(text)
     }
 }
