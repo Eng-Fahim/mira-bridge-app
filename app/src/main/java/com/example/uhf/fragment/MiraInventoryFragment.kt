@@ -8,12 +8,19 @@ import android.media.SoundPool
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.print.PageRange
+import android.print.PrintAttributes
+import android.print.PrintDocumentAdapter
+import android.print.PrintDocumentInfo
+import android.print.PrintManager
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -60,6 +67,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.FileOutputStream
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -107,14 +116,31 @@ data class JewelryAuditRow(
     val status: AuditTagStatus
 )
 
+data class SavedAuditSessionSummary(
+    val sessionCode: String,
+    val closedAt: String,
+    val branchName: String,
+    val matchedCount: Int,
+    val expectedCount: Int,
+    val uncataloguedCount: Int,
+    val missingCount: Int,
+    val scannedWeightGrams: Double
+)
+
 data class JewelryAuditUiState(
+    val entityName: String = "ميرا تكنولوجي للحلول الذكية المتكاملة • MIRA ID™",
     val branchName: String = "الفرع الرئيسي - صنعاء",
     val branchId: Int = 0,
+    val sessionCode: String = "",
+    val sessionOpenedAt: String = "",
+    val isSessionClosed: Boolean = false,
+    val closedAt: String? = null,
     val isConnected: Boolean = false,
     val isScanning: Boolean = false,
     val isLoadingCatalog: Boolean = false,
     val isSubmittingAudit: Boolean = false,
-    val lastAuditSubmittedAt: String? = null,
+    val savedSessionsCount: Int = 0,
+    val recentSessions: List<SavedAuditSessionSummary> = emptyList(),
     val powerDbm: Float = 27f,
     val scanMode: AuditScanMode = AuditScanMode.CONTINUOUS,
     val readMode: AuditReadMode = AuditReadMode.BOTH,
@@ -147,12 +173,13 @@ class MiraInventoryFragment : Fragment() {
         private const val KEY_ALLOW_DUP = "allow_duplicates"
         private const val KEY_SOUND = "sound_enabled"
         private const val KEY_VIBRATE = "vibration_enabled"
-        private const val KEY_LAST_AUDIT_REPORT = "last_audit_report_json"
+        private const val KEY_SAVED_SESSIONS = "saved_audit_sessions_v1"
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val timeFormatter = SimpleDateFormat("HH:mm:ss", Locale.US)
     private val fullDateFormatter = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+    private val sessionCodeFormatter = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
     private val fragmentScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val catalogByKey = ConcurrentHashMap<String, InventoryItem>()
@@ -178,6 +205,8 @@ class MiraInventoryFragment : Fragment() {
     private val readerListener = object : MiraIRFIDReader.OnTagReadListener {
         override fun onTagRead(rawEpc: String?, rssi: Int) {
             if (!scanningActive || rawEpc.isNullOrBlank()) return
+            if (uiState.value.isSessionClosed) return
+
             val cleanedRaw = rawEpc.trim()
             val normalizedEpc = runCatching {
                 InventoryItem.normalizeEpc(
@@ -204,7 +233,7 @@ class MiraInventoryFragment : Fragment() {
             lastReadMsMap[canonicalId] = now
 
             mainHandler.post {
-                if (scanningActive) {
+                if (scanningActive && !uiState.value.isSessionClosed) {
                     handleTagRead(
                         canonicalId = canonicalId,
                         displayTagCode = normalizedEpc.ifEmpty { cleanedRaw.uppercase(Locale.US) },
@@ -286,7 +315,9 @@ class MiraInventoryFragment : Fragment() {
         container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View {
+        ensureActiveSessionInitialized()
         loadSavedReaderSettings()
+        loadSavedSessionsFromStorage()
         initAudioEngine()
         bindDependencies()
         return ComposeView(requireContext()).apply {
@@ -298,9 +329,11 @@ class MiraInventoryFragment : Fragment() {
                         onToggleScan = {
                             if (scanningActive) stopScanning() else startScanning()
                         },
+                        onOpenNewSession = { openNewAuditSession() },
                         onReset = { resetSession() },
                         onRefreshCatalog = { loadCatalog(force = true) },
-                        onSubmitAudit = { finalizeAndSubmitAudit() },
+                        onCloseAndSaveAudit = { closeAndSaveAuditSession() },
+                        onPrintReport = { printOfficialAuditReport() },
                         onShareReport = { shareAuditSummary() },
                         onLocateItem = { epc -> openLocatorForEpc(epc) },
                         onTabChange = { tab ->
@@ -371,6 +404,14 @@ class MiraInventoryFragment : Fragment() {
     // ==================== واجهة الاستدعاء من UHFMainActivity ====================
 
     fun startScanning(): Boolean {
+        if (uiState.value.isSessionClosed) {
+            uiState.value = uiState.value.copy(
+                messageText = "الجلسة الحالية مغلقة ومعتمدة (${uiState.value.sessionCode}) — افتح جلسة جديدة للبدء",
+                isMessageError = true
+            )
+            return false
+        }
+
         bindDependencies()
         val mgr = rfidManager
         if (mgr == null) {
@@ -460,9 +501,92 @@ class MiraInventoryFragment : Fragment() {
 
     fun getScannedCount(): Int = uiState.value.matchedCount + uiState.value.uncataloguedCount
 
-    // ==================== إجراءات ما بعد الجرد ====================
+    // ==================== إدارة جلسات الجرد والطباعة الرسمية ====================
 
-    private fun buildAuditPayload(): JSONObject {
+    private fun ensureActiveSessionInitialized() {
+        if (uiState.value.sessionCode.isBlank()) {
+            val now = Date()
+            uiState.value = uiState.value.copy(
+                sessionCode = "AUD-${sessionCodeFormatter.format(now)}",
+                sessionOpenedAt = fullDateFormatter.format(now),
+                isSessionClosed = false,
+                closedAt = null
+            )
+        }
+    }
+
+    private fun openNewAuditSession() {
+        if (scanningActive) stopScanning()
+        val now = Date()
+        elapsedAccumulatedMs = 0L
+        sessionStartMs = 0L
+        readsThisSecond = 0
+        lastReadMsMap.clear()
+        rebuildMissingRows()
+        uiState.value = uiState.value.copy(
+            sessionCode = "AUD-${sessionCodeFormatter.format(now)}",
+            sessionOpenedAt = fullDateFormatter.format(now),
+            isSessionClosed = false,
+            closedAt = null,
+            elapsedSeconds = 0L,
+            readsPerSecond = 0,
+            messageText = "تم فتح جلسة جرد جديدة (${"AUD-${sessionCodeFormatter.format(now)}"})",
+            isMessageError = false
+        )
+        refreshListAndStats()
+    }
+
+    private fun loadSavedSessionsFromStorage() {
+        val ctx = context ?: return
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_SAVED_SESSIONS, "[]") ?: "[]"
+        val summaries = ArrayList<SavedAuditSessionSummary>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val sum = obj.optJSONObject("summary") ?: JSONObject()
+                summaries.add(
+                    SavedAuditSessionSummary(
+                        sessionCode = obj.optString("session_code", "AUD"),
+                        closedAt = obj.optString("closed_at", obj.optString("audited_at", "")),
+                        branchName = obj.optString("branch_name", ""),
+                        matchedCount = sum.optInt("matched_count", 0),
+                        expectedCount = sum.optInt("expected_count", 0),
+                        uncataloguedCount = sum.optInt("uncatalogued_count", 0),
+                        missingCount = sum.optInt("missing_count", 0),
+                        scannedWeightGrams = sum.optDouble("scanned_weight_grams", 0.0)
+                    )
+                )
+            }
+        }
+        uiState.value = uiState.value.copy(
+            savedSessionsCount = summaries.size,
+            recentSessions = summaries.take(10)
+        )
+    }
+
+    private fun persistSessionToStorage(payload: JSONObject) {
+        val ctx = context ?: return
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existingArr = runCatching {
+            JSONArray(prefs.getString(KEY_SAVED_SESSIONS, "[]") ?: "[]")
+        }.getOrDefault(JSONArray())
+
+        val newList = JSONArray()
+        newList.put(payload)
+        for (i in 0 until existingArr.length()) {
+            if (newList.length() >= 30) break
+            val itemObj = existingArr.optJSONObject(i) ?: continue
+            if (itemObj.optString("session_code") != payload.optString("session_code")) {
+                newList.put(itemObj)
+            }
+        }
+        prefs.edit().putString(KEY_SAVED_SESSIONS, newList.toString()).apply()
+        loadSavedSessionsFromStorage()
+    }
+
+    private fun buildAuditPayload(closedTimestamp: String): JSONObject {
         val st = uiState.value
         val matchedArr = JSONArray()
         val uncataloguedArr = JSONArray()
@@ -499,9 +623,14 @@ class MiraInventoryFragment : Fragment() {
         }
 
         return JSONObject().apply {
+            put("entity_name", st.entityName)
+            put("session_code", st.sessionCode)
+            put("opened_at", st.sessionOpenedAt)
+            put("closed_at", closedTimestamp)
+            put("audited_at", closedTimestamp)
+            put("status", "CLOSED")
             put("branch_id", st.branchId)
             put("branch_name", st.branchName)
-            put("audited_at", fullDateFormatter.format(Date()))
             put("summary", summary)
             put("matched_items", matchedArr)
             put("uncatalogued_items", uncataloguedArr)
@@ -509,19 +638,17 @@ class MiraInventoryFragment : Fragment() {
         }
     }
 
-    private fun finalizeAndSubmitAudit() {
+    private fun closeAndSaveAuditSession() {
         if (scanningActive) stopScanning()
         if (uiState.value.isSubmittingAudit) return
 
-        val payload = buildAuditPayload()
-        val timestampStr = fullDateFormatter.format(Date())
-
-        context?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()?.apply {
-            putString(KEY_LAST_AUDIT_REPORT, payload.toString())
-            apply()
-        }
+        val closedAtStr = fullDateFormatter.format(Date())
+        val payload = buildAuditPayload(closedAtStr)
+        persistSessionToStorage(payload)
 
         uiState.value = uiState.value.copy(
+            isSessionClosed = true,
+            closedAt = closedAtStr,
             isSubmittingAudit = true,
             messageText = null,
             isMessageError = false
@@ -552,13 +679,13 @@ class MiraInventoryFragment : Fragment() {
             }
 
             withContext(Dispatchers.Main) {
+                val code = uiState.value.sessionCode
                 uiState.value = uiState.value.copy(
                     isSubmittingAudit = false,
-                    lastAuditSubmittedAt = timestampStr,
                     messageText = if (serverSent) {
-                        "تم اعتماد الجرد وإرساله للسيرفر وحفظ نسخة محلية ($timestampStr)"
+                        "تم إغلاق وحفظ الجلسة ($code) وإرسالها للسيرفر ($closedAtStr)"
                     } else {
-                        "تم اعتماد الجرد وحفظ التقرير محلياً للمزامنة ($timestampStr)"
+                        "تم إغلاق وحفظ الجلسة ($code) في السجل المحلي ($closedAtStr)"
                     },
                     isMessageError = false
                 )
@@ -566,28 +693,125 @@ class MiraInventoryFragment : Fragment() {
         }
     }
 
-    private fun shareAuditSummary() {
-        val ctx = context ?: return
+    private fun buildFormattedAuditReportText(): String {
         val st = uiState.value
         val diffWeight = st.scannedWeightGrams - st.expectedWeightGrams
-        val text = buildString {
-            appendLine("تقرير جرد الذهب الذكي • MIRA ID™")
-            appendLine("الفرع: ${st.branchName}")
-            appendLine("الوقت: ${fullDateFormatter.format(Date())}")
-            appendLine("────────────────────────")
-            appendLine("المتوقع: ${st.expectedCount} قطعة (${String.format(Locale.US, "%.2f", st.expectedWeightGrams)}g)")
-            appendLine("المطابق: ${st.matchedCount} قطعة (${String.format(Locale.US, "%.2f", st.scannedWeightGrams)}g)")
-            appendLine("غير مسجل: ${st.uncataloguedCount} قطعة")
-            appendLine("المفقود: ${st.missingCount} قطعة")
-            appendLine("فرق الوزن: ${String.format(Locale.US, "%+.2f", diffWeight)}g")
-        }.trim()
+        val allRows = rowsMap.values.sortedWith(
+            compareBy<JewelryAuditRow> {
+                when (it.status) {
+                    AuditTagStatus.UNCATALOGUED -> 0
+                    AuditTagStatus.MISSING -> 1
+                    AuditTagStatus.MATCHED -> 2
+                }
+            }.thenBy { it.title }
+        )
 
+        return buildString {
+            appendLine("==========================================")
+            appendLine(st.entityName)
+            appendLine("تقرير جرد الذهب والقطع الرسمي")
+            appendLine("==========================================")
+            appendLine("الجهة / الفرع : ${st.branchName}")
+            appendLine("رقم الجلسة    : ${st.sessionCode}")
+            appendLine("حالة الجلسة   : ${if (st.isSessionClosed) "مغلقة ومعتمدة" else "مفتوحة"}")
+            appendLine("وقت الفتح     : ${st.sessionOpenedAt}")
+            if (!st.closedAt.isNullOrBlank()) {
+                appendLine("وقت الإغلاق   : ${st.closedAt}")
+            }
+            appendLine("------------------------------------------")
+            appendLine("ملخص الجرد:")
+            appendLine("• إجمالي القطع المتوقعة : ${st.expectedCount} (${String.format(Locale.US, "%.2f", st.expectedWeightGrams)}g)")
+            appendLine("• القطع المطابقة        : ${st.matchedCount} (${String.format(Locale.US, "%.2f", st.scannedWeightGrams)}g)")
+            appendLine("• قطع غير مسجلة        : ${st.uncataloguedCount}")
+            appendLine("• قطع مفقودة           : ${st.missingCount}")
+            appendLine("• إجمالي القراءات       : ${st.totalTagReads} (${st.elapsedSeconds}s)")
+            appendLine("• فرق الوزن             : ${String.format(Locale.US, "%+.2f", diffWeight)}g")
+            appendLine("------------------------------------------")
+            appendLine("تفاصيل القطع (${allRows.size}):")
+            allRows.forEachIndexed { idx, row ->
+                val statusLabel = when (row.status) {
+                    AuditTagStatus.MATCHED -> "مطابق"
+                    AuditTagStatus.UNCATALOGUED -> "غير مسجل"
+                    AuditTagStatus.MISSING -> "مفقود"
+                }
+                appendLine(
+                    "${idx + 1}. [${statusLabel}] ${row.title} | عيار ${row.karat} | ${String.format(Locale.US, "%.2fg", row.weight)} | قراءات: ${row.readCount}"
+                )
+                appendLine("   EPC: ${row.epc}")
+            }
+            appendLine("==========================================")
+            appendLine("التوقيع / الاعتماد: ______________________")
+        }.trim()
+    }
+
+    private fun printOfficialAuditReport() {
+        val ctx = context ?: return
+        val printManager = ctx.getSystemService(Context.PRINT_SERVICE) as? PrintManager
+        if (printManager == null) {
+            shareAuditSummary()
+            return
+        }
+
+        val reportContent = buildFormattedAuditReportText()
+        val jobName = "${uiState.value.entityName} - ${uiState.value.sessionCode}"
+
+        runCatching {
+            val adapter = object : PrintDocumentAdapter() {
+                override fun onLayout(
+                    oldAttributes: PrintAttributes?,
+                    newAttributes: PrintAttributes?,
+                    cancellationSignal: CancellationSignal?,
+                    callback: LayoutResultCallback,
+                    extras: Bundle?
+                ) {
+                    if (cancellationSignal?.isCanceled == true) {
+                        callback.onLayoutCancelled()
+                        return
+                    }
+                    val info = PrintDocumentInfo.Builder("audit_${uiState.value.sessionCode}.pdf")
+                        .setContentType(PrintDocumentInfo.CONTENT_TYPE_DOCUMENT)
+                        .setPageCount(PrintDocumentInfo.PAGE_COUNT_UNKNOWN)
+                        .build()
+                    callback.onLayoutFinished(info, newAttributes != oldAttributes)
+                }
+
+                override fun onWrite(
+                    pages: Array<out PageRange>?,
+                    destination: ParcelFileDescriptor?,
+                    cancellationSignal: CancellationSignal?,
+                    callback: WriteResultCallback
+                ) {
+                    if (cancellationSignal?.isCanceled == true || destination == null) {
+                        callback.onWriteCancelled()
+                        return
+                    }
+                    try {
+                        FileOutputStream(destination.fileDescriptor).use { out ->
+                            out.write(reportContent.toByteArray(Charsets.UTF_8))
+                            out.flush()
+                        }
+                        callback.onWriteFinished(arrayOf(PageRange.ALL_PAGES))
+                    } catch (e: IOException) {
+                        callback.onWriteFailed(e.message)
+                    }
+                }
+            }
+            printManager.print(jobName, adapter, PrintAttributes.Builder().build())
+        }.onFailure {
+            shareAuditSummary()
+        }
+    }
+
+    private fun shareAuditSummary() {
+        val ctx = context ?: return
+        val text = buildFormattedAuditReportText()
         runCatching {
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "تقرير جرد • ${uiState.value.branchName} • ${uiState.value.sessionCode}")
                 putExtra(Intent.EXTRA_TEXT, text)
             }
-            startActivity(Intent.createChooser(intent, "مشاركة تقرير الجرد"))
+            startActivity(Intent.createChooser(intent, "طباعة / مشاركة تقرير الجرد"))
         }.onFailure {
             uiState.value = uiState.value.copy(
                 messageText = "تعذر فتح مشاركة التقرير",
@@ -995,9 +1219,11 @@ class MiraInventoryFragment : Fragment() {
         lastReadMsMap.clear()
         rebuildMissingRows()
         uiState.value = uiState.value.copy(
+            isSessionClosed = false,
+            closedAt = null,
             elapsedSeconds = 0L,
             readsPerSecond = 0,
-            messageText = "تم تصفير الجلسة بنجاح",
+            messageText = "تم تصفير قراءات الجلسة الحالية بنجاح",
             isMessageError = false
         )
         refreshListAndStats()
@@ -1006,10 +1232,9 @@ class MiraInventoryFragment : Fragment() {
     private fun rebuildMissingRows() {
         rowsMap.clear()
         for ((canonicalId, item) in catalogCanonicalItems) {
-            val secondaryCode = item.tagCode.takeIf { it.isNotBlank() } ?: canonicalId
             rowsMap[canonicalId] = JewelryAuditRow(
                 epc = canonicalId,
-                tagCode = secondaryCode,
+                tagCode = canonicalId,
                 title = item.title.ifBlank { "قطعة مجوهرات" },
                 karat = item.karat.ifBlank { "—" },
                 weight = item.weight,
@@ -1259,9 +1484,11 @@ private fun MiraAuditTheme(content: @Composable () -> Unit) {
 private fun SimpleStrongAuditView(
     state: JewelryAuditUiState,
     onToggleScan: () -> Unit,
+    onOpenNewSession: () -> Unit,
     onReset: () -> Unit,
     onRefreshCatalog: () -> Unit,
-    onSubmitAudit: () -> Unit,
+    onCloseAndSaveAudit: () -> Unit,
+    onPrintReport: () -> Unit,
     onShareReport: () -> Unit,
     onLocateItem: (String) -> Unit,
     onTabChange: (AuditFilterTab) -> Unit,
@@ -1305,11 +1532,13 @@ private fun SimpleStrongAuditView(
                             fontFamily = CairoFont
                         )
                         Text(
-                            text = "${state.branchName} • ${if (state.isScanning) "جاري المسح..." else "جاهز"} (${state.readMode.label})",
-                            color = if (state.isScanning) AccentEmerald else AccentGold,
+                            text = "${state.branchName} • ${state.sessionCode} • ${if (state.isSessionClosed) "مغلقة" else if (state.isScanning) "جاري المسح..." else "مفتوحة"}",
+                            color = if (state.isSessionClosed) AccentAmber else if (state.isScanning) AccentEmerald else AccentGold,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            fontFamily = CairoFont
+                            fontFamily = CairoFont,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
 
@@ -1382,7 +1611,7 @@ private fun SimpleStrongAuditView(
                             containerColor = if (state.isScanning) AccentRose else AccentEmerald,
                             contentColor = Color.White
                         ),
-                        modifier = Modifier.weight(1.3f).height(44.dp)
+                        modifier = Modifier.weight(1.25f).height(44.dp)
                     ) {
                         Icon(
                             imageVector = if (state.isScanning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
@@ -1393,7 +1622,7 @@ private fun SimpleStrongAuditView(
                         Text(
                             text = if (state.isScanning) "إيقاف" else "بدء المسح",
                             fontWeight = FontWeight.ExtraBold,
-                            fontSize = 13.sp,
+                            fontSize = 12.sp,
                             fontFamily = CairoFont
                         )
                     }
@@ -1405,20 +1634,20 @@ private fun SimpleStrongAuditView(
                             containerColor = AccentGold,
                             contentColor = BgNavy
                         ),
-                        modifier = Modifier.weight(1.1f).height(44.dp)
+                        modifier = Modifier.weight(1.15f).height(44.dp)
                     ) {
                         Icon(Icons.Rounded.FactCheck, contentDescription = null, modifier = Modifier.size(17.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("اعتماد الجرد", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp, fontFamily = CairoFont)
+                        Text("إغلاق وتقرير", fontWeight = FontWeight.ExtraBold, fontSize = 11.sp, fontFamily = CairoFont)
                     }
 
                     OutlinedButton(
-                        onClick = onReset,
+                        onClick = onOpenNewSession,
                         shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, AccentGold.copy(alpha = 0.6f)),
+                        border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.6f)),
                         modifier = Modifier.height(44.dp)
                     ) {
-                        Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = AccentGold, modifier = Modifier.size(17.dp))
+                        Icon(Icons.Rounded.Add, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(18.dp))
                     }
                 }
 
@@ -1587,16 +1816,6 @@ private fun SimpleStrongAuditView(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            if (row.tagCode.isNotBlank() && row.tagCode != row.epc) {
-                                Text(
-                                    text = "TAG: ${row.tagCode}",
-                                    color = AccentCyan,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
                             if (row.lastSeen.isNotBlank()) {
                                 Text(
                                     text = "آخر قراءة: ${row.lastSeen} • ${row.rssi} dBm",
@@ -1653,20 +1872,35 @@ private fun SimpleStrongAuditView(
             onDismissRequest = { showCloseAuditDialog = false },
             containerColor = CardNavy,
             title = {
-                Text(
-                    text = "تسوية واعتماد جلسة الجرد",
-                    color = AccentGold,
-                    fontWeight = FontWeight.ExtraBold,
-                    fontSize = 15.sp,
-                    fontFamily = CairoFont
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = state.entityName,
+                        color = AccentGold,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 12.sp,
+                        fontFamily = CairoFont
+                    )
+                    Text(
+                        text = "جلسة الجرد: ${state.sessionCode}",
+                        color = TextLight,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 14.sp
+                    )
+                }
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                     Text(
-                        text = "الفرع: ${state.branchName}",
+                        text = "الجهة / الفرع: ${state.branchName}",
                         color = TextLight,
                         fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = CairoFont
+                    )
+                    Text(
+                        text = "الحالة: ${if (state.isSessionClosed) "مغلقة (${state.closedAt})" else "مفتوحة منذ ${state.sessionOpenedAt}"}",
+                        color = AccentCyan,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = CairoFont
                     )
@@ -1698,13 +1932,40 @@ private fun SimpleStrongAuditView(
                         fontWeight = FontWeight.Bold,
                         fontFamily = CairoFont
                     )
-                    state.lastAuditSubmittedAt?.let { last ->
-                        Text(
-                            text = "آخر اعتماد مسجل: $last",
-                            color = TextDim,
-                            fontSize = 11.sp,
-                            fontFamily = CairoFont
-                        )
+                    Text(
+                        text = "• الجلسات المحفوظة في السجل: ${state.savedSessionsCount}",
+                        color = TextDim,
+                        fontSize = 11.sp,
+                        fontFamily = CairoFont
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                showCloseAuditDialog = false
+                                onPrintReport()
+                            },
+                            border = BorderStroke(1.dp, AccentCyan),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.Print, contentDescription = null, tint = AccentCyan, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("طباعة", color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = CairoFont)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showCloseAuditDialog = false
+                                onShareReport()
+                            },
+                            border = BorderStroke(1.dp, AccentGold),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.Share, contentDescription = null, tint = AccentGold, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("مشاركة", color = AccentGold, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = CairoFont)
+                        }
                     }
                 }
             },
@@ -1712,13 +1973,13 @@ private fun SimpleStrongAuditView(
                 Button(
                     onClick = {
                         showCloseAuditDialog = false
-                        onSubmitAudit()
+                        onCloseAndSaveAudit()
                     },
                     enabled = !state.isSubmittingAudit,
                     colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald, contentColor = Color.White)
                 ) {
                     Text(
-                        text = if (state.isSubmittingAudit) "جاري الاعتماد..." else "اعتماد وحفظ",
+                        text = if (state.isSubmittingAudit) "جاري الإغلاق..." else "إغلاق وحفظ الجلسة",
                         fontWeight = FontWeight.Bold,
                         fontFamily = CairoFont
                     )
@@ -1728,10 +1989,10 @@ private fun SimpleStrongAuditView(
                 TextButton(
                     onClick = {
                         showCloseAuditDialog = false
-                        onShareReport()
+                        onReset()
                     }
                 ) {
-                    Text("مشاركة التقرير", color = AccentCyan, fontWeight = FontWeight.Bold, fontFamily = CairoFont)
+                    Text("تصفير القراءات", color = TextDim, fontWeight = FontWeight.Bold, fontFamily = CairoFont)
                 }
             }
         )
