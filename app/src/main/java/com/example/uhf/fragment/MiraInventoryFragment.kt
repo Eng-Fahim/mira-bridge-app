@@ -90,7 +90,9 @@ import androidx.compose.ui.unit.sp
 import androidx.fragment.app.Fragment
 import com.example.uhf.MiraRfid.MiraIRFIDReader
 import com.example.uhf.MiraRfid.RFIDManager
+import com.example.uhf.MiraRfid.readers.ChainwayReader
 import com.example.uhf.R
+import com.example.uhf.activity.BaseTabFragmentActivity
 import com.example.uhf.activity.UHFMainActivity
 import com.example.uhf.api.MiraApiClient
 import com.example.uhf.manager.MiraBranchesManager
@@ -98,8 +100,10 @@ import com.example.uhf.model.InventoryItem
 import com.example.uhf.navigation.NavigationManager
 import com.example.uhf.ui.theme.MiraJewelryTheme
 import com.example.uhf.ui.theme.MiraTheme
+import com.example.uhf.utils.MiraFileLogger
 import com.example.uhf.utils.RFIDCodeUtils
 import com.example.uhf.utils.SoundManager
+import com.rscja.deviceapi.RFIDWithUHFUART
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -145,6 +149,15 @@ private enum class AuditSoundEvent {
     UNCATALOGUED
 }
 
+data class TagReadDiagnostic(
+    val epc: String,
+    val rssi: Int,
+    val readCount: Int,
+    val firstSeen: Long,
+    val lastSeen: Long,
+    val txPower: Int
+)
+
 data class JewelryAuditRow(
     val epc: String,
     val tagCode: String,
@@ -153,9 +166,21 @@ data class JewelryAuditRow(
     val weight: Double,
     val readCount: Int,
     val rssi: Int,
+    val firstSeenMs: Long,
+    val lastSeenMs: Long,
+    val txPower: Int,
     val lastSeen: String,
     val status: AuditTagStatus
-)
+) {
+    fun toDiagnostic(): TagReadDiagnostic = TagReadDiagnostic(
+        epc = epc,
+        rssi = rssi,
+        readCount = readCount,
+        firstSeen = firstSeenMs,
+        lastSeen = lastSeenMs,
+        txPower = txPower
+    )
+}
 
 data class SavedAuditSessionSummary(
     val sessionCode: String,
@@ -208,6 +233,7 @@ data class JewelryAuditUiState(
 class MiraInventoryFragment : Fragment() {
 
     companion object {
+        private const val TAG = "MiraAuditFragment"
         private const val PREFS_NAME = "mira_audit_reader_prefs"
         private const val KEY_POWER_DBM = "power_dbm"
         private const val KEY_SCAN_MODE = "scan_mode"
@@ -227,6 +253,7 @@ class MiraInventoryFragment : Fragment() {
     private val catalogByKey = ConcurrentHashMap<String, InventoryItem>()
     private val catalogCanonicalItems = LinkedHashMap<String, InventoryItem>()
     private val rowsMap = ConcurrentHashMap<String, JewelryAuditRow>()
+    private val diagnosticsMap = ConcurrentHashMap<String, TagReadDiagnostic>()
     private val lastReadMsMap = ConcurrentHashMap<String, Long>()
 
     private val uiState = mutableStateOf(JewelryAuditUiState())
@@ -259,13 +286,15 @@ class MiraInventoryFragment : Fragment() {
             if (canonicalId.isEmpty()) return
 
             val now = SystemClock.elapsedRealtime()
-            val prev = lastReadMsMap[canonicalId]
-            if (!uiState.value.allowDuplicates && prev != null && (now - prev) < 220L) {
+            val existingRow = rowsMap[canonicalId]
+            val alreadyScannedInSession = existingRow != null && existingRow.status != AuditTagStatus.MISSING
+
+            if (!uiState.value.allowDuplicates && alreadyScannedInSession) {
                 return
             }
-            val isDuplicateInSession = rowsMap.containsKey(canonicalId) &&
-                rowsMap[canonicalId]?.status != AuditTagStatus.MISSING &&
-                prev != null && (now - prev) < 1200L
+
+            val prev = lastReadMsMap[canonicalId]
+            val isDuplicateInSession = alreadyScannedInSession && prev != null && (now - prev) < 1200L
             lastReadMsMap[canonicalId] = now
 
             postToMainIfAlive {
@@ -418,7 +447,8 @@ class MiraInventoryFragment : Fragment() {
     override fun onResume() {
         super.onResume()
         bindDependencies()
-        applyReaderConfiguration()
+        setReaderIsolationOverride(true)
+        applyIsolatedReaderConfiguration(isHotDuringScan = scanningActive)
         mainHandler.removeCallbacks(statsTicker)
         mainHandler.postDelayed(statsTicker, 1000L)
         if (catalogCanonicalItems.isEmpty() && !uiState.value.isLoadingCatalog) {
@@ -430,12 +460,14 @@ class MiraInventoryFragment : Fragment() {
         super.onPause()
         mainHandler.removeCallbacks(statsTicker)
         if (scanningActive) stopScanning()
+        setReaderIsolationOverride(false)
     }
 
     override fun onDestroyView() {
         super.onDestroyView()
         mainHandler.removeCallbacks(statsTicker)
         stopScanning()
+        setReaderIsolationOverride(false)
         detachListener()
         releaseAudioEngine()
     }
@@ -476,7 +508,9 @@ class MiraInventoryFragment : Fragment() {
         detachListener()
         attachListener(mgr)
         lastReadMsMap.clear()
-        applyReaderConfiguration()
+
+        setReaderIsolationOverride(true)
+        applyIsolatedReaderConfiguration(isHotDuringScan = false)
 
         scanningActive = true
         sessionStartMs = SystemClock.elapsedRealtime()
@@ -495,6 +529,8 @@ class MiraInventoryFragment : Fragment() {
                     postToMainIfAlive {
                         if (!scanningActive) return@postToMainIfAlive
                         if (sessionStartMs == 0L) sessionStartMs = SystemClock.elapsedRealtime()
+                        setReaderIsolationOverride(true)
+                        applyIsolatedReaderConfiguration(isHotDuringScan = false)
                         uiState.value = uiState.value.copy(
                             isScanning = true,
                             isConnected = true,
@@ -546,6 +582,62 @@ class MiraInventoryFragment : Fragment() {
 
     fun getScannedCount(): Int = uiState.value.matchedCount + uiState.value.uncataloguedCount
 
+    // ==================== عزل إعدادات قارئ الجرد بالكامل عن بقية التطبيق ====================
+
+    private fun resolveChainwayReader(): ChainwayReader? {
+        val mgr = rfidManager ?: return null
+        return (findFieldRecursive(mgr, "activeReader") as? ChainwayReader)
+            ?: (findFieldRecursive(mgr, "reader") as? ChainwayReader)
+            ?: (findFieldRecursive(mgr, "currentReader") as? ChainwayReader)
+    }
+
+    private fun resolveHardwareUartReader(): RFIDWithUHFUART? {
+        resolveChainwayReader()?.getRawReader()?.let { return it }
+        BaseTabFragmentActivity.getSharedReader()?.let { return it }
+        val act = activity as? UHFMainActivity
+        return (findFieldRecursive(act, "mReader") as? RFIDWithUHFUART)
+            ?: runCatching { RFIDWithUHFUART.getInstance() }.getOrNull()
+    }
+
+    private fun setReaderIsolationOverride(enabled: Boolean) {
+        runCatching {
+            resolveChainwayReader()?.setExternalConfigOverride(enabled)
+        }
+    }
+
+    private fun applyIsolatedReaderConfiguration(isHotDuringScan: Boolean) {
+        val st = uiState.value
+        val safeDbm = st.powerDbm.toInt().coerceIn(5, 30)
+
+        setReaderIsolationOverride(true)
+
+        val chainway = resolveChainwayReader()
+        if (chainway != null) {
+            runCatching { chainway.setPower(safeDbm) }
+            runCatching {
+                chainway.setScanInterval(if (st.scanMode == AuditScanMode.SINGLE) 50 else 80)
+            }
+        }
+
+        val hwReader = resolveHardwareUartReader()
+        if (hwReader != null) {
+            val powerOk = runCatching { hwReader.setPower(safeDbm) }.getOrDefault(false)
+            MiraFileLogger.log(
+                TAG,
+                "⚡ Isolated Audit Power=$safeDbm dBm (applied=$powerOk, hot=$isHotDuringScan, mode=${st.readMode.label}, scan=${st.scanMode.name})"
+            )
+
+            if (!isHotDuringScan) {
+                runCatching {
+                    when (st.readMode) {
+                        AuditReadMode.EPC -> hwReader.setEPCMode()
+                        AuditReadMode.TID, AuditReadMode.BOTH -> hwReader.setEPCAndTIDMode()
+                    }
+                }
+            }
+        }
+    }
+
     // ==================== إدارة جلسات الجرد والطباعة الرسمية ====================
 
     private fun notifyDashboardRefresh() {
@@ -565,6 +657,7 @@ class MiraInventoryFragment : Fragment() {
                 val obj = arr.optJSONObject(i) ?: continue
                 if (obj.optString("session_code") == requestedCode) {
                     rowsMap.clear()
+                    diagnosticsMap.clear()
                     val itemsArr = obj.optJSONArray("items") ?: JSONArray()
                     for (j in 0 until itemsArr.length()) {
                         val itObj = itemsArr.optJSONObject(j) ?: continue
@@ -573,17 +666,28 @@ class MiraInventoryFragment : Fragment() {
                         val st = runCatching {
                             AuditTagStatus.valueOf(itObj.optString("status", "MATCHED"))
                         }.getOrDefault(AuditTagStatus.MATCHED)
-                        rowsMap[epc] = JewelryAuditRow(
+                        val rssiVal = itObj.optInt("rssi", Int.MIN_VALUE)
+                        val firstMs = itObj.optLong("first_seen_ms", 0L)
+                        val lastMs = itObj.optLong("last_seen_ms", 0L)
+                        val txPwr = itObj.optInt("tx_power", uiState.value.powerDbm.toInt())
+                        val row = JewelryAuditRow(
                             epc = epc,
                             tagCode = itObj.optString("tag_code", epc),
                             title = itObj.optString("title", "قطعة مجوهرات"),
                             karat = itObj.optString("karat", "—"),
                             weight = itObj.optDouble("weight_grams", 0.0),
                             readCount = itObj.optInt("read_count", 1),
-                            rssi = itObj.optInt("rssi", -60),
+                            rssi = rssiVal,
+                            firstSeenMs = firstMs,
+                            lastSeenMs = lastMs,
+                            txPower = txPwr,
                             lastSeen = itObj.optString("last_seen", ""),
                             status = st
                         )
+                        rowsMap[epc] = row
+                        if (st != AuditTagStatus.MISSING) {
+                            diagnosticsMap[epc] = row.toDiagnostic()
+                        }
                     }
                     uiState.value = uiState.value.copy(
                         sessionCode = requestedCode,
@@ -619,6 +723,7 @@ class MiraInventoryFragment : Fragment() {
         sessionStartMs = 0L
         readsThisSecond = 0
         lastReadMsMap.clear()
+        diagnosticsMap.clear()
         rebuildMissingRows()
         uiState.value = uiState.value.copy(
             sessionCode = newCode,
@@ -689,6 +794,7 @@ class MiraInventoryFragment : Fragment() {
         val uncataloguedArr = JSONArray()
         val missingArr = JSONArray()
         val allItemsArr = JSONArray()
+        val diagnosticsArr = JSONArray()
 
         for (row in rowsMap.values) {
             val obj = JSONObject().apply {
@@ -698,7 +804,10 @@ class MiraInventoryFragment : Fragment() {
                 put("karat", row.karat)
                 put("weight_grams", row.weight)
                 put("read_count", row.readCount)
-                put("rssi", row.rssi)
+                put("rssi", if (row.rssi == Int.MIN_VALUE) JSONObject.NULL else row.rssi)
+                put("first_seen_ms", row.firstSeenMs)
+                put("last_seen_ms", row.lastSeenMs)
+                put("tx_power", row.txPower)
                 put("last_seen", row.lastSeen)
                 put("status", row.status.name)
             }
@@ -710,15 +819,28 @@ class MiraInventoryFragment : Fragment() {
             }
         }
 
+        for (diag in diagnosticsMap.values) {
+            diagnosticsArr.put(JSONObject().apply {
+                put("epc", diag.epc)
+                put("rssi", if (diag.rssi == Int.MIN_VALUE) JSONObject.NULL else diag.rssi)
+                put("readCount", diag.readCount)
+                put("firstSeen", diag.firstSeen)
+                put("lastSeen", diag.lastSeen)
+                put("txPower", diag.txPower)
+            })
+        }
+
         val summary = JSONObject().apply {
             put("expected_count", st.expectedCount)
             put("matched_count", st.matchedCount)
             put("uncatalogued_count", st.uncataloguedCount)
             put("missing_count", st.missingCount)
+            put("unique_epc_count", st.matchedCount + st.uncataloguedCount)
             put("total_tag_reads", st.totalTagReads)
             put("scanned_weight_grams", st.scannedWeightGrams)
             put("expected_weight_grams", st.expectedWeightGrams)
             put("elapsed_seconds", st.elapsedSeconds)
+            put("tx_power_dbm", st.powerDbm.toInt())
         }
 
         return JSONObject().apply {
@@ -731,6 +853,7 @@ class MiraInventoryFragment : Fragment() {
             put("branch_id", st.branchId)
             put("branch_name", st.branchName)
             put("summary", summary)
+            put("diagnostics", diagnosticsArr)
             put("items", allItemsArr)
             put("matched_items", matchedArr)
             put("uncatalogued_items", uncataloguedArr)
@@ -819,7 +942,7 @@ class MiraInventoryFragment : Fragment() {
             appendLine("• القطع المطابقة        : ${st.matchedCount} (${String.format(Locale.US, "%.2f", st.scannedWeightGrams)}g)")
             appendLine("• قطع غير مسجلة        : ${st.uncataloguedCount}")
             appendLine("• قطع مفقودة           : ${st.missingCount}")
-            appendLine("• إجمالي القراءات       : ${st.totalTagReads} (${st.elapsedSeconds}s)")
+            appendLine("• الشرائح الفريدة       : ${st.matchedCount + st.uncataloguedCount} | أحداث القراءة: ${st.totalTagReads} (${st.elapsedSeconds}s)")
             appendLine("• فرق الوزن             : ${String.format(Locale.US, "%+.2f", diffWeight)}g")
             appendLine("------------------------------------------")
             appendLine("تفاصيل القطع (${allRows.size}):")
@@ -829,8 +952,9 @@ class MiraInventoryFragment : Fragment() {
                     AuditTagStatus.UNCATALOGUED -> "غير مسجل"
                     AuditTagStatus.MISSING -> "مفقود"
                 }
+                val rssiText = if (row.rssi == Int.MIN_VALUE) "N/A" else "${row.rssi} dBm"
                 appendLine(
-                    "${idx + 1}. [${statusLabel}] ${row.title} | عيار ${row.karat} | ${String.format(Locale.US, "%.2fg", row.weight)} | قراءات: ${row.readCount}"
+                    "${idx + 1}. [${statusLabel}] ${row.title} | عيار ${row.karat} | ${String.format(Locale.US, "%.2fg", row.weight)} | قراءات: ${row.readCount} | RSSI: $rssiText | TX: ${row.txPower}dBm"
                 )
                 appendLine("   EPC: ${row.epc}")
             }
@@ -992,35 +1116,7 @@ class MiraInventoryFragment : Fragment() {
             putBoolean(KEY_VIBRATE, vibrationEnabled)
             apply()
         }
-        applyReaderConfiguration()
-    }
-
-    private fun applyReaderConfiguration() {
-        val st = uiState.value
-        val safeDbm = st.powerDbm.toInt().coerceIn(5, 30)
-        val mgr = rfidManager ?: return
-
-        runCatching {
-            val setter = mgr.javaClass.methods.firstOrNull {
-                it.name in listOf("setPower", "setAntennaPower", "setPowerDbm") && it.parameterTypes.size == 1
-            }
-            setter?.invoke(mgr, safeDbm)
-        }
-        runCatching {
-            val modeSetter = mgr.javaClass.methods.firstOrNull {
-                it.name in listOf("setReadMode", "setInventoryMode", "setBankMode") && it.parameterTypes.size == 1
-            }
-            modeSetter?.invoke(mgr, st.readMode.name)
-        }
-        runCatching {
-            val act = activity as? UHFMainActivity
-            val rawReader = findFieldRecursive(act, "mReader")
-            if (rawReader != null) {
-                rawReader.javaClass.methods.firstOrNull {
-                    it.name == "setPower" && it.parameterTypes.size == 1
-                }?.invoke(rawReader, safeDbm)
-            }
-        }
+        applyIsolatedReaderConfiguration(isHotDuringScan = scanningActive)
     }
 
     private fun initAudioEngine() {
@@ -1281,11 +1377,14 @@ class MiraInventoryFragment : Fragment() {
         isRapidDuplicate: Boolean
     ) {
         readsThisSecond++
-        val nowStr = timeFormatter.format(Date())
+        val epochNow = System.currentTimeMillis()
+        val nowStr = timeFormatter.format(Date(epochNow))
+        val currentTxPower = uiState.value.powerDbm.toInt()
         val existing = rowsMap[canonicalId]
 
         if (existing != null) {
-            val becameMatched = existing.status == AuditTagStatus.MISSING && matchedCatalog != null
+            val wasMissing = existing.status == AuditTagStatus.MISSING
+            val becameMatched = wasMissing && matchedCatalog != null
             val resolvedTitle = matchedCatalog?.title?.ifBlank { existing.title } ?: existing.title
             val resolvedKarat = matchedCatalog?.karat?.ifBlank { existing.karat } ?: existing.karat
             val resolvedWeight = if ((matchedCatalog?.weight ?: 0.0) > 0.0) matchedCatalog!!.weight else existing.weight
@@ -1294,17 +1393,30 @@ class MiraInventoryFragment : Fragment() {
             } else {
                 existing.tagCode
             }
+            val firstSeen = if (wasMissing || existing.firstSeenMs == 0L) epochNow else existing.firstSeenMs
 
-            rowsMap[canonicalId] = existing.copy(
+            val updatedRow = existing.copy(
                 tagCode = resolvedTag,
                 title = resolvedTitle,
                 karat = resolvedKarat,
                 weight = resolvedWeight,
                 readCount = existing.readCount + 1,
                 rssi = rssi,
+                firstSeenMs = firstSeen,
+                lastSeenMs = epochNow,
+                txPower = currentTxPower,
                 lastSeen = nowStr,
                 status = if (becameMatched) AuditTagStatus.MATCHED else existing.status
             )
+            rowsMap[canonicalId] = updatedRow
+            diagnosticsMap[canonicalId] = updatedRow.toDiagnostic()
+
+            if (wasMissing || existing.rssi != rssi) {
+                MiraFileLogger.log(
+                    TAG,
+                    "📊 Diagnostic: epc=$canonicalId rssi=$rssi count=${updatedRow.readCount} txPower=${currentTxPower}dBm"
+                )
+            }
 
             when {
                 becameMatched -> triggerFeedback(AuditSoundEvent.MATCHED)
@@ -1313,7 +1425,7 @@ class MiraInventoryFragment : Fragment() {
                 else -> triggerFeedback(AuditSoundEvent.UNCATALOGUED)
             }
         } else if (matchedCatalog != null) {
-            rowsMap[canonicalId] = JewelryAuditRow(
+            val newRow = JewelryAuditRow(
                 epc = canonicalId,
                 tagCode = displayTagCode,
                 title = matchedCatalog.title.ifBlank { "قطعة مجوهرات" },
@@ -1321,12 +1433,21 @@ class MiraInventoryFragment : Fragment() {
                 weight = matchedCatalog.weight,
                 readCount = 1,
                 rssi = rssi,
+                firstSeenMs = epochNow,
+                lastSeenMs = epochNow,
+                txPower = currentTxPower,
                 lastSeen = nowStr,
                 status = AuditTagStatus.MATCHED
             )
+            rowsMap[canonicalId] = newRow
+            diagnosticsMap[canonicalId] = newRow.toDiagnostic()
+            MiraFileLogger.log(
+                TAG,
+                "📊 New Matched Diagnostic: epc=$canonicalId rssi=$rssi count=1 txPower=${currentTxPower}dBm"
+            )
             triggerFeedback(AuditSoundEvent.MATCHED)
         } else {
-            rowsMap[canonicalId] = JewelryAuditRow(
+            val newRow = JewelryAuditRow(
                 epc = canonicalId,
                 tagCode = displayTagCode,
                 title = "غير مسجل في السيرفر",
@@ -1334,8 +1455,17 @@ class MiraInventoryFragment : Fragment() {
                 weight = 0.0,
                 readCount = 1,
                 rssi = rssi,
+                firstSeenMs = epochNow,
+                lastSeenMs = epochNow,
+                txPower = currentTxPower,
                 lastSeen = nowStr,
                 status = AuditTagStatus.UNCATALOGUED
+            )
+            rowsMap[canonicalId] = newRow
+            diagnosticsMap[canonicalId] = newRow.toDiagnostic()
+            MiraFileLogger.log(
+                TAG,
+                "📊 New Uncatalogued Diagnostic: epc=$canonicalId rssi=$rssi count=1 txPower=${currentTxPower}dBm"
             )
             triggerFeedback(AuditSoundEvent.UNCATALOGUED)
         }
@@ -1349,6 +1479,7 @@ class MiraInventoryFragment : Fragment() {
         sessionStartMs = 0L
         readsThisSecond = 0
         lastReadMsMap.clear()
+        diagnosticsMap.clear()
         rebuildMissingRows()
         uiState.value = uiState.value.copy(
             isSessionClosed = false,
@@ -1371,7 +1502,10 @@ class MiraInventoryFragment : Fragment() {
                 karat = item.karat.ifBlank { "—" },
                 weight = item.weight,
                 readCount = 0,
-                rssi = -100,
+                rssi = Int.MIN_VALUE,
+                firstSeenMs = 0L,
+                lastSeenMs = 0L,
+                txPower = uiState.value.powerDbm.toInt(),
                 lastSeen = "",
                 status = AuditTagStatus.MISSING
             )
@@ -1500,7 +1634,7 @@ class MiraInventoryFragment : Fragment() {
                     for ((oldKey, oldRow) in scannedSnapshot) {
                         val cat = findCatalogMatch(buildLookupKeys(oldKey, oldRow.tagCode, oldRow.epc))
                         val targetId = cat?.epc ?: oldRow.epc
-                        rowsMap[targetId] = if (cat != null) {
+                        val merged = if (cat != null) {
                             oldRow.copy(
                                 epc = targetId,
                                 title = cat.title,
@@ -1511,6 +1645,8 @@ class MiraInventoryFragment : Fragment() {
                         } else {
                             oldRow.copy(status = AuditTagStatus.UNCATALOGUED)
                         }
+                        rowsMap[targetId] = merged
+                        diagnosticsMap[targetId] = merged.toDiagnostic()
                     }
                 }
                 uiState.value = uiState.value.copy(
@@ -1824,7 +1960,7 @@ private fun SimpleStrongAuditView(
                         fontWeight = FontWeight.ExtraBold
                     )
                     Text(
-                        text = "${state.totalTagReads} TAG",
+                        text = "${state.totalTagReads} READ",
                         color = TextLight,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.ExtraBold
@@ -1961,8 +2097,9 @@ private fun SimpleStrongAuditView(
                                 overflow = TextOverflow.Ellipsis
                             )
                             if (row.lastSeen.isNotBlank()) {
+                                val rssiDisplay = if (row.rssi == Int.MIN_VALUE) "N/A" else "${row.rssi} dBm"
                                 Text(
-                                    text = "آخر قراءة: ${row.lastSeen} • ${row.rssi} dBm",
+                                    text = "آخر قراءة: ${row.lastSeen} • $rssiDisplay • TX ${row.txPower}dBm",
                                     color = TextDim,
                                     fontSize = 10.sp,
                                     fontFamily = CairoFont
