@@ -309,9 +309,9 @@ class QuickActionsBottomSheetFragment : BottomSheetDialogFragment() {
         try {
             val current = mainActivity.navigationManager?.currentFragment
             if (current is MiraInventoryFragment) {
-                current.stopScanning()
+                mainActivity.stopUHFScan()
             } else if (current is MiraUHFReadTagFragment) {
-                current.stopScanning()
+                mainActivity.stopUHFScan()
             }
             mainActivity.stopUHFScan()
         } catch (e: Exception) {
