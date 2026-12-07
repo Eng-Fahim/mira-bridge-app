@@ -1,5 +1,6 @@
 package com.example.uhf.fragment;
 
+import android.content.Context;
 import android.graphics.Color;
 import android.os.Bundle;
 import android.os.Handler;
@@ -11,7 +12,6 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.CheckBox;
-import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
@@ -39,7 +39,7 @@ import java.net.URL;
 
 /**
  * MIRA Alert Fragment
- * 
+ *
  * وميض التاقات للإنذار - مخصص للقطع غير المصرحة
  * - بحث في MIRA ID عن القطعة
  * - عرض حالة القطعة (مصرح/ممنوع)
@@ -80,25 +80,51 @@ public class UHFTagFlashFragment extends KeyDwonFragment implements View.OnClick
     public void onActivityCreated(@Nullable Bundle savedInstanceState) {
         super.onActivityCreated(savedInstanceState);
         mContext = (UHFMainActivity) getActivity();
+        if (mContext == null) return;
         mContext.currentFragment = this;
         settingsManager = MiraSettingsManager.getInstance(mContext);
 
-        getView().post(() -> {
-            String selectItem = null;
-            if (mContext.tagList.size() > mContext.selectIndex && mContext.selectIndex >= 0) {
-                selectItem = mContext.tagList.get(mContext.selectIndex).getEPC();
+        View rootView = getView();
+        if (rootView != null) {
+            rootView.post(() -> {
+                String selectItem = resolveInitialEpc();
+                if (!TextUtils.isEmpty(selectItem) && etData_light_filter != null && etLen_light_filter != null) {
+                    etData_light_filter.setText(selectItem);
+                    etLen_light_filter.setText(String.valueOf(selectItem.length() * 4));
+                }
+            });
+        }
+    }
+
+    private String resolveInitialEpc() {
+        try {
+            Bundle args = getArguments();
+            if (args != null) {
+                if (args.containsKey("target_epc")) {
+                    String val = args.getString("target_epc", "");
+                    if (!TextUtils.isEmpty(val)) return val.trim();
+                }
+                if (args.containsKey("epc")) {
+                    String val = args.getString("epc", "");
+                    if (!TextUtils.isEmpty(val)) return val.trim();
+                }
             }
-            if (selectItem != null && !selectItem.equals("")) {
-                etData_light_filter.setText(selectItem);
-                etLen_light_filter.setText(String.valueOf(selectItem.length() * 4));
+            Context ctx = getContext();
+            if (ctx != null) {
+                String saved = ctx.getSharedPreferences("radar_prefs", Context.MODE_PRIVATE)
+                        .getString("last_target_epc", "");
+                if (!TextUtils.isEmpty(saved)) return saved.trim();
             }
-        });
+        } catch (Exception ignored) {
+        }
+        return "";
     }
 
     @Override
     public void onViewCreated(@NonNull View view, @Nullable Bundle savedInstanceState) {
         super.onViewCreated(view, savedInstanceState);
         mContext = (UHFMainActivity) getActivity();
+        if (mContext == null) return;
         mContext.currentFragment = this;
 
         // 🟢 عناصر MIRA
@@ -138,7 +164,7 @@ public class UHFTagFlashFragment extends KeyDwonFragment implements View.OnClick
         });
 
         btn_light_single.setOnClickListener(v -> lightTag());
-        
+
         btn_light_continuous.setOnClickListener(v -> {
             if (loopFlag) {
                 stopContinuousAlert();
@@ -149,11 +175,11 @@ public class UHFTagFlashFragment extends KeyDwonFragment implements View.OnClick
 
         cb_light_filter.setOnCheckedChangeListener((buttonView, isChecked) -> {
             layoutFilterOptions.setVisibility(isChecked ? View.VISIBLE : View.GONE);
-            
+
             if (isChecked) {
                 String data = etData_light_filter.getText().toString().trim();
                 String rex = "[\\da-fA-F]*";
-                if (data == null || data.isEmpty() || !data.matches(rex)) {
+                if (data.isEmpty() || !data.matches(rex)) {
                     UIHelper.ToastMessage(mContext, getString(R.string.uhf_msg_filter_data_must_hex));
                     cb_light_filter.setChecked(false);
                 }
@@ -171,9 +197,9 @@ public class UHFTagFlashFragment extends KeyDwonFragment implements View.OnClick
         new Thread(() -> {
             try {
                 String apiUrl = settingsManager.getString("mira_api_url",
-                    "https://ams.ibreg.org/wp-json/mira-gate/v1/authorize");
+                        "https://ams.ibreg.org/wp-json/mira-gate/v1/authorize");
                 String apiKey = settingsManager.getString("mira_api_key",
-                    "mira_gate_test071234567890abcdefghijklmnop");
+                        "mira_gate_test071234567890abcdefghijklmnop");
 
                 URL url = new URL(apiUrl);
                 HttpURLConnection conn = (HttpURLConnection) url.openConnection();
@@ -193,7 +219,7 @@ public class UHFTagFlashFragment extends KeyDwonFragment implements View.OnClick
 
                 int responseCode = conn.getResponseCode();
                 InputStream is = (responseCode >= 200 && responseCode < 300)
-                    ? conn.getInputStream() : conn.getErrorStream();
+                        ? conn.getInputStream() : conn.getErrorStream();
                 BufferedReader reader = new BufferedReader(new InputStreamReader(is, "utf-8"));
                 StringBuilder response = new StringBuilder();
                 String line;
@@ -209,8 +235,8 @@ public class UHFTagFlashFragment extends KeyDwonFragment implements View.OnClick
                         layoutAlertItem.setVisibility(View.VISIBLE);
                         tvAlertItemTitle.setText("📦 " + item.optString("title", "غير معروف"));
                         tvAlertItemDetails.setText("🏷️ " + item.optString("serial", code) +
-                            " | 💎 " + item.optString("karat", "") +
-                            " | ⚖️ " + item.optString("weight", "") + "g");
+                                " | 💎 " + item.optString("karat", "") +
+                                " | ⚖️ " + item.optString("weight", "") + "g");
 
                         if (!allowed) {
                             tvAlertItemStatus.setText("🚨 غير مصرح بالخروج!");
@@ -272,10 +298,12 @@ public class UHFTagFlashFragment extends KeyDwonFragment implements View.OnClick
     }
 
     private void lightTag() {
+        if (mContext == null || mContext.mReader == null) return;
+
         if (cb_light_filter.isChecked()) {
             if (etPtr_light_filter.getText().toString().isEmpty() ||
-                etLen_light_filter.getText().toString().isEmpty() ||
-                etData_light_filter.getText().toString().isEmpty()) {
+                    etLen_light_filter.getText().toString().isEmpty() ||
+                    etData_light_filter.getText().toString().isEmpty()) {
                 handler.post(() -> Toast.makeText(mContext, "أكمل بيانات الفلتر", Toast.LENGTH_SHORT).show());
                 return;
             }
@@ -296,23 +324,20 @@ public class UHFTagFlashFragment extends KeyDwonFragment implements View.OnClick
         // 🟢 تأثير بصري
         if (isAlerting) {
             handler.post(() -> {
-                tvAlertIcon.setVisibility(tvAlertIcon.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+                if (tvAlertIcon != null) {
+                    tvAlertIcon.setVisibility(tvAlertIcon.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+                }
             });
         }
     }
 
     @Override
     public void onClick(View v) {
-        switch (v.getId()) {
-            case R.id.rbEPC_light_filter:
-                etPtr_light_filter.setText("32");
-                break;
-            case R.id.rbTID_light_filter:
-                etPtr_light_filter.setText("0");
-                break;
-            case R.id.rbUser_light_filter:
-                etPtr_light_filter.setText("0");
-                break;
+        int id = v.getId();
+        if (id == R.id.rbEPC_light_filter) {
+            etPtr_light_filter.setText("32");
+        } else if (id == R.id.rbTID_light_filter || id == R.id.rbUser_light_filter) {
+            etPtr_light_filter.setText("0");
         }
     }
 
