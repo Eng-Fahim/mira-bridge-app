@@ -139,9 +139,9 @@ enum class AuditScanMode(val labelAr: String) {
 }
 
 enum class AuditReadMode(val label: String) {
+    EPC("EPC"),
     BOTH("BOTH"),
-    TID("TID"),
-    EPC("EPC")
+    TID("TID")
 }
 
 private enum class AuditSoundEvent {
@@ -209,9 +209,9 @@ data class JewelryAuditUiState(
     val isSubmittingAudit: Boolean = false,
     val savedSessionsCount: Int = 0,
     val recentSessions: List<SavedAuditSessionSummary> = emptyList(),
-    val powerDbm: Float = 27f,
+    val powerDbm: Float = 30f,
     val scanMode: AuditScanMode = AuditScanMode.CONTINUOUS,
-    val readMode: AuditReadMode = AuditReadMode.BOTH,
+    val readMode: AuditReadMode = AuditReadMode.EPC,
     val allowDuplicates: Boolean = true,
     val soundEnabled: Boolean = true,
     val vibrationEnabled: Boolean = true,
@@ -235,7 +235,7 @@ class MiraInventoryFragment : Fragment() {
 
     companion object {
         private const val TAG = "MiraAuditStandalone"
-        private const val PREFS_NAME = "mira_audit_standalone_prefs"
+        private const val PREFS_NAME = "mira_audit_standalone_v2_prefs"
         private const val KEY_POWER_DBM = "audit_power_dbm"
         private const val KEY_SCAN_MODE = "audit_scan_mode"
         private const val KEY_READ_MODE = "audit_read_mode"
@@ -260,7 +260,7 @@ class MiraInventoryFragment : Fragment() {
     private val uiState = mutableStateOf(JewelryAuditUiState())
 
     // ═══════════════════════════════════════════════════════════════════════
-    // محرك المسح المستقل بالكامل داخل شاشة الجرد (لا يمر عبر ChainwayReader)
+    // محرك المسح المستقل بالكامل داخل شاشة الجرد (Chainway C72 Direct UART)
     // ═══════════════════════════════════════════════════════════════════════
     private val isAuditScanning = AtomicBoolean(false)
     private val isHardwareInventoryRunning = AtomicBoolean(false)
@@ -475,7 +475,10 @@ class MiraInventoryFragment : Fragment() {
             return current
         }
         return Executors.newSingleThreadExecutor { r ->
-            Thread(r, "MiraAudit-IsolatedScanLoop").apply { isDaemon = true }
+            Thread(r, "MiraAudit-IsolatedScanLoop").apply {
+                isDaemon = true
+                priority = Thread.MAX_PRIORITY
+            }
         }.also { auditScanExecutor = it }
     }
 
@@ -539,6 +542,19 @@ class MiraInventoryFragment : Fragment() {
             }
 
             val powerOk = runCatching { hw.setPower(targetPower) }.getOrDefault(false)
+
+            // تفعيل وضع المدى البعيد والسرعة الفائقة (Session 0 + DynamicQ)
+            runCatching {
+                val gen2 = hw.getGen2()
+                if (gen2 != null) {
+                    gen2.querySession = 0
+                    gen2.queryTarget = 0
+                    gen2.startQ = 4
+                    gen2.minQ = 0
+                    gen2.maxQ = 15
+                    hw.setGen2(gen2)
+                }
+            }
 
             if (!isHardwareInventoryRunning.get()) {
                 runCatching {
@@ -610,18 +626,17 @@ class MiraInventoryFragment : Fragment() {
                         stopScanning()
                         break
                     }
-                    Thread.sleep(40L)
+                    Thread.sleep(25L)
                 } else {
-                    var batchCount = 0
+                    var readAny = false
                     while (isAuditScanning.get() && uiState.value.scanMode == AuditScanMode.CONTINUOUS) {
                         val tag = runCatching { hw.readTagFromBuffer() }.getOrNull() ?: break
+                        readAny = true
                         dispatchRawTagFromHardware(tag)
-                        batchCount++
-                        if (batchCount % 50 == 0) {
-                            Thread.sleep(1L)
-                        }
                     }
-                    Thread.sleep(45L)
+                    if (!readAny) {
+                        Thread.sleep(5L)
+                    }
                 }
             }
         } catch (_: InterruptedException) {
@@ -652,7 +667,8 @@ class MiraInventoryFragment : Fragment() {
             .replace("dB", "", ignoreCase = true)
             .replace(",", ".")
             .trim()
-        val parsedDouble = cleaned.toDoubleOrNull() ?: return Int.MIN_VALUE
+        val numStr = Regex("-?\\d+(?:\\.\\d+)?").find(cleaned)?.value ?: return Int.MIN_VALUE
+        val parsedDouble = numStr.toDoubleOrNull() ?: return Int.MIN_VALUE
         val rounded = Math.round(parsedDouble).toInt()
         return if (rounded > 0) -rounded else rounded
     }
@@ -1138,9 +1154,9 @@ class MiraInventoryFragment : Fragment() {
     private fun loadSavedReaderSettings() {
         val ctx = context ?: return
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val power = prefs.getFloat(KEY_POWER_DBM, 27f).coerceIn(5f, 30f)
+        val power = prefs.getFloat(KEY_POWER_DBM, 30f).coerceIn(5f, 30f)
         val scanModeName = prefs.getString(KEY_SCAN_MODE, AuditScanMode.CONTINUOUS.name)
-        val readModeName = prefs.getString(KEY_READ_MODE, AuditReadMode.BOTH.name)
+        val readModeName = prefs.getString(KEY_READ_MODE, AuditReadMode.EPC.name)
         val allowDup = prefs.getBoolean(KEY_ALLOW_DUP, true)
         val sound = prefs.getBoolean(KEY_SOUND, true)
         val vibrate = prefs.getBoolean(KEY_VIBRATE, true)
@@ -1148,7 +1164,7 @@ class MiraInventoryFragment : Fragment() {
         val scanMode = runCatching { AuditScanMode.valueOf(scanModeName ?: "") }
             .getOrDefault(AuditScanMode.CONTINUOUS)
         val readMode = runCatching { AuditReadMode.valueOf(readModeName ?: "") }
-            .getOrDefault(AuditReadMode.BOTH)
+            .getOrDefault(AuditReadMode.EPC)
 
         uiState.value = uiState.value.copy(
             powerDbm = power,
@@ -1168,6 +1184,7 @@ class MiraInventoryFragment : Fragment() {
         soundEnabled: Boolean = uiState.value.soundEnabled,
         vibrationEnabled: Boolean = uiState.value.vibrationEnabled
     ) {
+        val prevPower = uiState.value.powerDbm.toInt()
         val prevReadMode = uiState.value.readMode
         val safePower = powerDbm.coerceIn(5f, 30f)
 
@@ -1191,7 +1208,8 @@ class MiraInventoryFragment : Fragment() {
         }
 
         val hw = ensureStandaloneHardwareReady(applyFullConfig = false) ?: return
-        val needsRestart = isAuditScanning.get() && (prevReadMode != readMode)
+        val hardwareParamChanged = (prevPower != safePower.toInt()) || (prevReadMode != readMode)
+        val needsRestart = isAuditScanning.get() && hardwareParamChanged
         applyStandaloneSettingsToHardware(hw, restartInventoryIfNeeded = needsRestart)
     }
 
@@ -2422,7 +2440,7 @@ private fun SimpleStrongAuditView(
 
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = "وضع القراءة",
+                            text = "وضع القراءة (EPC للمدى البعيد والسرعة القصوى)",
                             color = TextLight,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
