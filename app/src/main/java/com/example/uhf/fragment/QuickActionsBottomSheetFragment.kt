@@ -304,20 +304,28 @@ class QuickActionsBottomSheetFragment : BottomSheetDialogFragment() {
 
         executeNavigation(mainActivity, navTag, fallback)
     }
-
     private fun stopActiveScannerSafely(mainActivity: UHFMainActivity) {
         try {
             val current = mainActivity.navigationManager?.currentFragment
-            if (current is MiraInventoryFragment) {
-                mainActivity.stopUHFScan()
-            } else if (current is MiraUHFReadTagFragment) {
-                mainActivity.stopUHFScan()
+            if (current is MiraInventoryFragment || current is MiraUHFReadTagFragment) {
+                try {
+                    RFIDManager.getInstance(mainActivity).stopScan()
+                } catch (_: Exception) {
+                }
             }
-            mainActivity.stopUHFScan()
+            try {
+                RFIDManager.getInstance(mainActivity).stopScan()
+            } catch (_: Exception) {
+            }
+            try {
+                mainActivity.mReader?.stopInventory()
+            } catch (_: Exception) {
+            }
         } catch (e: Exception) {
             Log.w(TAG, "stopActiveScannerSafely error: ${e.message}")
         }
     }
+
 
     private fun executeNavigation(
         mainActivity: UHFMainActivity,
