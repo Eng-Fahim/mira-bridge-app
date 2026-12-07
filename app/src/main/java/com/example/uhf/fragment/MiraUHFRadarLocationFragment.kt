@@ -442,20 +442,25 @@ class MiraUHFRadarLocationFragment : KeyDwonFragment() {
     private fun restoreState() {
         view?.post {
             try {
-                val ctx = mContext ?: return@post
-                val list = ctx.tagList ?: return@post
-                val index = ctx.selectIndex
-                if (index < 0 || index >= list.size) return@post
+                val argEpc = arguments?.getString("target_epc")
+                    ?: arguments?.getString("epc")
+                val prefEpc = context?.getSharedPreferences("radar_prefs", Context.MODE_PRIVATE)
+                    ?.getString("last_target_epc", "")
 
-                val tag = list[index] ?: return@post
-                val selectItem = tag.epc
+                val selectItem = when {
+                    !argEpc.isNullOrBlank() -> argEpc.trim()
+                    !prefEpc.isNullOrBlank() -> prefEpc.trim()
+                    else -> ""
+                }
+
                 if (!TextUtils.isEmpty(selectItem)) {
-                    etEPC?.setText(selectItem)
-                    targetEpc = selectItem!!
+                    etEPC?.setText(selectItem as CharSequence)
+                    targetEpc = selectItem
                 }
             } catch (_: Exception) {}
         }
     }
+
 
     private fun switchMode(mode: RadarMode) {
         currentMode = mode
